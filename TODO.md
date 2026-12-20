@@ -26,6 +26,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
       without TLS / mutual TLS; larger task, needs a plan
+- [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan
 
 ## Done
 
