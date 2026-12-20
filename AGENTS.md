@@ -41,7 +41,7 @@ cargo test
 - `dicom::load_timing::directory_load_timing` is `#[ignore]`d; it prints the load time, the build times of sort orders 1–4 and node counts
   (with a rough tree memory estimate) for the directory in `DCMTAGGER_BENCH_DIR` (`cargo test --release load_timing -- --ignored --nocapture`).
   The same command runs `app::load_timing::tree_cache_timing`: background prebuild, switches to cached trees, search per keystroke, sibling
-  steps, edits with cached trees, `E` on the root.
+  steps, edits with cached trees, row counts, `E` on the root, `scroll_to_selection`, a full render, toggles and `reset_view` after `E`.
 
 ## Formatting
 
@@ -84,12 +84,15 @@ src/
   `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
 - `TagSource { tag, filename: Arc<str> }`: links a tree node to its top-level element in a dataset (no path into sequences).
-- `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, `open_nodes: HashSet<Id>`,
-  plus `initial_open` (open nodes after building, restored by `reset_view`), `file_nodes` (file key → file node, set via `set_file`) and a lazy
-  `search_index`. `TreeNode { text, children, parent_id, source, file, sibling_index }`; `file: Option<Arc<str>>` marks the node a file subtree
+- `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, a private open set,
+  per-node visible row counts `rows` (1 + rows of the children if open; computed once in `mark_initial_state`, updated incrementally by
+  `set_open`, so render, `scroll_to_selection`, `visible_index`/`visible_count`/`last_visible` never walk all visible nodes; `visible_nodes`
+  is test-only), `initial_open`/`initial_rows` (state after building, restored by `reset_view` only if the open set changed),
+  `file_nodes` (file key → file node, set via `set_file`) and a lazy `search_index`. `TreeNode { text, children, parent_id, source, file, sibling_index }`; `file: Option<Arc<str>>` marks the node a file subtree
   starts at (the root for a single file). File nodes are identified only by this marker, never by their text. `sibling_index` is the position
   in the parent's `children` (O(1) sibling navigation and index paths); children are only ever appended while building, trees are never
-  restructured afterwards. Change node texts only via `set_text` (drops the search index).
+  restructured afterwards. Change node texts only via `set_text` (drops the search index)
+  and the open state only via `set_open` (or `open`/`close`/`toggle`/`expand_recursive`/`collapse_recursive`).
 - Search index: all lowercased node texts in pre-order (ignoring open state), each followed by `\0`, in one `String` with start offsets;
   `find_text(query, start, dir)` is a single `find`/`rfind` after/before the start node (no wrap-around, as the former tree walk). Built
   lazily on the first search (or by the prebuild), dropped by `add_child`/`set_text`.

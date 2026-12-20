@@ -67,10 +67,17 @@ pub struct TreeWidget {
     pub root_id: Id,
     pub visible_start_id: Id,
     pub selected_id: Id,
-    pub open_nodes: HashSet<Id>,
+    open_nodes: HashSet<Id>,
     pub nodes: SlotMap<Id, TreeNode>,
-    /// Open nodes right after building, restored by `reset_view`.
+    /// Rows the subtree of a node takes when the node is shown: 1, plus the rows of its children if it is open.
+    /// Valid for every node reachable from the root while `rows_valid`; kept up to date by `set_open`.
+    rows: SecondaryMap<Id, u32>,
+    rows_valid: bool,
+    /// Open nodes and row counts of `mark_initial_state`, restored by `reset_view`.
     initial_open: HashSet<Id>,
+    initial_rows: SecondaryMap<Id, u32>,
+    initial_rows_valid: bool,
+    open_changed: bool,
     file_nodes: HashMap<Arc<str>, Id>,
     search_index: Option<SearchIndex>,
 }
@@ -99,6 +106,8 @@ impl TreeWidget {
             parent.children.push(child_id);
         }
         self.search_index = None;
+        self.rows_valid = false;
+        self.initial_rows_valid = false;
         child_id
     }
 
@@ -124,12 +133,21 @@ impl TreeWidget {
 
     /// Remembers the current open nodes as the state `reset_view` returns to.
     pub fn mark_initial_state(&mut self) {
+        self.ensure_rows();
         self.initial_open = self.open_nodes.clone();
+        self.initial_rows = self.rows.clone();
+        self.initial_rows_valid = true;
+        self.open_changed = false;
     }
 
     /// Restores the open nodes of `mark_initial_state` and selects the root, as in a freshly built tree.
     pub fn reset_view(&mut self) {
-        self.open_nodes = self.initial_open.clone();
+        if self.open_changed {
+            self.open_nodes = self.initial_open.clone();
+            self.rows = self.initial_rows.clone();
+            self.rows_valid = self.initial_rows_valid;
+            self.open_changed = false;
+        }
         self.selected_id = self.root_id;
         self.visible_start_id = self.root_id;
     }
@@ -266,12 +284,43 @@ impl TreeWidget {
         self.toggle(self.selected_id);
     }
 
-    pub fn toggle(&mut self, node_id: Id) {
-        if self.open_nodes.contains(&node_id) {
-            self.open_nodes.remove(&node_id);
+    pub fn open_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.open_nodes.iter().copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.open_nodes.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_rows(&mut self) {
+        self.rows_valid = false;
+    }
+
+    /// The only place that changes the open set; returns whether the state changed.
+    pub fn set_open(&mut self, node_id: Id, open: bool) -> bool {
+        let changed = if open {
+            self.open_nodes.insert(node_id)
         } else {
-            self.open_nodes.insert(node_id);
+            self.open_nodes.remove(&node_id)
+        };
+        if !changed {
+            return false;
         }
+        self.open_changed = true;
+        if self.rows_valid
+            && let Some(&old) = self.rows.get(node_id)
+        {
+            let new = self.own_rows(node_id);
+            self.rows.insert(node_id, new);
+            self.propagate_rows(node_id, old, new);
+        }
+        true
+    }
+
+    pub fn toggle(&mut self, node_id: Id) {
+        self.set_open(node_id, !self.is_open(&node_id));
     }
 
     /// Opens the node and all its ancestors; returns the ids that were closed before.
@@ -279,7 +328,7 @@ impl TreeWidget {
         let mut newly_opened = Vec::new();
         let mut next_id = Some(node_id);
         while let Some(id) = next_id {
-            if self.open_nodes.insert(id) {
+            if self.set_open(id, true) {
                 newly_opened.push(id);
             }
             next_id = self.nodes.get(id).and_then(|node| node.parent_id);
@@ -288,7 +337,123 @@ impl TreeWidget {
     }
 
     pub fn close(&mut self, node_id: Id) {
-        self.open_nodes.remove(&node_id);
+        self.set_open(node_id, false);
+    }
+
+    /// Rows of the node computed from the rows of its children.
+    fn own_rows(&self, node_id: Id) -> u32 {
+        let children = match self.nodes.get(node_id) {
+            Some(node) if self.open_nodes.contains(&node_id) => node.children.as_slice(),
+            _ => &[],
+        };
+        1 + children.iter().map(|&id| self.rows.get(id).copied().unwrap_or(0)).sum::<u32>()
+    }
+
+    /// Adds the change of a node's rows from `old` to `new` to its ancestors up to the first closed one.
+    fn propagate_rows(&mut self, node_id: Id, old: u32, new: u32) {
+        if old == new {
+            return;
+        }
+        let mut id = node_id;
+        while let Some(parent_id) = self.nodes.get(id).and_then(|node| node.parent_id)
+            && self.open_nodes.contains(&parent_id)
+            && let Some(rows) = self.rows.get_mut(parent_id)
+        {
+            *rows = *rows + new - old;
+            id = parent_id;
+        }
+    }
+
+    /// The node and all its descendants in pre-order.
+    fn subtree_ids(&self, node_id: Id) -> Vec<Id> {
+        let mut ids = Vec::new();
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            ids.push(id);
+            stack.extend(node.children.iter().rev());
+        }
+        ids
+    }
+
+    /// Recomputes the rows of `ids` (a subtree in pre-order) bottom-up.
+    fn recompute_rows(&mut self, ids: &[Id]) {
+        for &id in ids.iter().rev() {
+            let rows = self.own_rows(id);
+            self.rows.insert(id, rows);
+        }
+    }
+
+    fn ensure_rows(&mut self) {
+        if self.rows_valid {
+            return;
+        }
+        self.rows.clear();
+        let ids = self.subtree_ids(self.root_id);
+        self.recompute_rows(&ids);
+        self.rows_valid = true;
+    }
+
+    /// Changes the open state of every node with children in the subtree, then updates the rows of the subtree once.
+    fn set_open_recursive(&mut self, node_id: Id, open: bool) {
+        if self.nodes.get(node_id).is_none_or(|node| node.children.is_empty()) {
+            return;
+        }
+        let ids = self.subtree_ids(node_id);
+        for &id in &ids {
+            if !self.nodes[id].children.is_empty() {
+                let changed = if open {
+                    self.open_nodes.insert(id)
+                } else {
+                    self.open_nodes.remove(&id)
+                };
+                self.open_changed |= changed;
+            }
+        }
+        if self.rows_valid
+            && let Some(&old) = self.rows.get(node_id)
+        {
+            self.recompute_rows(&ids);
+            self.propagate_rows(node_id, old, self.rows[node_id]);
+        }
+    }
+
+    /// Number of visible rows (the root is always visible).
+    pub fn visible_count(&mut self) -> usize {
+        self.ensure_rows();
+        self.rows.get(self.root_id).map_or(1, |&rows| rows as usize)
+    }
+
+    /// Row of a visible node; 0 for a node that does not exist or is not connected to the root.
+    pub fn visible_index(&mut self, node_id: Id) -> usize {
+        self.ensure_rows();
+        let mut index = 0;
+        let mut id = node_id;
+        while id != self.root_id {
+            let Some(node) = self.nodes.get(id) else { return 0 };
+            let Some(parent_id) = node.parent_id else { return 0 };
+            let Some(parent) = self.nodes.get(parent_id) else { return 0 };
+            if parent.children.get(node.sibling_index) != Some(&id) {
+                return 0;
+            }
+            let preceding: usize = parent.children[..node.sibling_index]
+                .iter()
+                .map(|&sibling| self.rows.get(sibling).map_or(0, |&rows| rows as usize))
+                .sum();
+            index += 1 + preceding;
+            id = parent_id;
+        }
+        index
+    }
+
+    pub fn last_visible(&self) -> Id {
+        let mut id = self.root_id;
+        while self.open_nodes.contains(&id)
+            && let Some(&last) = self.nodes.get(id).and_then(|node| node.children.last())
+        {
+            id = last;
+        }
+        id
     }
 
     pub fn select_next(&mut self, offset: usize) {
@@ -334,30 +499,36 @@ impl TreeWidget {
     }
 
     /// Moves selection and scroll start onto visible nodes and scrolls so that the selection is within `page_size` rows.
-    /// `visible` must be the result of `visible_nodes()`; returns the index of the selection in it.
-    pub fn scroll_to_selection(&mut self, visible: &[Id], page_size: usize) -> usize {
+    /// Returns the row of the selection and the number of visible rows.
+    pub fn scroll_to_selection(&mut self, page_size: usize) -> (usize, usize) {
         self.selected_id = self.nearest_visible(self.selected_id);
         self.visible_start_id = self.nearest_visible(self.visible_start_id);
-        let index_of = |node_id: Id| visible.iter().position(|&id| id == node_id).unwrap_or(0);
-        let sel_idx = index_of(self.selected_id);
-        let start_idx = index_of(self.visible_start_id);
+        let sel_idx = self.visible_index(self.selected_id);
+        let start_idx = self.visible_index(self.visible_start_id);
         let page_size = page_size.max(1);
         if sel_idx < start_idx {
             self.visible_start_id = self.selected_id;
-        } else if sel_idx - start_idx >= page_size
-            && let Some(&start_id) = visible.get(sel_idx + 1 - page_size)
-        {
+        } else if sel_idx - start_idx >= page_size {
+            let mut start_id = self.selected_id;
+            for _ in 1..page_size {
+                match self.prev_visible(start_id) {
+                    Some(prev_id) => start_id = prev_id,
+                    None => break,
+                }
+            }
             self.visible_start_id = start_id;
         }
-        sel_idx
+        (sel_idx, self.visible_count())
     }
 
-    pub fn visible_nodes(&self) -> Vec<Id> {
+    #[cfg(test)]
+    pub(crate) fn visible_nodes(&self) -> Vec<Id> {
         let mut v = Vec::new();
         self.gen_visible_nodes_recursive(&mut v, self.root_id);
         v
     }
 
+    #[cfg(test)]
     fn gen_visible_nodes_recursive(&self, v: &mut Vec<Id>, id: Id) {
         v.push(id);
         if let Some(node) = self.nodes.get(id)
@@ -471,27 +642,11 @@ impl TreeWidget {
     }
 
     pub fn expand_recursive(&mut self, id: Id) {
-        if let Some(cur) = self.nodes.get(id)
-            && !cur.children.is_empty()
-        {
-            self.open_nodes.insert(id);
-            let children = cur.children.clone(); // otherwise borrowing conflict with &mut self
-            for child_id in children {
-                self.expand_recursive(child_id);
-            }
-        }
+        self.set_open_recursive(id, true);
     }
 
     pub fn collapse_recursive(&mut self, id: Id) {
-        if let Some(cur) = self.nodes.get(id)
-            && !cur.children.is_empty()
-        {
-            self.open_nodes.remove(&id);
-            let children = cur.children.clone(); // otherwise borrowing conflict with &mut self
-            for child_id in children {
-                self.collapse_recursive(child_id);
-            }
-        }
+        self.set_open_recursive(id, false);
     }
 
     pub fn siblings(&self, key: Id) -> Vec<Id> {
@@ -615,7 +770,7 @@ mod tests {
         assert_eq!(root_node.text, "root".to_string());
         assert!(root_node.parent_id.is_none());
         assert_eq!(tree_widget.selected_id, tree_widget.root_id);
-        assert!(tree_widget.open_nodes.is_empty());
+        assert_eq!(tree_widget.open_count(), 0);
     }
 
     #[test]
@@ -984,18 +1139,17 @@ mod tests {
         let mut tree = TreeWidget::new("root".to_string());
         let ids: Vec<_> = (0..10).map(|i| tree.add_child(&format!("child{i}"), tree.root_id, None)).collect();
         tree.open(tree.root_id);
-        let visible = tree.visible_nodes();
 
         tree.selected_id = ids[9];
-        assert_eq!(tree.scroll_to_selection(&visible, 3), 10);
+        assert_eq!(tree.scroll_to_selection(3), (10, 11));
         assert_eq!(tree.visible_start_id, ids[7]);
 
         tree.selected_id = ids[2];
-        assert_eq!(tree.scroll_to_selection(&visible, 3), 3);
+        assert_eq!(tree.scroll_to_selection(3), (3, 11));
         assert_eq!(tree.visible_start_id, ids[2]);
 
         tree.selected_id = ids[4];
-        assert_eq!(tree.scroll_to_selection(&visible, 0), 5);
+        assert_eq!(tree.scroll_to_selection(0), (5, 11));
         assert_eq!(tree.visible_start_id, ids[4]);
     }
 
@@ -1116,7 +1270,7 @@ mod tests {
         tree.selected_id = leaf_id;
         tree.visible_start_id = grandchild_id;
         tree.reset_view();
-        assert_eq!(tree.open_nodes, HashSet::from([tree.root_id, child_id]));
+        assert_eq!(tree.open_ids().collect::<HashSet<_>>(), HashSet::from([tree.root_id, child_id]));
         assert_eq!(tree.selected_id, tree.root_id);
         assert_eq!(tree.visible_start_id, tree.root_id);
     }
@@ -1140,5 +1294,169 @@ mod tests {
         let mut buf = Buffer::empty(area);
         TreeWidgetRenderer::new().render(area, &mut buf, &mut tree);
         assert_eq!(buf, Buffer::empty(area));
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_tree(rng: &mut XorShift) -> (TreeWidget, Vec<Id>) {
+        let mut tree = TreeWidget::new("root".to_string());
+        let mut ids = vec![tree.root_id];
+        let mut frontier = vec![(tree.root_id, 0)];
+        let target = 1 + rng.below(300);
+        while let Some((parent_id, depth)) = frontier.pop()
+            && ids.len() < target
+        {
+            for _ in 0..rng.below(11) {
+                let id = tree.add_child("n", parent_id, None);
+                ids.push(id);
+                if depth < 8 {
+                    frontier.insert(rng.below(frontier.len() + 1), (id, depth + 1));
+                }
+            }
+        }
+        for &id in &ids {
+            if rng.below(3) == 0 {
+                tree.set_open(id, true);
+            }
+        }
+        (tree, ids)
+    }
+
+    fn assert_rows_match_reference(tree: &mut TreeWidget) {
+        let visible = tree.visible_nodes();
+        assert_eq!(tree.visible_count(), visible.len());
+        for (position, &id) in visible.iter().enumerate() {
+            assert_eq!(tree.visible_index(id), position);
+        }
+        assert_eq!(tree.last_visible(), *visible.last().unwrap());
+        let incremental = tree.rows.clone();
+        tree.invalidate_rows();
+        tree.ensure_rows();
+        assert_eq!(tree.rows, incremental);
+    }
+
+    fn scroll_reference(tree: &mut TreeWidget, visible: &[Id], page_size: usize) -> usize {
+        tree.selected_id = tree.nearest_visible(tree.selected_id);
+        tree.visible_start_id = tree.nearest_visible(tree.visible_start_id);
+        let index_of = |node_id: Id| visible.iter().position(|&id| id == node_id).unwrap_or(0);
+        let sel_idx = index_of(tree.selected_id);
+        let start_idx = index_of(tree.visible_start_id);
+        let page_size = page_size.max(1);
+        if sel_idx < start_idx {
+            tree.visible_start_id = tree.selected_id;
+        } else if sel_idx - start_idx >= page_size
+            && let Some(&start_id) = visible.get(sel_idx + 1 - page_size)
+        {
+            tree.visible_start_id = start_id;
+        }
+        sel_idx
+    }
+
+    fn random_operation(tree: &mut TreeWidget, ids: &[Id], rng: &mut XorShift) {
+        let id = ids[rng.below(ids.len())];
+        match rng.below(8) {
+            0 => tree.toggle(id),
+            1 => {
+                tree.open(id);
+            }
+            2 => tree.close(id),
+            3 => tree.expand_recursive(id),
+            4 => tree.collapse_recursive(id),
+            5 => tree.reset_view(),
+            6 => tree.mark_initial_state(),
+            _ => {
+                tree.selected_id = id;
+                tree.visible_start_id = ids[rng.below(ids.len())];
+            }
+        }
+    }
+
+    #[test]
+    fn rows_match_reference_for_random_trees_and_operations() {
+        for seed in 1..=20u64 {
+            let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (mut tree, ids) = random_tree(&mut rng);
+            if seed % 2 == 0 {
+                tree.mark_initial_state();
+            }
+            assert_rows_match_reference(&mut tree);
+            for _ in 0..200 {
+                random_operation(&mut tree, &ids, &mut rng);
+                assert_rows_match_reference(&mut tree);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_matches_reference() {
+        for seed in 1..=20u64 {
+            let mut rng = XorShift(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let (mut tree, ids) = random_tree(&mut rng);
+            tree.mark_initial_state();
+            for _ in 0..200 {
+                random_operation(&mut tree, &ids, &mut rng);
+                let page_size = rng.below(13);
+                let before = (tree.selected_id, tree.visible_start_id);
+                let visible = tree.visible_nodes();
+                let expected_idx = scroll_reference(&mut tree, &visible, page_size);
+                let expected = (tree.selected_id, tree.visible_start_id);
+                (tree.selected_id, tree.visible_start_id) = before;
+                assert_eq!(tree.scroll_to_selection(page_size), (expected_idx, visible.len()));
+                assert_eq!((tree.selected_id, tree.visible_start_id), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn row_counts_are_recomputed_after_building() {
+        let mut tree = TreeWidget::new("root".to_string());
+        tree.set_open(tree.root_id, true);
+        let child_id = tree.add_child("child", tree.root_id, None);
+        tree.set_open(child_id, true);
+        tree.add_child("leaf", child_id, None);
+        assert_eq!(tree.visible_count(), 3);
+        tree.mark_initial_state();
+        tree.add_child("leaf2", child_id, None);
+        assert_eq!(tree.visible_count(), 4);
+        assert_eq!(tree.visible_index(tree.nodes[child_id].children[1]), 3);
+    }
+
+    #[test]
+    fn reset_view_after_expand_restores_open_nodes_and_row_counts() {
+        let (mut tree, child_id, _, _) = sample_tree();
+        tree.open(child_id);
+        tree.mark_initial_state();
+        tree.expand_recursive(tree.root_id);
+        assert_eq!(tree.visible_count(), 4);
+        tree.reset_view();
+        assert_eq!(tree.visible_count(), 3);
+        assert_eq!(tree.open_ids().collect::<HashSet<_>>(), HashSet::from([tree.root_id, child_id]));
+        assert!(!tree.open_changed);
+        tree.reset_view();
+        assert_eq!(tree.visible_count(), 3);
+        assert_rows_match_reference(&mut tree);
+    }
+
+    #[test]
+    fn opening_a_leaf_keeps_it_in_the_open_set_with_one_row() {
+        let (mut tree, _, _, leaf_id) = sample_tree();
+        tree.expand_recursive(tree.root_id);
+        tree.toggle(leaf_id);
+        assert!(tree.is_open(&leaf_id));
+        assert_eq!(tree.visible_count(), 4);
+        assert_rows_match_reference(&mut tree);
     }
 }

@@ -488,7 +488,7 @@ impl DicomData {
         retain_series(&mut patients, |series| {
             series.tag_stats.values().any(|&(num_values, _)| num_values > min_diff)
         });
-        tree_widget.open_nodes.insert(root_id);
+        tree_widget.set_open(root_id, true);
         let add_tags = |tree_widget: &mut tree_widget::TreeWidget, parent_id, series: &SeriesGroup| {
             add_tag_sorted_nodes(tree_widget, parent_id, series, min_diff);
         };
@@ -511,7 +511,7 @@ impl DicomData {
 
         let mut tree_widget = tree_widget::TreeWidget::new(self.root_path.display().to_string());
         let root_id = tree_widget.root_id;
-        tree_widget.open_nodes.insert(root_id);
+        tree_widget.set_open(root_id, true);
         for patient in group_by_patient(&self.datasets_by_filename) {
             add_patient_nodes(&mut tree_widget, root_id, &patient, compact, &add_file_nodes);
         }
@@ -725,7 +725,7 @@ fn group_by_patient(datasets_by_filename: &BTreeMap<String, Arc<Dataset>>) -> Ve
 
 fn add_hierarchy_node(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, text: &str) -> slotmap::DefaultKey {
     let id = tree_widget.add_child(text, parent_id, None);
-    tree_widget.open_nodes.insert(id);
+    tree_widget.set_open(id, true);
     id
 }
 

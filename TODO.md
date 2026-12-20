@@ -17,7 +17,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task) (concept: `docs/plans/compressed-decode.md`) (in progress: dcmtagger-compressed-decode)
-- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`) (in progress: dcmtagger-visible-nodes)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
@@ -34,6 +33,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`)
 - [x] Performance A: cache built trees per sort order (prebuild in background after start)
       plus flat lowercase search index and O(1) sibling index; layout-tag rebuilds stay (approved 2026-12-20)
 - [x] Tag sort orders 2/3: group by patient/study/series (compact hierarchy like order 4), per-series stats/diffs, single series unchanged (approved 2026-12-20)

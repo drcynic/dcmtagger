@@ -802,7 +802,7 @@ impl<'a> App<'a> {
     /// Rebuilds the tag-sorted tree, keeping open nodes by index path and the selection by its source (else index path).
     fn rebuild_tag_tree(&mut self) {
         let tree = &self.tree_widget;
-        let open: Vec<_> = tree.open_nodes.iter().filter_map(|&id| tree.index_path(tree.root_id, id)).collect();
+        let open: Vec<_> = tree.open_ids().filter_map(|id| tree.index_path(tree.root_id, id)).collect();
         let selected_path = tree.index_path(tree.root_id, tree.selected_id);
         let selected_source = tree
             .nodes
@@ -814,8 +814,11 @@ impl<'a> App<'a> {
         self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
         let tree = &mut self.tree_widget;
         let root_id = tree.root_id;
-        let open_ids: Vec<_> = open.iter().filter_map(|path| tree.node_at_path(root_id, path)).collect();
-        tree.open_nodes.extend(open_ids);
+        for path in &open {
+            if let Some(id) = tree.node_at_path(root_id, path) {
+                tree.set_open(id, true);
+            }
+        }
         let by_source = selected_source.and_then(|(tag, filename)| {
             tree.nodes
                 .iter()
@@ -853,7 +856,7 @@ impl<'a> App<'a> {
                 .then(|| tree.index_path(tree.root_id, tree.selected_id))
                 .flatten(),
             selected,
-            open: tree.open_nodes.iter().filter_map(|&id| self.file_anchor(id)).collect(),
+            open: tree.open_ids().filter_map(|id| self.file_anchor(id)).collect(),
         }
     }
 
@@ -862,7 +865,7 @@ impl<'a> App<'a> {
     fn restore_tree_state(&mut self, state: &TreeState, keep_other_selection: bool) {
         for anchor in &state.open {
             if let Some(id) = self.node_for_anchor(anchor) {
-                self.tree_widget.open_nodes.insert(id);
+                self.tree_widget.set_open(id, true);
             }
         }
         let root_id = self.tree_widget.root_id;
@@ -1365,9 +1368,7 @@ impl<'a> App<'a> {
 
     fn move_to_last(&mut self) {
         self.debug("G -> move to last");
-        if let Some(&last_id) = self.tree_widget.visible_nodes().last() {
-            self.tree_widget.selected_id = last_id;
-        }
+        self.tree_widget.selected_id = self.tree_widget.last_visible();
     }
 
     fn toggle_node(&mut self) {
@@ -1399,8 +1400,8 @@ impl<'a> App<'a> {
         self.debug("h/← -> move up tree");
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
-        if !cur.children.is_empty() && self.tree_widget.open_nodes.contains(&cur_id) {
-            self.tree_widget.open_nodes.remove(&cur_id);
+        if !cur.children.is_empty() && self.tree_widget.is_open(&cur_id) {
+            self.tree_widget.set_open(cur_id, false);
         } else if let Some(parent_id) = cur.parent_id {
             self.tree_widget.selected_id = parent_id;
         }
@@ -1411,10 +1412,10 @@ impl<'a> App<'a> {
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
-            if self.tree_widget.open_nodes.contains(&cur_id) {
+            if self.tree_widget.is_open(&cur_id) {
                 self.tree_widget.selected_id = cur.children[0];
             } else {
-                self.tree_widget.open_nodes.insert(cur_id);
+                self.tree_widget.set_open(cur_id, true);
             }
         }
     }
@@ -1433,8 +1434,9 @@ impl<'a> App<'a> {
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
-            self.tree_widget.open_nodes.insert(cur_id);
-            self.tree_widget.selected_id = cur.children[0];
+            let first_child = cur.children[0];
+            self.tree_widget.set_open(cur_id, true);
+            self.tree_widget.selected_id = first_child;
         }
     }
 
@@ -1635,9 +1637,7 @@ impl<'a> Widget for &mut App<'a> {
             list_area = main_area;
         }
 
-        // !todo: check if this is fast enough for very large tree with > 150k nodes all opened
-        let visible = self.tree_widget.visible_nodes();
-        let sel_idx = self.tree_widget.scroll_to_selection(&visible, self.page_size);
+        let (sel_idx, num_visible) = self.tree_widget.scroll_to_selection(self.page_size);
 
         let num_files = self.dicom_data.num_files();
         let files_label = format!(" {num_files} file{} ", if num_files == 1 { "" } else { "s" });
@@ -1647,7 +1647,7 @@ impl<'a> Widget for &mut App<'a> {
             status.push(Span::styled(" · ", theme::muted()));
         }
         status.push(Span::styled(
-            format!("{} · {}/{} ", self.sort_label(), sel_idx + 1, visible.len()),
+            format!("{} · {}/{} ", self.sort_label(), sel_idx + 1, num_visible),
             theme::muted(),
         ));
 
@@ -2873,7 +2873,7 @@ mod tests {
     }
 
     fn open_nodes_sorted(app: &App) -> Vec<tree_widget::Id> {
-        let mut ids: Vec<_> = app.tree_widget.open_nodes.iter().copied().collect();
+        let mut ids: Vec<_> = app.tree_widget.open_ids().collect();
         ids.sort();
         ids
     }
@@ -3538,13 +3538,13 @@ mod tests {
     fn cached_tree_gets_the_view_of_a_fresh_build() {
         let mut app = search_app();
         press(&mut app, KeyCode::Char('2'));
-        let fresh_open = app.tree_widget.open_nodes.len();
+        let fresh_open = app.tree_widget.open_count();
         app.tree_widget.expand_recursive(app.tree_widget.root_id);
         app.tree_widget.selected_id = *app.tree_widget.nodes[app.tree_widget.root_id].children.last().unwrap();
 
         press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.tree_widget.open_nodes.len(), fresh_open);
+        assert_eq!(app.tree_widget.open_count(), fresh_open);
         assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
     }
 
@@ -4421,16 +4421,38 @@ mod load_timing {
         println!("first search in a newly built or edited tree (builds the index): {elapsed:?}");
 
         press(&mut app, '1');
-        let (_, expand) = timed(|| app.tree_widget.expand_recursive(root_id));
         let root_id = app.tree_widget.root_id;
+        app.tree_widget.invalidate_rows();
+        let (_, elapsed) = timed(|| app.tree_widget.visible_count());
+        println!("row counts of the active tree from scratch (once per build): {elapsed:?}");
+        let (_, expand) = timed(|| app.tree_widget.expand_recursive(root_id));
         let (visible, elapsed) = timed(|| app.tree_widget.visible_nodes());
         println!(
-            "E on the root: {expand:?}, then visible_nodes per render: {elapsed:?} for {} nodes",
+            "E on the root incl. row counts: {expand:?}; full visible_nodes (old per-render cost): {elapsed:?} for {} nodes",
             visible.len()
         );
-        app.tree_widget.selected_id = *visible.last().unwrap();
-        let (_, elapsed) = timed(|| app.tree_widget.scroll_to_selection(&visible, 40));
-        println!("scroll_to_selection per render with the last node selected: {elapsed:?}");
+        let last_id = *visible.last().unwrap();
+        app.tree_widget.selected_id = last_id;
+        let (_, elapsed) = timed(|| app.tree_widget.scroll_to_selection(40));
+        println!("scroll_to_selection with the last node selected: {elapsed:?}");
+        app.tree_widget.selected_id = root_id;
+        let (_, elapsed) = timed(|| app.tree_widget.scroll_to_selection(40));
+        println!("scroll_to_selection with the first node selected: {elapsed:?}");
+        app.tree_widget.selected_id = last_id;
+        app.show_image = false;
+        let area = Rect::new(0, 0, 160, 50);
+        let mut buf = Buffer::empty(area);
+        let (_, elapsed) = timed(|| app.render(area, &mut buf));
+        println!("full render of the app after E: {elapsed:?}");
+        let deep_id = app.tree_widget.nodes[last_id].parent_id.unwrap();
+        for (name, id) in [("root", root_id), ("a deep node", deep_id)] {
+            let (_, close) = timed(|| app.tree_widget.toggle(id));
+            let (_, open) = timed(|| app.tree_widget.toggle(id));
+            println!("toggle of {name} after E: close {close:?}, open {open:?}");
+        }
+        let (_, elapsed) = timed(|| app.tree_widget.reset_view());
+        println!("reset_view after E (snapshot restore): {elapsed:?}");
+        app.tree_widget.expand_recursive(root_id);
         app.tree_widget.collapse_recursive(root_id);
     }
 }
