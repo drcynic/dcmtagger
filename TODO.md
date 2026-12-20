@@ -19,6 +19,9 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
 - [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
+- [ ] Multi-edit popup: vim keys and Ctrl+n/Ctrl+p, PN component fields (in progress: dcmtagger-pn-fields)
+      vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
+      scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`
 
 ## Done
 
