@@ -5,6 +5,9 @@ the image panel shows a grid of small thumbnails, one per series, each the middl
 has a short label (series number, modality, description). Thumbnails are decoded in the background from disk, cached as
 small RGB images and placed with one Kitty image per thumbnail. Fast navigation must never block on decoding.
 
+
+**Status: approved by the user on 2026-12-20 with all recommendations of the open questions.**
+
 ## Current state
 
 - `App::wanted_image` → `selected_file()` (`nearest_source` of the selection) → one `ImageKey { file, frame }`.

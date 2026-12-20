@@ -6,6 +6,9 @@ view. `Enter` jumps to the element in the tree of the active sort order. The lis
 each file, not from the undo stack, so it always shows the net difference that `w` would write. It stays fast for an
 anonymization of 11k files.
 
+
+**Status: approved by the user on 2026-12-20 with all recommendations of the open questions.**
+
 ## Current state
 
 - `App::modified_files: BTreeSet<String>`: file keys that differ from their saved state. `App::saved_states:
