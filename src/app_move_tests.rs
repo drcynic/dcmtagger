@@ -541,3 +541,11 @@ fn selected_rows_are_highlighted_and_the_title_shows_the_count() {
     press_char(&mut app, 'V');
     assert!(title_text(&mut app).contains(" 3 selected "), "{}", title_text(&mut app));
 }
+
+#[test]
+fn title_shows_no_input_path() {
+    let mut app = app();
+    let title = title_text(&mut app);
+    assert!(!title.contains("dir"), "{title}");
+    assert!(title.contains("dcmtagger"), "{title}");
+}

@@ -434,7 +434,6 @@ fn image_action(show_image: bool, shown: Option<&ImageKey>, wanted: Option<Image
 
 #[derive(Debug, Default)]
 pub struct App<'a> {
-    input_path: String,
     pub dicom_data: DicomData,
     pub tree_widget: tree_widget::TreeWidget,
     /// Trees of the inactive sort orders, kept up to date with edits (or dropped if that is not possible in place).
@@ -522,7 +521,6 @@ impl<'a> App<'a> {
         }
 
         App {
-            input_path: param.input_path,
             dicom_data,
             tree_widget,
             text_area,
@@ -2762,7 +2760,6 @@ impl<'a> Widget for &mut App<'a> {
             .border_type(BorderType::Rounded)
             .border_style(theme::accent())
             .padding(Padding::horizontal(1))
-            .title(Line::from(theme::chip(self.input_path.clone())).centered())
             .title(self.app_title())
             .title_bottom(Line::from(Span::styled(files_label, theme::muted())))
             .title_bottom(Line::from(status).right_aligned());
