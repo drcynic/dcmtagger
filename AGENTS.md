@@ -2,7 +2,7 @@
 
 Terminal UI (TUI) for viewing and editing DICOM tags, written in Rust (edition 2024, toolchain pinned to 1.98 via
 `rust-toolchain.toml`, `rust-version` in `Cargo.toml` and the CI toolchain).
-Author: Daniel Szymanski. Status: proof of concept, active development on `main`.
+Author: Daniel Szymanski. Status: early development (usable, not yet released), active development on `main`.
 
 ## Language
 
