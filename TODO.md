@@ -23,8 +23,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
         previous image/message when the selected node has no file (e.g. group node in tag sort order)
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded (in progress: dcmtagger-is-dir-at-load)
-      folder was removed/renamed, saving writes to the folder path instead of failing. Remember the input type at load time
 - [ ] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving (in progress: dcmtagger-non-utf8-names)
       writes to `<dir>/unknown`
 - [ ] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`; (in progress: dcmtagger-numeric-edit)
@@ -39,6 +37,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded
+      folder was removed/renamed, saving writes to the folder path instead of failing. Remember the input type at load time
 - [x] No `unwrap()` panics in the image render path (`COLUMNS`/`ROWS`/`uint16_slice()`) on 8-bit, compressed or
         multi-frame data, or with `--skip-pixel-data`
 - [x] `tree_sorted_by_tag`: remove `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES`
