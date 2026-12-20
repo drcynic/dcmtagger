@@ -285,6 +285,7 @@ impl<'a> App<'a> {
     }
 
     fn render_footer(&mut self, area: Rect, buf: &mut Buffer) {
+        let image_hints;
         let hints: &[(&str, &str)] = match self.mode {
             Mode::Browse => &[
                 ("j/k", "move"),
@@ -302,20 +303,26 @@ impl<'a> App<'a> {
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
-            Mode::Image => &[
-                ("h/j/k/l", "pan"),
-                ("+/-", "zoom"),
-                ("z", "reset zoom"),
-                (",/.", "frame"),
-                ("space", "play"),
-                ("H/L", "width"),
-                ("J/K", "level"),
-                ("a", "auto W/L"),
-                ("tab/esc", "back"),
-                ("I", "image"),
-                ("?", "help"),
-                ("Q", "quit"),
-            ],
+            Mode::Image => {
+                image_hints = [
+                    ("h/j/k/l", "pan"),
+                    ("+/-", "zoom"),
+                    ("z", "reset zoom"),
+                    (",/.", "frame"),
+                    ("space", "play"),
+                    ("H/L", "width"),
+                    ("J/K", "level"),
+                    ("a", "auto W/L"),
+                    ("tab/esc", "back"),
+                    ("I", "image"),
+                    ("?", "help"),
+                    ("Q", "quit"),
+                ]
+                .into_iter()
+                .filter(|&(key, _)| !matches!(key, "space" | ",/.") || self.shown_image_frames > 1)
+                .collect::<Vec<_>>();
+                &image_hints
+            }
         };
         if matches!(self.mode, Mode::Search) {
             let hints = Line::from(theme::key_hints(hints));
@@ -2221,6 +2228,21 @@ mod tests {
 
         let narrow = render_footer_text(&mut app, 30);
         assert!(narrow.contains("? help  Q quit"), "{narrow}");
+    }
+
+    #[test]
+    fn footer_shows_frame_hints_only_for_multi_frame_images() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.shown_image_frames, 1);
+        let single = render_footer_text(&mut app, 200);
+        assert!(!single.contains("space play"), "{single}");
+        assert!(!single.contains(",/. frame"), "{single}");
+
+        app.shown_image_frames = 3;
+        let multi = render_footer_text(&mut app, 200);
+        assert!(multi.contains("space play"), "{multi}");
+        assert!(multi.contains(",/. frame"), "{multi}");
     }
 
     #[test]

@@ -22,12 +22,12 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported (in progress: dcmtagger-lut-sequences)
-- [ ] Cine: `space play` footer hint is also shown for single-frame images (in progress: dcmtagger-docs-and-hint)
 - [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
-- [ ] Update AGENTS.md architecture/known issues to the current code (status.rs, image mode, cine, pipeline, edit rules) (in progress: dcmtagger-docs-and-hint-2)
 
 ## Done
 
+- [x] Update AGENTS.md architecture/known issues to the current code (status.rs, image mode, cine, pipeline, edit rules)
+- [x] Cine: `space play` footer hint is also shown for single-frame images
 - [x] Manual check of cine playback (confirmed working by the user in WezTerm with enhanced CT data)
 - [x] Cine playback in image mode (requested 2026-12-20): `Space` play/stop, while playing `,`/`.` slower/faster; test data
       `/Users/cynic/dev/atlas/dicom-data/ciartic-data/enhanced-ct` (local only)
