@@ -18,14 +18,14 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
-- [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note
-- [ ] `App::new` uploads a 100x100 dummy image at startup
+- [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale (in progress: dcmtagger-image-color-lut)
+- [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note (in progress: dcmtagger-image-color-lut-2)
+- [ ] `App::new` uploads a 100x100 dummy image at startup (in progress: dcmtagger-image-state-fixes-4)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
-- [ ] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit)
-- [ ] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets
-- [ ] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0
+- [ ] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit) (in progress: dcmtagger-image-state-fixes)
+- [ ] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets (in progress: dcmtagger-image-state-fixes-2)
+- [ ] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0 (in progress: dcmtagger-image-state-fixes-3)
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 
 ## Done
