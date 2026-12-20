@@ -69,6 +69,7 @@ dcmtagger [OPTIONS] <INPUT_PATH>
 ```
   any text             - Search incrementally (case-insensitive) while typing
   Esc                  - Leave and clear search text
+  Backspace            - Leave and clear search text if it is empty
   Enter                - Leave and keep search text
 ```
 

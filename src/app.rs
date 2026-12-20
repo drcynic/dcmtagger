@@ -281,31 +281,14 @@ impl<'a> App<'a> {
                 _ => {}
             },
             Mode::Search => match key_event.code {
-                KeyCode::Esc => {
-                    self.mode = Mode::Browse;
-                    self.text_area.move_cursor(tui_textarea::CursorMove::Head);
-                    self.text_area.delete_line_by_end();
-                    self.text_area.set_cursor_style(Style::default());
-                    self.input_text = None;
-                }
+                KeyCode::Esc => self.cancel_search(),
+                KeyCode::Backspace if self.text_area.lines() == ["/"] => self.cancel_search(),
+                KeyCode::Enter if self.text_area.lines() == ["/"] => self.cancel_search(),
                 KeyCode::Enter => {
                     self.mode = Mode::Browse;
                     self.text_area.set_cursor_style(Style::default());
                 }
-                _ => {
-                    let input = Input::from(key_event);
-                    if self.text_area.input(input) {
-                        let current_text = &self.text_area.lines()[0];
-                        self.input_text = if current_text.is_empty() {
-                            self.mode = Mode::Browse;
-                            self.text_area.set_cursor_style(Style::default());
-                            None
-                        } else {
-                            Some(current_text.to_string())
-                        };
-                        self.try_search(SearchDirection::Forward, self.search_start_node_id);
-                    }
-                }
+                _ => self.edit_search_text(key_event),
             },
             Mode::Edit(ref mut tag_edit) => match tag_edit.handle_key_event(key_event) {
                 tag_edit::State::Updated(new_element) => {
@@ -644,6 +627,31 @@ impl<'a> App<'a> {
         let siblings = self.tree_widget.siblings(self.tree_widget.selected_id);
         for sibling in siblings {
             self.tree_widget.open(sibling);
+        }
+    }
+
+    fn cancel_search(&mut self) {
+        self.mode = Mode::Browse;
+        self.text_area.move_cursor(tui_textarea::CursorMove::Head);
+        self.text_area.delete_line_by_end();
+        self.text_area.set_cursor_style(Style::default());
+        self.input_text = None;
+    }
+
+    fn edit_search_text(&mut self, key_event: KeyEvent) {
+        if !self.text_area.input(Input::from(key_event)) {
+            return;
+        }
+        if let [text] = self.text_area.lines()
+            && text.starts_with('/')
+        {
+            self.input_text = Some(text.clone());
+            self.try_search(SearchDirection::Forward, self.search_start_node_id);
+        } else if self.text_area.lines() == [""] {
+            self.cancel_search();
+        } else {
+            // Edits that remove the `/` prefix or insert a newline (e.g. ctrl+m) are reverted.
+            self.text_area.undo();
         }
     }
 
@@ -1018,5 +1026,102 @@ mod tests {
         app.save_modified_files();
 
         assert_eq!(app.handler_text, "No modified files to save");
+    }
+
+    fn search_app() -> App<'static> {
+        let dicom_data = DicomData::new(Path::new("testdata"), true).unwrap();
+        let mut tree_widget = dicom_data.tree_sorted_by_filename();
+        tree_widget.open(tree_widget.root_id);
+        App {
+            dicom_data,
+            tree_widget,
+            ..Default::default()
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    }
+
+    fn search_line(app: &App) -> String {
+        app.text_area.lines().join("\n")
+    }
+
+    #[test]
+    fn backspace_on_empty_search_leaves_search_like_esc() {
+        let mut app = search_app();
+        type_text(&mut app, "/");
+        assert!(matches!(app.mode, Mode::Search));
+
+        press(&mut app, KeyCode::Backspace);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.input_text, None);
+        assert_eq!(search_line(&app), "");
+    }
+
+    #[test]
+    fn deleting_typed_query_keeps_search_until_backspace_on_prefix() {
+        let mut app = search_app();
+        type_text(&mut app, "/ab");
+        assert_eq!(app.input_text.as_deref(), Some("/ab"));
+
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        assert!(matches!(app.mode, Mode::Search));
+        assert_eq!(search_line(&app), "/");
+
+        press(&mut app, KeyCode::Backspace);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.input_text, None);
+        assert_eq!(search_line(&app), "");
+    }
+
+    #[test]
+    fn search_prefix_cannot_be_removed_or_preceded() {
+        let mut app = search_app();
+        type_text(&mut app, "/ab");
+
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Delete);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+
+        assert!(matches!(app.mode, Mode::Search));
+        assert_eq!(search_line(&app), "/ab");
+        assert_eq!(app.input_text.as_deref(), Some("/ab"));
+    }
+
+    #[test]
+    fn esc_clears_and_enter_keeps_search_text() {
+        let mut app = search_app();
+        type_text(&mut app, "/ab");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.input_text, None);
+
+        type_text(&mut app, "/cd");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.input_text.as_deref(), Some("/cd"));
+
+        type_text(&mut app, "/");
+        assert_eq!(search_line(&app), "/cd");
+    }
+
+    #[test]
+    fn enter_on_empty_search_leaves_without_search_text() {
+        let mut app = search_app();
+        type_text(&mut app, "/a");
+        press(&mut app, KeyCode::Backspace);
+
+        press(&mut app, KeyCode::Enter);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.input_text, None);
     }
 }

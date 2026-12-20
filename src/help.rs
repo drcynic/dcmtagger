@@ -148,6 +148,7 @@ Tree view browsing:
 Search:
   any text             - Search incrementally (case-insensitive) while typing
   Esc                  - Leave and clear search text
+  Backspace            - Leave and clear search text if it is empty
   Enter                - Leave and keep search text
 
 Edit:
