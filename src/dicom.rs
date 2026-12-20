@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -368,10 +369,27 @@ pub fn get_editable_value_string(elem: &TagElement) -> String {
     }
 }
 
+type DistinctValueKey<'a> = Cow<'a, [u8]>;
+
+/// Comparison key for distinct values: the full value without trailing DICOM padding, unlike the truncated display string.
+fn distinct_value_key(elem: &TagElement) -> DistinctValueKey<'_> {
+    use dicom_core::VR;
+    match elem.value() {
+        dicom_core::DicomValue::Primitive(primitive_value) => match elem.vr() {
+            VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV | VR::UN => primitive_value.to_bytes(),
+            _ => match primitive_value.to_str() {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            },
+        },
+        _ => Cow::Owned(get_value_string(elem).into_bytes()),
+    }
+}
+
 pub fn num_distinct_values_and_max_length_by_tag(
     datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
 ) -> HashMap<Tag, (usize, Option<u32>)> {
-    let mut values_by_tag: HashMap<Tag, (HashSet<String>, HashSet<u32>)> = HashMap::new();
+    let mut values_by_tag: HashMap<Tag, (HashSet<DistinctValueKey>, HashSet<u32>)> = HashMap::new();
 
     for dataset in datasets_by_filename.values() {
         for elem in dataset.iter() {
@@ -381,7 +399,7 @@ pub fn num_distinct_values_and_max_length_by_tag(
                 //
             } else {
                 let values_set = values_by_tag.entry(tag).or_default();
-                values_set.0.insert(get_value_string(elem));
+                values_set.0.insert(distinct_value_key(elem));
                 values_set.1.insert(elem.header().len.0);
             }
         }
@@ -849,6 +867,67 @@ mod tests {
             differ.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(4))
         );
+    }
+
+    fn num_distinct_values(tag: Tag, elements: Vec<TagElement>) -> usize {
+        let datasets = elements
+            .into_iter()
+            .enumerate()
+            .map(|(i, elem)| (format!("{i}.dcm"), in_mem_dataset(vec![elem])))
+            .collect();
+        num_distinct_values_and_max_length_by_tag(&datasets)[&tag].0
+    }
+
+    #[test]
+    fn test_distinct_values_differing_only_after_truncation() {
+        let prefix = "x".repeat(MAX_VALUE_CHARS);
+        let a = address_element(&format!("{prefix}A"));
+        let b = address_element(&format!("{prefix}B"));
+        assert_eq!(get_value_string(&a), get_value_string(&b));
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::INSTITUTION_ADDRESS, vec![a, b]), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_differing_only_in_line_break_style() {
+        let a = address_element("Street\r\nTown");
+        let b = address_element("Street\nTown");
+        assert_eq!(get_value_string(&a), get_value_string(&b));
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::INSTITUTION_ADDRESS, vec![a, b]), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_ignore_trailing_padding() {
+        let elements = vec![text_element("Doe^John"), text_element("Doe^John "), text_element("Doe^John\0")];
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::PATIENT_NAME, elements), 1);
+        let uids = vec![
+            DataElement::new(dicom_dictionary_std::tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.3")),
+            DataElement::new(
+                dicom_dictionary_std::tags::STUDY_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from("1.2.3\0"),
+            ),
+        ];
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::STUDY_INSTANCE_UID, uids), 1);
+    }
+
+    #[test]
+    fn test_distinct_values_native_and_string_numbers_are_equal() {
+        let tag = dicom_dictionary_std::tags::NUMBER_OF_FRAMES;
+        let elements = vec![frames_element("5 "), DataElement::new(tag, VR::IS, PrimitiveValue::from(5_i32))];
+        assert_eq!(num_distinct_values(tag, elements), 1);
+    }
+
+    #[test]
+    fn test_distinct_values_binary_differing_after_display_prefix() {
+        let tag = Tag(0x0009, 0x1010);
+        let bytes = |last: u8| {
+            let mut v = vec![0_u8; 40];
+            v[39] = last;
+            DataElement::new(tag, VR::OB, PrimitiveValue::from(v))
+        };
+        let (a, b) = (bytes(1), bytes(2));
+        assert_eq!(get_value_string(&a), get_value_string(&b));
+        assert_eq!(num_distinct_values(tag, vec![a, b, bytes(1)]), 2);
     }
 
     #[test]
