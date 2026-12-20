@@ -390,48 +390,38 @@ impl DicomData {
         self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(|dataset| is_multi_frame(dataset))
     }
 
-    /// Updates the texts of the top-level element nodes of `source` (in the tag-sorted layout all element nodes of its
-    /// tag in the same series, whose field width depends on the other files, and their tag header) to what a rebuild of
-    /// the tree would produce, without invalidating node ids. Does not add or remove nodes, even if the number of distinct
-    /// values or the series of a file changed.
-    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
-        let tag_sorted = tag_sorted && self.has_tag_sorted_layout();
-        let is_match = |node: &tree_widget::TreeNode| {
-            node.source
-                .as_ref()
-                .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
-        };
-        let matching_ids: Vec<_> = match tree_widget.file_node(&source.filename) {
-            Some(file_node) => {
-                let mut ids = Vec::new();
-                let mut stack = vec![file_node];
-                while let Some(id) = stack.pop() {
-                    let node = &tree_widget.nodes[id];
-                    if node.source.is_none() {
-                        stack.extend(&node.children);
-                    } else if is_match(node) {
-                        ids.push(id);
-                    }
+    /// Updates the texts of the top-level element nodes of `sources` (in the tag-sorted layout all element nodes of their
+    /// tags in the same series, whose field width depends on the other files, and their tag headers, each once) to what a
+    /// rebuild of the tree would produce, without invalidating node ids. Does not add or remove nodes, even if the number
+    /// of distinct values or the series of a file changed.
+    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, sources: &[TagSource], tag_sorted: bool) {
+        if tag_sorted && self.has_tag_sorted_layout() {
+            let wanted: HashSet<(Tag, &str)> = sources.iter().map(|s| (s.tag, &*s.filename)).collect();
+            let mut header_ids = Vec::new();
+            let mut seen = HashSet::new();
+            for (id, node) in &tree_widget.nodes {
+                if let Some(source) = &node.source
+                    && wanted.contains(&(source.tag, &*source.filename))
+                    && let Some(header_id) = node.parent_id
+                    && !tree_widget.has_ancestor_with_source(id)
+                    && seen.insert(header_id)
+                {
+                    header_ids.push(header_id);
                 }
-                ids
             }
-            None => tree_widget
-                .nodes
-                .iter()
-                .filter(|(_, node)| is_match(node))
-                .map(|(id, _)| id)
-                .filter(|&id| !tree_widget.has_ancestor_with_source(id))
-                .collect(),
-        };
-        for id in matching_ids {
-            if tag_sorted {
-                if let Some(header_id) = tree_widget.nodes[id].parent_id {
-                    self.refresh_tag_header(tree_widget, header_id);
-                }
-            } else if let Some(elem) = self
+            for header_id in header_ids {
+                self.refresh_tag_header(tree_widget, header_id);
+            }
+            return;
+        }
+        for source in sources {
+            let Some(elem) = self
                 .dicom_obj_for_source(source)
                 .and_then(|dataset| dataset.element(source.tag).ok())
-            {
+            else {
+                continue;
+            };
+            for id in top_level_nodes_of(tree_widget, source) {
                 tree_widget.set_text(id, element_text(elem, source.tag));
             }
         }
@@ -510,6 +500,61 @@ impl DicomData {
         self.root_is_dir
     }
 
+    /// Files of the series of `key` in the order of `tree_sorted_by_study` (InstanceNumber, then filename).
+    pub fn series_files(&self, key: &str) -> Vec<String> {
+        self.series_files_of(&[key])
+    }
+
+    /// Files of all series containing one of `keys`, series by series as in `tree_sorted_by_study`.
+    pub fn series_files_of(&self, keys: &[&str]) -> Vec<String> {
+        self.files_grouped_with(keys, false)
+    }
+
+    /// Files of the study of `key`, series by series as in `tree_sorted_by_study`.
+    pub fn study_files(&self, key: &str) -> Vec<String> {
+        self.files_grouped_with(&[key], true)
+    }
+
+    fn files_grouped_with(&self, keys: &[&str], whole_study: bool) -> Vec<String> {
+        let keys: HashSet<&str> = keys.iter().copied().collect();
+        let contains_key = |series: &SeriesGroup| series.files.iter().any(|&(filename, _)| keys.contains(filename));
+        let mut files = Vec::new();
+        for study in group_by_patient(&self.datasets_by_filename)
+            .iter()
+            .flat_map(|patient| &patient.studies)
+        {
+            let whole = whole_study && study.series.iter().any(contains_key);
+            for series in study.series.iter().filter(|series| whole || contains_key(series)) {
+                files.extend(series.files.iter().map(|&(filename, _)| filename.to_string()));
+            }
+        }
+        files
+    }
+
+    #[cfg(test)]
+    pub fn from_datasets(root_is_dir: bool, datasets: Vec<(&str, Dataset)>) -> Self {
+        DicomData {
+            root_path: PathBuf::from(if root_is_dir { "dir" } else { "file.dcm" }),
+            root_is_dir,
+            datasets_by_filename: datasets.into_iter().map(|(name, ds)| (name.to_string(), Arc::new(ds))).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A file with `elements` and the SOP class/instance UIDs.
+    #[cfg(test)]
+    pub fn test_dataset(elements: Vec<TagElement>) -> Dataset {
+        let mut obj = InMemDicomObject::from_element_iter(elements);
+        obj.put(dicom_core::DataElement::new(
+            tags::SOP_CLASS_UID,
+            dicom_core::VR::UI,
+            "1.2.840.10008.5.1.4.1.1.7",
+        ));
+        obj.put(dicom_core::DataElement::new(tags::SOP_INSTANCE_UID, dicom_core::VR::UI, "1.2.3.4"));
+        obj.with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+            .unwrap()
+    }
+
     /// Patient → study → series → file. `compact` merges a patient with a single study into the study and a study with a
     /// single series into the series. File subtrees are the same as in `tree_sorted_by_filename`. Hierarchy nodes are open.
     pub fn tree_sorted_by_study(&self, compact: bool) -> tree_widget::TreeWidget {
@@ -524,6 +569,37 @@ impl DicomData {
             add_patient_nodes(&mut tree_widget, root_id, &patient, compact, &add_file_nodes);
         }
         tree_widget
+    }
+}
+
+/// The top-level element nodes of `source` in a tree with file subtrees.
+fn top_level_nodes_of(tree_widget: &tree_widget::TreeWidget, source: &TagSource) -> Vec<tree_widget::Id> {
+    let is_match = |node: &tree_widget::TreeNode| {
+        node.source
+            .as_ref()
+            .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
+    };
+    match tree_widget.file_node(&source.filename) {
+        Some(file_node) => {
+            let mut ids = Vec::new();
+            let mut stack = vec![file_node];
+            while let Some(id) = stack.pop() {
+                let node = &tree_widget.nodes[id];
+                if node.source.is_none() {
+                    stack.extend(&node.children);
+                } else if is_match(node) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
+        None => tree_widget
+            .nodes
+            .iter()
+            .filter(|(_, node)| is_match(node))
+            .map(|(id, _)| id)
+            .filter(|&id| !tree_widget.has_ancestor_with_source(id))
+            .collect(),
     }
 }
 
@@ -1764,6 +1840,16 @@ mod tests {
             ("d.dcm", file(&[&doe, &older, &older_series])),
             ("e.dcm", file(&[&adams, &head, &brain])),
         ])
+    }
+
+    #[test]
+    fn test_series_and_study_files_follow_the_study_order() {
+        let data = sample_study_data();
+        assert_eq!(data.series_files("a.dcm"), ["b.dcm", "a.dcm"]);
+        assert_eq!(data.study_files("a.dcm"), ["c.dcm", "b.dcm", "a.dcm"]);
+        assert_eq!(data.series_files("e.dcm"), ["e.dcm"]);
+        assert!(data.series_files("missing.dcm").is_empty());
+        assert_eq!(data.series_files_of(&["a.dcm", "e.dcm", "b.dcm"]), ["e.dcm", "b.dcm", "a.dcm"]);
     }
 
     #[test]

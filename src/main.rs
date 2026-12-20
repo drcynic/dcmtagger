@@ -4,6 +4,7 @@ mod dicom;
 mod dimse;
 mod help;
 mod kitty_image;
+mod multi_edit;
 mod pixel_codec;
 mod receivers;
 mod send_popup;

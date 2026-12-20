@@ -6,7 +6,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Open
 
-- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`) (in progress: dcmtagger-multi-file-edit)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
@@ -32,6 +31,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)
 - [x] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`)
 - [x] Decode compressed transfer syntaxes, phase 1: RLE, JPEG Baseline/Extended 8-bit/Lossless via own `pixel_codec` layer (concept: `docs/plans/compressed-decode.md`)
 - [x] Edit all tag types, phases A + C: string VR validation and multi-values, binary VRs (`docs/plans/edit-all-tag-types.md`)

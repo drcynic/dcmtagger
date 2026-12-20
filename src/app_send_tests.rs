@@ -98,7 +98,7 @@ fn tag_header_of_a_series_with_several_files_offers_the_node_scope() {
         .unwrap()
         .clone();
     let new_element = dicom_core::DataElement::new(tags::PATIENT_ID, dicom_core::VR::LO, dicom_core::PrimitiveValue::from(patient_id));
-    app.execute_cmd(Box::new(TagEditCmd::new("test2.dcm".to_string(), old_element, new_element)));
+    app.execute_cmd(Box::new(BatchEditCmd::single("test2.dcm".to_string(), old_element, new_element)));
     press(&mut app, KeyCode::Char('2'));
     select_node_with_files(&mut app, 2);
     let kinds: Vec<ScopeKind> = scope_counts(&app).into_iter().map(|(kind, _, _)| kind).collect();

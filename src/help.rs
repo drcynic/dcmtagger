@@ -181,6 +181,7 @@ const fn raw_help_text() -> &'static str {
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
   i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
+  m                    - Set a tag in many files at once (series of the selected file, or files below the node)
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
@@ -230,6 +231,13 @@ Edit:
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
   \                    - Separates values of multi-valued elements
+
+Multi-edit:
+  Tab/shift+Tab        - Next/previous field
+  ←/→/Space            - Change the focused choice (scope, mode, order, add missing)
+  ↑/↓/page-up/down     - Scroll the preview
+  Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
+  Esc                  - Leave and discard changes
 
 Image:
   h/←/l/→              - Pan left/right (when zoomed in)

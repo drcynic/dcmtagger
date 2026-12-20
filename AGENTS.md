@@ -62,9 +62,10 @@ src/
 ├── main.rs          Entry point: parse CLI, load data (progress on stderr), ratatui::init, bracketed paste (also disabled from the panic hook), App::run, restore
 ├── app.rs           App state, modes, key handling, rendering (tree, image panel, footer), undo/redo, image/cine state
 ├── app_send_tests.rs Tests of the send integration (child module of app, kept out of app.rs to limit merge conflicts)
-├── app_cmd.rs       Command pattern: trait AppCmd, TagEditCmd, MacroCmd (prepared, unused)
+├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
+├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
@@ -81,7 +82,7 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
   orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
-- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image` | `Send(Box<SendPopup>)`.
+- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
@@ -89,7 +90,7 @@ src/
   `Clone` is cheap (shared headers, `dicom_obj_for_source_mut` copies a header on write via `Arc::make_mut`); used as snapshot for the prebuild.
   Tag statistics (distinct values / max length per tag) are not stored; they are computed per series while building the tag order.
 - File key: the path relative to `root_path` with `/` separators (`lung-ct/IM0001`; the bare file name for a flat directory or a single-file
-  input). Used by `datasets_by_filename`, `TagSource.filename`, `TagEditCmd.filename`, `ImageKey.file` and `modified_files`; the file path is
+  input). Used by `datasets_by_filename`, `TagSource.filename`, `ElementChange.filename`, `ImageKey.file` and `modified_files`; the file path is
   `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
 - `TagSource { tag, filename: Arc<str> }`: links a tree node to its top-level element in a dataset (no path into sequences).
@@ -139,13 +140,15 @@ src/
    before its next tree. Missing orders are requested again after invalidations. Large trees are freed in a background thread.
 3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
-4. `State::Updated(elem)` → `TagEditCmd { filename, old_element, new_element }` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
-   `TagEditCmd::apply` writes the element (`put_element`), calls `App::refresh_nodes_for(source)`
-   (updates node texts in place, in tag order the tag header and its element nodes from the statistics of their series; in study order a change
-   of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes; in tag order it rebuilds the tree, keeping open
-   nodes by index path and the selection by its source), marks the file as modified; the image is reloaded. An in-place refresh of the active
+4. `State::Updated(elem)` → `BatchEditCmd::single(filename, old, new)` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
+   All data changes go through `BatchEditCmd` (see "Batch edits" below): it writes the elements, marks the files as modified, calls
+   `App::refresh_image_dataset` per file and then `App::refresh_after_batch(sources, structural)` once
+   (updates node texts in place, in tag order each affected tag header and its element nodes once from the statistics of their series; in study
+   order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes; in tag order it rebuilds the tree,
+   keeping open nodes by index path and the selection by its source); the image is reloaded. An in-place refresh of the active
    tag-sorted tree sets `tree_needs_rebuild` (its nodes may differ from a fresh build). Cached trees: filename tree refreshed in place, study
    trees refreshed in place unless a layout tag changed (then dropped), tag-sorted trees always dropped; dropped orders are prebuilt again.
+   A structural change (an element inserted or removed) drops all cached trees and rebuilds the active tree once with its state restored.
    In file subtrees the refresh only walks the subtree of the file (`TreeWidget::file_node`).
 5. `w` saves all modified files via `DicomData::save_file(key)`: canonicalizes the path (writes through symlinks), refuses with
    "changed on disk since loading" if mtime or size differ from `file_stamps`, builds the file with `full_dataset` (header from memory,
@@ -154,12 +157,36 @@ src/
 6. Quit only with `Q`; with unsaved changes the first `Q` warns, a second `Q` in a row discards and quits.
 7. Status: `App::debug`/`info`/`warn`/`error` set `StatusLine`; the footer shows the latest non-debug message, debug messages
    (key/navigation traces) only with `-d/--debug`. Cleared on the next key press in browse/image mode.
-8. Bracketed paste: `Event::Paste` goes to the search line (first line only) or the edit popup; ignored elsewhere.
+8. Bracketed paste: `Event::Paste` goes to the search line (first line only), the edit popup or the focused multi-edit field (first line);
+   ignored elsewhere.
 9. Send: `s` opens `Mode::Send`; receivers come from `receivers::load` (path from `ConfigPaths::from_env`, set in `main.rs` via
    `App::with_config_paths`; tests pass explicit temp paths), the last used receiver from `state.toml`. Scopes: selected file, selected node
    (`TreeWidget::files_below`), modified, all. `Enter` starts a `SendJob` on a `DicomData` clone (edits in memory are sent,
    `full_dataset_checked` refuses files changed on disk); `App::run` polls it via `receive_send_events`. While sending, the title shows a
    chip, `w` is blocked and `Q` needs a second press. TLS receivers are rejected for now.
+10. Multi-edit: `m` → `App::open_multi_edit` (all sort orders). On a top-level element: its tag/VR, scopes Series / Study / Subtree (files
+    below the parent of the file node), identical file sets offered once. On a tag header (orders 2/3): its series (`DicomData::series_files`,
+    so files without the tag are included). On any other node: the files below it (`multi_edit::file_keys_under`, in tag order expanded to
+    whole series via `series_files_of`) and the tag is typed in (`resolve_tag`: hex or keyword, VR from the dictionary or an existing element).
+    Elements inside sequences, `SQ` and binary VRs are refused. `multi_edit::compute_preview` (pure) builds one row per file from the values
+    before the edit: same value, sequence (start + i × step; integer VRs need integer start/step, decimals via `format_decimal`, text VRs
+    substitute `{n}`; ordered by InstanceNumber, tree order or slice position) or slice position (IPP · (row × col) of IOP, DS/FL/FD only).
+    Values go through `tag_edit::build_value` and `check_in_dataset` (character set of each file); rows are Changed / Added /
+    Unchanged / Missing (adding off) / Error. Enter applies only without errors and with at least one change, as one `BatchEditCmd` of
+    the changed and added files.
+
+### Batch edits (`app_cmd.rs`, shared by multi-edit, move series and anonymization)
+
+- `ElementChange { filename, tag, old: Option<TagElement>, new: Option<TagElement> }`: one top-level element of one file; `None` means
+  absent, so `Some → Some` replaces, `None → Some` inserts and `Some → None` removes (`is_structural` for the latter two).
+- `BatchEditCmd { label, changes: Vec<ElementChange> }` (`new(label, changes)`, `single(filename, old, new)` for one replacement) is the
+  only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both mark
+  the files modified, refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
+  (`Update: applied <label>` / `Undo: reverted <label>`). Build the changes with the real old elements and skip files whose value would not
+  change, so undo restores exactly and untouched files are not marked modified.
+- `App::refresh_after_batch(sources: &[TagSource], structural)`: bumps the prebuild generation once, refreshes or drops the cached trees,
+  refreshes the active tree in place or rebuilds it once (state restored), restarts the prebuild once. `DicomData::refresh_nodes_for(tree,
+  sources, tag_sorted)` refreshes each tag header only once.
 
 ### Image Display (`kitty_image.rs`, `App::update_image` / `place_image`)
 
@@ -181,7 +208,7 @@ src/
 - Upload: RGB via Kitty graphics protocol in 4096-byte chunks (`KittyImage::upload`). Zoom/pan only re-send the placement with a source
   rectangle (`compute_placement`), no re-upload; W/L changes re-window the cached `DecodedImage` and re-upload. Cell ratio from `window_size()`.
 - The image is reloaded only when file or frame changes (`image_action`), after edits/undo/redo and sort changes.
-- The placement is hidden while the help overlay or edit popup is open, and restored without re-upload.
+- The placement is hidden while the help overlay, edit popup or multi-edit popup is open, and restored without re-upload.
 - Image mode (`Tab`, only when an image is shown): pan, zoom, W/L, frames, cine; keys see `README.md` / `help.rs`. A user-adjusted window
   is kept for the same series (or the same file without SeriesInstanceUID) and across frames.
 - Multi-frame: `,`/`.` step frames (also in browse mode), "Frame n/N" in the panel title.
@@ -197,7 +224,7 @@ Tracked in `TODO.md`. Work on tasks strictly following the `work-on-task` skill 
 
 - Error handling: `anyhow::Result` at boundaries (loading); otherwise report via `App::error`/`warn`/`info` instead of panicking (see Data Flow 7).
 - New user actions: key in `App::handle_key_event` (matching `Mode`) + method on `App` + entry in `help.rs` **and** `README.md` (same section and line; unit tests in `help.rs` fail on drift).
-- Data-changing actions are implemented as `AppCmd` so undo/redo works.
+- Data-changing actions are implemented as `AppCmd` so undo/redo works; element changes always use `BatchEditCmd` (one undo step, one refresh).
 - Let chains (`if let ... && let ...`) are already used (edition 2024).
 - Unit tests inline in `#[cfg(test)] mod tests` within the respective module. UI is tested headless by rendering into a
   `ratatui::buffer::Buffer` (e.g. `render_footer_text`); image output by writing escape sequences into a `Vec<u8>`.

@@ -27,6 +27,7 @@ and reported. Only the headers are kept in memory; the pixel data of a file is r
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
   i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
+  m                    - Set a tag in many files at once (series of the selected file, or files below the node)
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
@@ -88,6 +89,25 @@ OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
   \                    - Separates values of multi-valued elements
+```
+
+### Multi-edit
+
+`m` sets one top-level tag in many files at once. On an element the tag comes from that element and the scope is the series
+of its file (switchable to its study or the directory/hierarchy node above the file); on a tag header (sort orders 2 and 3)
+it is the whole series; on any other node the tag is typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
+scope is the files below the node. Modes: the same value for all files, a sequence (start + step, ordered by
+InstanceNumber, tree order or slice position; text VRs put `{n}` where the counter goes) or the slice position
+(ImagePositionPatient projected onto the normal of ImageOrientationPatient, for DS/FL/FD). Files without the tag get it
+added unless "Add missing" is off. The preview shows every file with its old and new value; files whose value does not
+change are skipped.
+
+```
+  Tab/shift+Tab        - Next/previous field
+  ←/→/Space            - Change the focused choice (scope, mode, order, add missing)
+  ↑/↓/page-up/down     - Scroll the preview
+  Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
+  Esc                  - Leave and discard changes
 ```
 
 ### Image

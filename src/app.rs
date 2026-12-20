@@ -20,11 +20,12 @@ use ratatui::{
 };
 use tui_textarea::{Input, TextArea};
 
-use crate::app_cmd::{AppCmd, TagEditCmd};
+use crate::app_cmd::{AppCmd, BatchEditCmd};
 use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, DecodedImage, FrameCache, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, Window};
+use crate::multi_edit::{self, MultiEdit};
 use crate::receivers::ConfigPaths;
 use crate::send_popup::{self, SendAction, SendPopup, SendState};
 use crate::status::{StatusLevel, StatusLine};
@@ -50,6 +51,7 @@ enum Mode {
     Help(HelpOverlay),
     Search,
     Edit(Box<TagEdit>),
+    MultiEdit(Box<MultiEdit>),
     Image,
     Send(Box<SendPopup>),
 }
@@ -434,7 +436,7 @@ impl<'a> App<'a> {
                 ("h/l", "fold"),
                 ("/", "search"),
                 ("n/N", "next/prev"),
-                ("i", "edit"),
+                ("i/m", "edit/multi"),
                 ("1-4", "sort"),
                 ("u/r", "undo/redo"),
                 ("w", "save"),
@@ -445,6 +447,7 @@ impl<'a> App<'a> {
             ],
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
+            Mode::MultiEdit(_) => &[("enter", "apply"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
             Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
             Mode::Image => {
@@ -546,6 +549,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('i') => {
                     self.switch_to_edit_mode();
                 }
+                KeyCode::Char('m') => self.open_multi_edit(),
                 KeyCode::Up if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_prev_sibling(),
                 KeyCode::Char('K') => self.move_to_prev_sibling(),
                 KeyCode::Down if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_next_sibling(),
@@ -639,7 +643,7 @@ impl<'a> App<'a> {
                         && let Some(old_element) = dataset.element(source.tag).ok().cloned()
                     {
                         let filename = source.filename.to_string();
-                        self.execute_cmd(Box::new(TagEditCmd::new(filename, old_element, new_element)));
+                        self.execute_cmd(Box::new(BatchEditCmd::single(filename, old_element, new_element)));
                     }
                     self.mode = Mode::Browse;
                 }
@@ -652,6 +656,14 @@ impl<'a> App<'a> {
                 let action = popup.handle_key_event(key_event, self.send.job.as_ref());
                 self.apply_send_action(action);
             }
+            Mode::MultiEdit(ref mut multi_edit) => match multi_edit.handle_key_event(key_event, &self.dicom_data) {
+                multi_edit::State::Apply(cmd) => {
+                    self.mode = Mode::Browse;
+                    self.execute_cmd(Box::new(cmd));
+                }
+                multi_edit::State::Canceled => self.mode = Mode::Browse,
+                multi_edit::State::Editing => {}
+            },
             Mode::Help(ref mut help_overlay) => match key_event.code {
                 KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Esc => self.hide_help(),
                 KeyCode::Up | KeyCode::Char('k') => help_overlay.scroll_up(),
@@ -669,6 +681,7 @@ impl<'a> App<'a> {
                 self.apply_search_text_edit(modified);
             }
             Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
+            Mode::MultiEdit(ref mut multi_edit) => multi_edit.handle_paste(text, &self.dicom_data),
             Mode::Browse | Mode::Help(_) | Mode::Image | Mode::Send(_) => {}
         }
     }
@@ -721,46 +734,116 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Updates all trees after the element of `source` changed.
-    pub fn refresh_nodes_for(&mut self, source: &TagSource) {
+    /// Opens the multi-edit popup for the selected element (scope: its series, study or subtree), tag header (its series)
+    /// or other node (the files below it, tag entered in the popup).
+    fn open_multi_edit(&mut self) {
+        let tree = &self.tree_widget;
+        let id = tree.selected_id;
+        if tree.has_ancestor_with_source(id) {
+            self.warn("multi-edit of elements inside sequences is not supported");
+            return;
+        }
+        let Some(node) = tree.nodes.get(id) else { return };
+        let header_source = (node.source.is_none() && tree.file_node_of(id).is_none())
+            .then(|| node.children.first().and_then(|&child| tree.nodes[child].source.as_ref()))
+            .flatten();
+        let (element, scopes) = match node.source.as_ref().or(header_source) {
+            Some(source) => {
+                let Some(element) = self
+                    .dicom_data
+                    .dicom_obj_for_source(source)
+                    .and_then(|ds| ds.element(source.tag).ok())
+                else {
+                    self.warn("no editable tag selected");
+                    return;
+                };
+                if !multi_edit::is_editable_vr(element.header().vr) {
+                    self.warn("no editable tag selected");
+                    return;
+                }
+                let series = multi_edit::ScopeOption::new(multi_edit::Scope::Series, self.dicom_data.series_files(&source.filename));
+                let mut scopes = vec![series];
+                if node.source.is_some() {
+                    scopes.push(multi_edit::ScopeOption::new(
+                        multi_edit::Scope::Study,
+                        self.dicom_data.study_files(&source.filename),
+                    ));
+                    if let Some(file_node) = tree.file_node(&source.filename)
+                        && let Some(parent_id) = tree.nodes[file_node].parent_id
+                    {
+                        scopes.push(multi_edit::ScopeOption::new(multi_edit::Scope::Subtree, self.files_under(parent_id)));
+                    }
+                }
+                (Some(element), scopes)
+            }
+            None => (
+                None,
+                vec![multi_edit::ScopeOption::new(multi_edit::Scope::Selection, self.files_under(id))],
+            ),
+        };
+        if scopes[0].files.is_empty() {
+            self.warn("no files in scope");
+            return;
+        }
+        let multi_edit = MultiEdit::new(element, scopes, &self.dicom_data);
+        self.mode = Mode::MultiEdit(Box::new(multi_edit));
+    }
+
+    /// Files below `id` in tree order; in the tag-sorted orders always whole series, since files without a shown tag
+    /// have no node there.
+    fn files_under(&self, id: tree_widget::Id) -> Vec<String> {
+        let files = multi_edit::file_keys_under(&self.tree_widget, id);
+        if !self.sort_order.is_tag_sorted() {
+            return files;
+        }
+        let keys: Vec<&str> = files.iter().map(String::as_str).collect();
+        self.dicom_data.series_files_of(&keys)
+    }
+
+    /// Updates all trees once after the elements of `sources` changed (`structural`: elements were inserted or removed):
+    /// node texts are refreshed in place where possible, otherwise the active tree is rebuilt once with its state
+    /// restored and cached trees are dropped; the background prebuild restarts once.
+    pub fn refresh_after_batch(&mut self, sources: &[TagSource], structural: bool) {
+        if sources.is_empty() {
+            return;
+        }
         self.prebuild.generation.fetch_add(1, Ordering::SeqCst);
-        let layout_tag = dicom::STUDY_LAYOUT_TAGS.contains(&source.tag);
-        self.refresh_cached_trees(source, layout_tag);
-        self.refresh_active_tree(source, layout_tag);
+        let layout_tag = sources.iter().any(|source| dicom::STUDY_LAYOUT_TAGS.contains(&source.tag));
+        self.refresh_cached_trees(sources, layout_tag, structural);
+        self.refresh_active_tree(sources, layout_tag, structural);
         self.start_prebuild();
     }
 
-    fn refresh_active_tree(&mut self, source: &TagSource, layout_tag: bool) {
+    fn refresh_active_tree(&mut self, sources: &[TagSource], layout_tag: bool, structural: bool) {
         let tag_sorted = self.sort_order.is_tag_sorted();
-        if layout_tag {
-            if let SortOrder::Study { .. } = self.sort_order {
-                let state = self.tree_state();
-                self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
-                self.restore_tree_state(&state, true);
-                return;
-            }
-            if tag_sorted {
-                self.rebuild_tag_tree();
-                return;
-            }
+        if tag_sorted && (layout_tag || structural) {
+            self.rebuild_tag_tree();
+            return;
         }
-        self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
+        if structural || (layout_tag && matches!(self.sort_order, SortOrder::Study { .. })) {
+            let state = self.tree_state();
+            self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
+            self.restore_tree_state(&state, true);
+            return;
+        }
+        self.dicom_data.refresh_nodes_for(&mut self.tree_widget, sources, tag_sorted);
         self.tree_needs_rebuild |= tag_sorted;
     }
 
     /// Element texts in file subtrees are refreshed in place; trees whose nodes may change are dropped. In the tag-sorted
     /// orders any edit can change the per-series statistics and with them which tags and series are shown.
-    fn refresh_cached_trees(&mut self, source: &TagSource, layout_tag: bool) {
+    fn refresh_cached_trees(&mut self, sources: &[TagSource], layout_tag: bool, structural: bool) {
         let mut dropped = Vec::new();
         for order in SortOrder::ALL {
             let Some(tree) = self.tree_cache.get_mut(&order) else { continue };
-            let keep = match order {
-                SortOrder::Filename => true,
-                SortOrder::Study { .. } => !layout_tag,
-                SortOrder::Tag | SortOrder::TagWithDiffs => false,
-            };
+            let keep = !structural
+                && match order {
+                    SortOrder::Filename => true,
+                    SortOrder::Study { .. } => !layout_tag,
+                    SortOrder::Tag | SortOrder::TagWithDiffs => false,
+                };
             if keep {
-                self.dicom_data.refresh_nodes_for(tree, source, false);
+                self.dicom_data.refresh_nodes_for(tree, sources, false);
             } else {
                 dropped.extend(self.tree_cache.remove(&order));
             }
@@ -1614,7 +1697,7 @@ impl<'a> App<'a> {
 
     /// Kitty images are drawn above the text, so they would cover the help overlay and the edit popup.
     fn image_covered_by_overlay(&self) -> bool {
-        matches!(self.mode, Mode::Help(_) | Mode::Edit(_) | Mode::Send(_))
+        matches!(self.mode, Mode::Help(_) | Mode::Edit(_) | Mode::MultiEdit(_) | Mode::Send(_))
     }
 
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
@@ -1785,6 +1868,7 @@ impl<'a> Widget for &mut App<'a> {
             Mode::Help(ref mut help_overlay) => help_overlay.render(area, buf),
             Mode::Edit(ref mut tag_edit) => tag_edit.render(area, buf),
             Mode::Send(ref mut popup) => popup.render(area, buf, &self.send),
+            Mode::MultiEdit(ref mut multi_edit) => multi_edit.render(area, buf),
             _ => {}
         }
 
@@ -1858,6 +1942,7 @@ mod tests {
         let mut app = App::default();
         let wide = render_footer_text(&mut app, 200);
         assert!(wide.contains("j/k move"), "{wide}");
+        assert!(wide.contains("i/m edit/multi"), "{wide}");
         assert!(wide.contains("? help  Q quit"), "{wide}");
 
         let narrow = render_footer_text(&mut app, 40);
@@ -2208,7 +2293,7 @@ mod tests {
             .clone();
         let filename = source.filename.to_string();
 
-        app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
+        app.execute_cmd(Box::new(BatchEditCmd::single(filename, element.clone(), element)));
         assert_eq!(app.shown_image_file(), None);
         select_and_update(&mut app, node_id);
 
@@ -2666,7 +2751,7 @@ mod tests {
             .unwrap()
             .clone();
         let filename = source.filename.to_string();
-        app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
+        app.execute_cmd(Box::new(BatchEditCmd::single(filename, element.clone(), element)));
     }
 
     #[test]
@@ -3300,7 +3385,7 @@ mod tests {
             .unwrap()
             .clone();
         let new_element = crate::dicom::TagElement::new(source.tag, VR::PN, dicom_core::PrimitiveValue::from("Edited^Name"));
-        let cmd = TagEditCmd::new(source.filename.to_string(), old_element, new_element);
+        let cmd = BatchEditCmd::single(source.filename.to_string(), old_element, new_element);
         app.execute_cmd(Box::new(cmd));
     }
 
@@ -3416,7 +3501,7 @@ mod tests {
         mark_trees_outdated(app);
     }
 
-    /// For data changed directly in tests, bypassing `refresh_nodes_for`.
+    /// For data changed directly in tests, bypassing `refresh_after_batch`.
     fn mark_trees_outdated(app: &mut App) {
         app.tree_cache.clear();
         app.tree_needs_rebuild = true;
@@ -3442,7 +3527,7 @@ mod tests {
         };
         let old_element = app.dicom_data.dicom_obj_for_source(&source).unwrap().element(tag).unwrap().clone();
         let new_element = crate::dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::from(value));
-        app.execute_cmd(Box::new(TagEditCmd::new(filename.to_string(), old_element, new_element)));
+        app.execute_cmd(Box::new(BatchEditCmd::single(filename.to_string(), old_element, new_element)));
     }
 
     fn selected_source(app: &App) -> Option<(dicom_core::Tag, String)> {
@@ -4568,6 +4653,250 @@ mod tests {
         press(&mut app, KeyCode::Char('w'));
         assert_eq!(status_text(&app), "Saved 1 file(s)");
     }
+
+    fn multi_edit_element(tag: dicom_core::Tag, vr: VR, value: &str) -> crate::dicom::TagElement {
+        dicom_core::DataElement::new(tag, vr, dicom_core::PrimitiveValue::from(value))
+    }
+
+    /// Four files of one series: InstanceNumber 3, 1, 2 and none; SliceLocation in all but d.dcm.
+    fn multi_edit_app() -> App<'static> {
+        let file = |instance: Option<&str>, location: Option<&str>| {
+            let item = InMemDicomObject::from_element_iter([multi_edit_element(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, "9.9")]);
+            let mut elements = vec![
+                multi_edit_element(tags::PATIENT_ID, VR::LO, "P1"),
+                multi_edit_element(tags::PATIENT_NAME, VR::PN, "Doe^John"),
+                multi_edit_element(tags::STUDY_INSTANCE_UID, VR::UI, "1.1"),
+                multi_edit_element(tags::SERIES_INSTANCE_UID, VR::UI, "1.1.1"),
+                multi_edit_element(tags::MANUFACTURER, VR::LO, "Acme"),
+                dicom_core::DataElement::new(
+                    tags::REFERENCED_IMAGE_SEQUENCE,
+                    VR::SQ,
+                    dicom_core::value::DataSetSequence::from(vec![item]),
+                ),
+            ];
+            elements.extend(instance.map(|value| multi_edit_element(tags::INSTANCE_NUMBER, VR::IS, value)));
+            elements.extend(location.map(|value| multi_edit_element(tags::SLICE_LOCATION, VR::DS, value)));
+            DicomData::test_dataset(elements)
+        };
+        let data = DicomData::from_datasets(
+            true,
+            vec![
+                ("a.dcm", file(Some("3"), Some("5"))),
+                ("b.dcm", file(Some("1"), Some("1"))),
+                ("c.dcm", file(Some("2"), Some("1"))),
+                ("d.dcm", file(None, None)),
+            ],
+        );
+        let param = AppParameter {
+            input_path: "dir".to_string(),
+            debug: false,
+        };
+        App::new(param, data)
+    }
+
+    fn value_of(app: &App, file: &str, tag: dicom_core::Tag) -> Option<String> {
+        dicom::trimmed_string(app.dicom_data.dataset(file).unwrap(), tag)
+    }
+
+    fn values_of(app: &App, tag: dicom_core::Tag) -> Vec<Option<String>> {
+        ["a.dcm", "b.dcm", "c.dcm", "d.dcm"]
+            .iter()
+            .map(|file| value_of(app, file, tag))
+            .collect()
+    }
+
+    fn select_element(app: &mut App, file: &str, tag: dicom_core::Tag) {
+        let id = element_node(app, file, tag);
+        app.tree_widget.selected_id = id;
+        app.tree_widget.open(app.tree_widget.nodes[id].parent_id.unwrap());
+    }
+
+    fn replace_field_text(app: &mut App, text: &str) {
+        for _ in 0..20 {
+            press(app, KeyCode::Backspace);
+        }
+        type_text(app, text);
+    }
+
+    fn some(values: &[&str]) -> Vec<Option<String>> {
+        values.iter().map(|value| (!value.is_empty()).then(|| value.to_string())).collect()
+    }
+
+    #[test]
+    fn multi_edit_renumbers_instance_numbers_with_one_rebuild_per_apply_undo_and_redo() {
+        let mut app = multi_edit_app();
+        press(&mut app, KeyCode::Char('4'));
+        select_element(&mut app, "b.dcm", tags::INSTANCE_NUMBER);
+        press(&mut app, KeyCode::Char('m'));
+        assert!(matches!(app.mode, Mode::MultiEdit(_)));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Tab);
+        replace_field_text(&mut app, "10");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Tab);
+        }
+        press(&mut app, KeyCode::Char(' '));
+        let builds = app.tree_builds;
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(values_of(&app, tags::INSTANCE_NUMBER), some(&["12", "10", "11", ""]));
+        assert_eq!(app.modified_files, ["a.dcm", "b.dcm", "c.dcm"].map(String::from).into());
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.tree_builds, builds + 1);
+        assert_eq!(status_text(&app), "Update: applied (0020,0013) in 3 files");
+        assert_eq!(selected_source(&app), Some((tags::INSTANCE_NUMBER, "b.dcm".to_string())));
+        assert_matches_fresh_build(&app, "after multi-edit");
+
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(values_of(&app, tags::INSTANCE_NUMBER), some(&["3", "1", "2", ""]));
+        assert_eq!(app.tree_builds, builds + 2);
+        assert_eq!(status_text(&app), "Undo: reverted (0020,0013) in 3 files");
+        assert_matches_fresh_build(&app, "after undo");
+
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(values_of(&app, tags::INSTANCE_NUMBER), some(&["12", "10", "11", ""]));
+        assert_eq!(app.tree_builds, builds + 3);
+        assert_matches_fresh_build(&app, "after redo");
+    }
+
+    #[test]
+    fn multi_edit_of_a_non_layout_tag_refreshes_active_and_cached_trees_in_place() {
+        let mut app = multi_edit_app();
+        visit_all_orders(&mut app);
+        select_element(&mut app, "a.dcm", tags::MANUFACTURER);
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Tab);
+        replace_field_text(&mut app, "Other");
+        let builds = app.tree_builds;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(values_of(&app, tags::MANUFACTURER), some(&["Other"; 4]));
+        assert_eq!(app.tree_builds, builds);
+        assert_matches_fresh_build(&app, "after multi-edit");
+        let study = SortOrder::Study { all_levels: false };
+        let cached = app.tree_cache.get(&study).expect("study tree stays cached");
+        let fresh = study.build_tree(&app.dicom_data);
+        assert_eq!(node_texts(cached), node_texts(&fresh));
+    }
+
+    #[test]
+    fn multi_edit_adds_missing_elements_and_undo_removes_them() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "a.dcm", tags::SLICE_LOCATION);
+        let open_before = app.tree_widget.open_ids().count();
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Tab);
+        replace_field_text(&mut app, "7");
+        let builds = app.tree_builds;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(values_of(&app, tags::SLICE_LOCATION), some(&["7"; 4]));
+        assert_eq!(app.tree_builds, builds + 1);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(selected_source(&app), Some((tags::SLICE_LOCATION, "a.dcm".to_string())));
+        assert_eq!(app.tree_widget.open_ids().count(), open_before);
+        element_node(&app, "d.dcm", tags::SLICE_LOCATION);
+        assert_matches_fresh_build(&app, "after adding");
+
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(values_of(&app, tags::SLICE_LOCATION), some(&["5", "1", "1", ""]));
+        assert!(
+            !tag_nodes_of(&app, "d.dcm")
+                .iter()
+                .any(|&id| app.tree_widget.nodes[id].source.as_ref().unwrap().tag == tags::SLICE_LOCATION)
+        );
+        assert_eq!(selected_source(&app), Some((tags::SLICE_LOCATION, "a.dcm".to_string())));
+        assert_matches_fresh_build(&app, "after undo");
+    }
+
+    #[test]
+    fn multi_edit_from_a_tag_header_covers_the_whole_series() {
+        let mut app = multi_edit_app();
+        press(&mut app, KeyCode::Char('2'));
+        let header = app
+            .tree_widget
+            .nodes
+            .iter()
+            .find(|(_, node)| node.source.is_none() && node.text.contains("SliceLocation"))
+            .map(|(id, _)| id)
+            .unwrap();
+        app.tree_widget.selected_id = header;
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::BackTab);
+        replace_field_text(&mut app, "3");
+        let builds = app.tree_builds;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(values_of(&app, tags::SLICE_LOCATION), some(&["3", "3", "3", ""]));
+        assert_eq!(app.tree_builds, builds);
+        assert_matches_fresh_build(&app, "after multi-edit in tag order");
+    }
+
+    #[test]
+    fn multi_edit_on_a_hierarchy_node_asks_for_the_tag() {
+        let mut app = multi_edit_app();
+        press(&mut app, KeyCode::Char('2'));
+        app.tree_widget.selected_id = app.tree_widget.root_id;
+        press(&mut app, KeyCode::Char('m'));
+        let Mode::MultiEdit(multi_edit) = &mut app.mode else {
+            panic!("multi-edit not opened");
+        };
+        let area = Rect::new(0, 0, 120, 30);
+        let mut buf = Buffer::empty(area);
+        multi_edit.render(area, &mut buf);
+        let text: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|pos| buf[pos].symbol().to_string())
+            .collect();
+        assert!(text.contains("enter a tag as (gggg,eeee) or a keyword"), "{text}");
+
+        type_text(&mut app, "SliceThickness");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "2");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(values_of(&app, tags::SLICE_THICKNESS), some(&["2"; 4]));
+        assert_matches_fresh_build(&app, "after adding in tag order");
+    }
+
+    #[test]
+    fn multi_edit_is_refused_for_sequences_and_their_elements() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "a.dcm", tags::REFERENCED_IMAGE_SEQUENCE);
+        press(&mut app, KeyCode::Char('m'));
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(status_text(&app), "no editable tag selected");
+
+        let nested = app
+            .tree_widget
+            .nodes
+            .iter()
+            .find(|(id, node)| {
+                node.source.as_ref().is_some_and(|s| s.tag == tags::REFERENCED_SOP_INSTANCE_UID)
+                    && app.tree_widget.has_ancestor_with_source(*id)
+            })
+            .map(|(id, _)| id)
+            .unwrap();
+        app.tree_widget.selected_id = nested;
+        press(&mut app, KeyCode::Char('m'));
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(status_text(&app), "multi-edit of elements inside sequences is not supported");
+    }
+
+    #[test]
+    fn multi_edit_popup_hides_image_placement() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Char('m'));
+        assert!(matches!(app.mode, Mode::MultiEdit(_)));
+        let hidden = place(&mut app);
+        assert!(!hidden.contains("a=p") && hidden.contains("a=d,d=i,"), "{hidden:?}");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+        let restored = place(&mut app);
+        assert!(restored.contains("a=p") && !restored.contains("a=t"), "{restored:?}");
+    }
 }
 
 #[cfg(test)]
@@ -4685,7 +5014,7 @@ mod load_timing {
             let Some(file) = file.map(str::to_string) else { continue };
             let element = app.dicom_data.dataset(&file).unwrap().element(tag).unwrap().clone();
             let cached = app.tree_cache.len();
-            let (_, elapsed) = timed(|| app.execute_cmd(Box::new(TagEditCmd::new(file, element.clone(), element))));
+            let (_, elapsed) = timed(|| app.execute_cmd(Box::new(BatchEditCmd::single(file, element.clone(), element))));
             println!(
                 "edit {tag} in order 1 with {cached} cached trees: {elapsed:?}, {} trees still cached",
                 app.tree_cache.len()

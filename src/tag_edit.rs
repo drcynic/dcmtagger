@@ -323,16 +323,7 @@ impl TagEdit {
 
     /// Checks that need more than the VR: the character set of the dataset and the terms of (0008,0005) itself.
     fn check_context(&self, lines: &[String], value: &PrimitiveValue) -> Result<(), String> {
-        if self.element.tag() == tags::SPECIFIC_CHARACTER_SET {
-            check_charset_terms(value)?;
-        }
-        if let Some(rule) = &self.rule
-            && rule.charset_sensitive
-            && let Some(charset) = &self.context.charset
-        {
-            check_charset(&lines.join("\n"), charset)?;
-        }
-        Ok(())
+        check_in_context(self.element.tag(), self.rule.as_ref(), &self.context, &lines.join("\n"), value)
     }
 
     /// Short human-readable hint describing the VR constraints.
@@ -464,7 +455,7 @@ const DS_MAX_LEN: usize = 16;
 
 /// Builds the value to store for `vr` from the editor lines. Numeric binary VRs and AT get their native
 /// representation, since writing a string value for them produces a corrupt file.
-fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
+pub(crate) fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
     let text = lines.first().map_or("", String::as_str);
     let value = match vr {
         VR::US => PrimitiveValue::U16(parse_values(text, |s| parse_unsigned(s, u16::MAX.into()).map(|v| v as u16))?),
@@ -718,6 +709,24 @@ fn check_str_value(value: &str, rule: &StringRule) -> Result<(), String> {
     rule.check.map_or(Ok(()), |check| check(value))
 }
 
+/// The dataset-dependent checks of the edit popup (character set) for a value built with `build_value` from `text`.
+pub(crate) fn check_in_dataset(tag: Tag, vr: VR, text: &str, value: &PrimitiveValue, dataset: &InMemDicomObject) -> Result<(), String> {
+    check_in_context(tag, string_rule(vr).as_ref(), &EditContext::for_dataset(dataset), text, value)
+}
+
+fn check_in_context(tag: Tag, rule: Option<&StringRule>, context: &EditContext, text: &str, value: &PrimitiveValue) -> Result<(), String> {
+    if tag == tags::SPECIFIC_CHARACTER_SET {
+        check_charset_terms(value)?;
+    }
+    if let Some(rule) = rule
+        && rule.charset_sensitive
+        && let Some(charset) = &context.charset
+    {
+        check_charset(text, charset)?;
+    }
+    Ok(())
+}
+
 fn check_charset(text: &str, charset: &SpecificCharacterSet) -> Result<(), String> {
     let representable = |text: &str| {
         if *charset == SpecificCharacterSet::ISO_IR_6 {
@@ -961,7 +970,7 @@ fn validate_ds(text: &str) -> Result<(), String> {
 }
 
 /// Accepts `(gggg,eeee)` as shown by the editor, `gggg,eeee` and `ggggeeee`, all in hex.
-fn parse_tag(text: &str) -> Result<Tag, String> {
+pub(crate) fn parse_tag(text: &str) -> Result<Tag, String> {
     let invalid = || "Enter a tag as (gggg,eeee), gggg,eeee or ggggeeee in hex".to_string();
     let inner = match text.strip_prefix('(') {
         Some(rest) => rest.strip_suffix(')').ok_or_else(invalid)?,
