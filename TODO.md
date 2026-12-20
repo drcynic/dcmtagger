@@ -19,6 +19,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
 - [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
+- [ ] Startup: only the top level is expanded (root open, no sub nodes), first top-level node selected (in progress: dcmtagger-startup-collapsed)
 
 ## Done
 
