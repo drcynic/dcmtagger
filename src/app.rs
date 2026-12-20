@@ -7,7 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use dicom_core::VR;
 use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -27,7 +26,7 @@ use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Placement, Window};
 use crate::status::{StatusLevel, StatusLine};
-use crate::tag_edit::{self, TagEdit};
+use crate::tag_edit::{self, EditContext, TagEdit};
 use crate::theme;
 use crate::tree_widget::{self, SearchDirection};
 
@@ -669,26 +668,27 @@ impl<'a> App<'a> {
             self.warn("editing currently only possible in sort orders '1' and '4'");
             return;
         }
+        // Only element nodes carry a source, so an ancestor with a source is the enclosing sequence element.
+        // TagSource has no path into the sequence; editing would hit the top-level element with the same tag.
         if self.tree_widget.has_ancestor_with_source(self.tree_widget.selected_id) {
             self.warn("editing elements inside sequences is not supported yet");
             return;
         }
-        if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
-            && let Some(source) = &node.source
-            && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
-            && let Ok(element) = dataset.element(source.tag)
-            && self.is_editable_vr(element.header().vr)
-        {
-            self.mode = Mode::Edit(Box::new(TagEdit::new(element)));
-        } else {
-            self.warn("no editable tag selected");
+        let edit = self
+            .tree_widget
+            .nodes
+            .get(self.tree_widget.selected_id)
+            .and_then(|node| node.source.as_ref())
+            .and_then(|source| {
+                let dataset = self.dicom_data.dicom_obj_for_source(source)?;
+                let element = dataset.element(source.tag).ok()?;
+                Some(tag_edit::editability(element).map(|()| TagEdit::with_context(element, EditContext::for_dataset(dataset))))
+            });
+        match edit {
+            Some(Ok(edit)) => self.mode = Mode::Edit(Box::new(edit)),
+            Some(Err(msg)) => self.warn(msg),
+            None => self.warn("no editable tag selected"),
         }
-    }
-
-    // Only element nodes carry a source, so an ancestor with a source is the enclosing sequence element.
-    // TagSource has no path into the sequence; editing would hit the top-level element with the same tag.
-    fn is_editable_vr(&self, vr: VR) -> bool {
-        !tag_edit::is_binary_vr(vr) && vr != VR::SQ
     }
 
     /// Updates all trees after the element of `source` changed.
@@ -1687,6 +1687,7 @@ impl<'a> Widget for &mut App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::VR;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -3035,6 +3036,129 @@ mod tests {
         app.switch_to_edit_mode();
 
         assert!(matches!(app.mode, Mode::Edit(_)));
+    }
+
+    fn app_with_elements(name: &str, elements: Vec<dicom::TagElement>) -> App<'static> {
+        use dicom_core::{DataElement, PrimitiveValue};
+        use dicom_object::InMemDicomObject;
+
+        let mut dataset = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.7")),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.3.4")),
+        ]);
+        for elem in elements {
+            dataset.put(elem);
+        }
+        let file = dataset
+            .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("dcmtagger-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.dcm");
+        file.write_to_file(&path).unwrap();
+
+        let dicom_data = DicomData::load(&path, None).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let tree_widget = dicom_data.tree_sorted_by_filename();
+        App {
+            dicom_data,
+            tree_widget,
+            ..Default::default()
+        }
+    }
+
+    fn select_tag(app: &mut App, tag: dicom_core::Tag) {
+        app.tree_widget.selected_id = app
+            .tree_widget
+            .nodes
+            .iter()
+            .find(|(_, node)| node.source.as_ref().is_some_and(|s| s.tag == tag))
+            .map(|(id, _)| id)
+            .unwrap();
+    }
+
+    fn element_value(app: &App, tag: dicom_core::Tag) -> dicom_core::PrimitiveValue {
+        app.dicom_data
+            .dataset("file.dcm")
+            .unwrap()
+            .element(tag)
+            .unwrap()
+            .value()
+            .primitive()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn small_binary_elements_are_edited_as_hex() {
+        use dicom_core::{DataElement, PrimitiveValue};
+        let mut app = app_with_elements(
+            "binary-edit",
+            vec![DataElement::new(
+                tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+                VR::OW,
+                PrimitiveValue::U16([0x0102, 0xFFFF][..].into()),
+            )],
+        );
+        select_tag(&mut app, tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA);
+        assert!(app.tree_widget.nodes[app.tree_widget.selected_id].text.contains("0102 FFFF"));
+
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        for c in " a".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(
+            element_value(&app, tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA),
+            PrimitiveValue::U16([0x0102, 0xFFFF, 0x000A][..].into())
+        );
+        assert!(app.tree_widget.nodes[app.tree_widget.selected_id].text.contains("0102 FFFF 000A"));
+    }
+
+    #[test]
+    fn pixel_data_group_and_large_binary_values_are_not_editable() {
+        use dicom_core::{DataElement, PrimitiveValue};
+        let mut app = app_with_elements(
+            "binary-refused",
+            vec![
+                DataElement::new(tags::EXTENDED_OFFSET_TABLE, VR::OV, PrimitiveValue::U64([0][..].into())),
+                DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::U8(vec![0u8; 4098].into())),
+            ],
+        );
+        select_tag(&mut app, tags::EXTENDED_OFFSET_TABLE);
+        app.switch_to_edit_mode();
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(status_text(&app), "pixel data elements cannot be edited");
+
+        select_tag(&mut app, tags::ICC_PROFILE);
+        app.switch_to_edit_mode();
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(status_text(&app), "binary value too large to edit (4098 bytes, max 4096)");
+    }
+
+    #[test]
+    fn text_edit_checks_the_specific_character_set_of_the_file() {
+        use dicom_core::{DataElement, PrimitiveValue};
+        for (charset, accepted) in [(None, false), (Some("ISO_IR 100"), true)] {
+            let mut elements = vec![DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("M"))];
+            if let Some(charset) = charset {
+                elements.push(DataElement::new(tags::SPECIFIC_CHARACTER_SET, VR::CS, PrimitiveValue::from(charset)));
+            }
+            let mut app = app_with_elements("charset-edit", elements);
+            select_tag(&mut app, tags::PATIENT_NAME);
+            press(&mut app, KeyCode::Char('i'));
+            for c in "üller".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            press(&mut app, KeyCode::Enter);
+
+            assert_eq!(matches!(app.mode, Mode::Browse), accepted, "{charset:?}");
+            let expected = if accepted { "Müller" } else { "M" };
+            assert_eq!(element_value(&app, tags::PATIENT_NAME).to_str(), expected, "{charset:?}");
+        }
     }
 
     fn node_texts(tree: &tree_widget::TreeWidget) -> Vec<&str> {

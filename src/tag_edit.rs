@@ -1,4 +1,7 @@
-use dicom_core::{DataElement, PrimitiveValue, Tag, VR, header::Header, value::C};
+use dicom_core::{DataElement, DicomValue, PrimitiveValue, Tag, VR, header::Header, value::C};
+use dicom_dictionary_std::tags;
+use dicom_encoding::text::{SpecificCharacterSet, TextCodec};
+use dicom_object::InMemDicomObject;
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -27,6 +30,40 @@ enum EditMode {
     Float { is_f32: bool },
     /// Attribute tags (AT) in hex
     AttributeTag,
+    /// Whitespace-separated hex bytes (OB, UN) or 16-bit words (OW) over several lines
+    Hex { word: bool },
+}
+
+pub const MAX_BINARY_EDIT_BYTES: usize = 4096;
+const HEX_BYTES_PER_LINE: usize = 16;
+const HEX_WORDS_PER_LINE: usize = 8;
+
+/// Dataset-level information the editor needs beyond the element itself.
+#[derive(Debug, Clone, Default)]
+pub struct EditContext {
+    /// Character set text values must be representable in; `None` disables the check.
+    charset: Option<SpecificCharacterSet>,
+}
+
+impl EditContext {
+    pub fn for_dataset(dataset: &InMemDicomObject) -> Self {
+        let first_value = dataset
+            .element(tags::SPECIFIC_CHARACTER_SET)
+            .ok()
+            .and_then(|elem| elem.to_multi_str().ok().and_then(|values| values.first().cloned()));
+        Self::with_specific_character_set(first_value.as_deref())
+    }
+
+    /// Missing or empty means the default repertoire; an unknown term disables the check.
+    fn with_specific_character_set(first_value: Option<&str>) -> Self {
+        let code = first_value.map_or("", str::trim);
+        let charset = if code.is_empty() {
+            Some(SpecificCharacterSet::ISO_IR_6)
+        } else {
+            SpecificCharacterSet::from_code(code)
+        };
+        Self { charset }
+    }
 }
 
 #[derive(Debug)]
@@ -42,11 +79,18 @@ pub struct TagEdit {
     text_area: TextArea<'static>,
     initial_lines: Vec<String>,
     edit_mode: EditMode,
+    rule: Option<StringRule>,
+    context: EditContext,
     error_msg: Option<String>,
 }
 
 impl TagEdit {
+    #[cfg(test)]
     pub fn new(element: &TagElement) -> Self {
+        Self::with_context(element, EditContext::default())
+    }
+
+    pub fn with_context(element: &TagElement, context: EditContext) -> Self {
         let element = element.clone();
         let edit_mode = edit_mode_for_vr(element.vr());
         let lines = initial_text(&element);
@@ -58,10 +102,12 @@ impl TagEdit {
         text_area.set_style(Style::default().fg(theme::FG).bg(theme::SURFACE));
 
         Self {
+            rule: string_rule(element.vr()),
             element,
             text_area,
             initial_lines: lines,
             edit_mode,
+            context,
             error_msg: None,
         }
     }
@@ -86,8 +132,14 @@ impl TagEdit {
                 State::Editing
             }
             KeyCode::Char(c) if !key_event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                let c = if self.rule.is_some_and(|rule| rule.uppercase) {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                };
                 if self.accepts_typed_char(c) {
-                    self.text_area.input(Input::from(key_event));
+                    self.text_area
+                        .input(Input::from(KeyEvent::new(KeyCode::Char(c), key_event.modifiers)));
                     self.error_msg = None;
                 }
                 State::Editing
@@ -102,9 +154,22 @@ impl TagEdit {
     /// Inserts pasted text as a whole. In single-line modes a trailing line break is dropped, and text with
     /// further line breaks or characters that could not be typed at their position is rejected with an error.
     pub fn handle_paste(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.rule.is_some_and(|rule| rule.uppercase) {
+            text.make_ascii_uppercase();
+        }
         if self.edit_mode == EditMode::Multiline {
             self.text_area.insert_str(&text);
+            self.error_msg = None;
+            return;
+        }
+        if matches!(self.edit_mode, EditMode::Hex { .. }) {
+            if let Some(c) = text.chars().find(|c| !c.is_ascii_hexdigit() && !c.is_whitespace()) {
+                self.error_msg = Some(format!("Pasted text contains {c:?}, which is not a hex digit"));
+                return;
+            }
+            let text: String = text.chars().map(|c| if c.is_whitespace() && c != '\n' { ' ' } else { c }).collect();
+            self.text_area.insert_str(text);
             self.error_msg = None;
             return;
         }
@@ -117,7 +182,7 @@ impl TagEdit {
         let mut preview = self.text_area.clone();
         preview.cut();
         for c in text.chars() {
-            if !accepts_char(&self.edit_mode, &preview, c) {
+            if !accepts_char(&self.edit_mode, self.rule.as_ref(), &preview, c) {
                 self.error_msg = Some(format!(
                     "Pasted text contains {c:?}, which is not allowed for VR {}",
                     self.element.vr()
@@ -133,11 +198,11 @@ impl TagEdit {
     /// Checks `c` against the text that remains once a selection has been replaced by it.
     fn accepts_typed_char(&self, c: char) -> bool {
         if !self.text_area.is_selecting() {
-            return accepts_char(&self.edit_mode, &self.text_area, c);
+            return accepts_char(&self.edit_mode, self.rule.as_ref(), &self.text_area, c);
         }
         let mut preview = self.text_area.clone();
         preview.cut();
-        accepts_char(&self.edit_mode, &preview, c)
+        accepts_char(&self.edit_mode, self.rule.as_ref(), &preview, c)
     }
 
     /// Alt+Enter in multiline mode confirms and plain Enter inserts a newline; in all other modes Enter confirms.
@@ -152,8 +217,7 @@ impl TagEdit {
 
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         let is_multiline = self.edit_mode == EditMode::Multiline;
-        // For multiline we allow up to 8 lines of text input
-        let text_lines = if is_multiline {
+        let text_lines = if is_multiline || matches!(self.edit_mode, EditMode::Hex { .. }) {
             (self.text_area.lines().len() as u16).clamp(3, 8)
         } else {
             1u16
@@ -241,7 +305,11 @@ impl TagEdit {
             return State::Canceled;
         }
 
-        match build_value(self.element.vr(), lines) {
+        let result = build_value(self.element.vr(), lines).and_then(|value| {
+            self.check_context(lines, &value)?;
+            Ok(value)
+        });
+        match result {
             Ok(value) => {
                 self.error_msg = None;
                 State::Updated(DataElement::new(self.element.header().tag(), self.element.vr(), value))
@@ -253,11 +321,31 @@ impl TagEdit {
         }
     }
 
+    /// Checks that need more than the VR: the character set of the dataset and the terms of (0008,0005) itself.
+    fn check_context(&self, lines: &[String], value: &PrimitiveValue) -> Result<(), String> {
+        if self.element.tag() == tags::SPECIFIC_CHARACTER_SET {
+            check_charset_terms(value)?;
+        }
+        if let Some(rule) = &self.rule
+            && rule.charset_sensitive
+            && let Some(charset) = &self.context.charset
+        {
+            check_charset(&lines.join("\n"), charset)?;
+        }
+        Ok(())
+    }
+
     /// Short human-readable hint describing the VR constraints.
     fn vr_hint(&self) -> String {
         match &self.edit_mode {
-            EditMode::Multiline => "(multiline text — Alt+Enter to confirm)".to_string(),
-            EditMode::SingleLine => "(text)".to_string(),
+            EditMode::Multiline | EditMode::SingleLine => match &self.rule {
+                Some(rule) if self.edit_mode == EditMode::Multiline => format!("({} — Alt+Enter to confirm)", rule.hint),
+                Some(rule) if rule.multi_valued => format!("({}; \\ separates values)", rule.hint),
+                Some(rule) => format!("({})", rule.hint),
+                None => "(text)".to_string(),
+            },
+            EditMode::Hex { word: false } => format!("(hex bytes, max {MAX_BINARY_EDIT_BYTES}; odd count padded with 00)"),
+            EditMode::Hex { word: true } => format!("(16-bit hex words, max {})", MAX_BINARY_EDIT_BYTES / 2),
             EditMode::UnsignedInt { max } => format!("(unsigned integer, 0 – {max}; \\ separates values)"),
             EditMode::SignedInt { min, max } => format!("(signed integer, {min} – {max}; \\ separates values)"),
             EditMode::Float { is_f32: true } => "(32-bit float; \\ separates values)".to_string(),
@@ -273,8 +361,25 @@ fn is_ctrl_shortcut(modifiers: KeyModifiers) -> bool {
 }
 
 /// Returns `true` for VRs whose raw bytes are not meaningful to a human editor.
-pub fn is_binary_vr(vr: VR) -> bool {
+fn is_binary_vr(vr: VR) -> bool {
     matches!(vr, VR::OB | VR::OD | VR::OF | VR::OL | VR::OV | VR::OW | VR::UN)
+}
+
+/// Whether `elem` may be opened in the editor; the error explains why not.
+pub fn editability(elem: &TagElement) -> Result<(), String> {
+    if elem.tag().group() == 0x7FE0 {
+        return Err("pixel data elements cannot be edited".to_string());
+    }
+    match elem.value() {
+        DicomValue::PixelSequence(_) => Err("pixel data cannot be edited".to_string()),
+        DicomValue::Sequence(_) => Err("open the sequence and edit its elements".to_string()),
+        _ if elem.vr() == VR::SQ => Err("open the sequence and edit its elements".to_string()),
+        DicomValue::Primitive(value) if is_binary_vr(elem.vr()) && value.calculate_byte_len() > MAX_BINARY_EDIT_BYTES => Err(format!(
+            "binary value too large to edit ({} bytes, max {MAX_BINARY_EDIT_BYTES})",
+            value.calculate_byte_len()
+        )),
+        DicomValue::Primitive(_) => Ok(()),
+    }
 }
 
 fn edit_mode_for_vr(vr: VR) -> EditMode {
@@ -283,9 +388,9 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
         VR::LT | VR::ST | VR::UT => EditMode::Multiline,
 
         // Unsigned integers
-        VR::UL => EditMode::UnsignedInt { max: u32::MAX as u64 },
+        VR::UL | VR::OL => EditMode::UnsignedInt { max: u32::MAX as u64 },
         VR::US => EditMode::UnsignedInt { max: u16::MAX as u64 },
-        VR::UV => EditMode::UnsignedInt { max: u64::MAX },
+        VR::UV | VR::OV => EditMode::UnsignedInt { max: u64::MAX },
 
         // Signed integers
         VR::SL => EditMode::SignedInt {
@@ -303,11 +408,14 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
         VR::IS => EditMode::SignedInt { min: IS_MIN, max: IS_MAX },
 
         // Floating point
-        VR::FL => EditMode::Float { is_f32: true },
-        VR::FD => EditMode::Float { is_f32: false },
+        VR::FL | VR::OF => EditMode::Float { is_f32: true },
+        VR::FD | VR::OD => EditMode::Float { is_f32: false },
         VR::DS => EditMode::Float { is_f32: false },
 
         VR::AT => EditMode::AttributeTag,
+
+        VR::OB | VR::UN => EditMode::Hex { word: false },
+        VR::OW => EditMode::Hex { word: true },
 
         // Everything else is treated as single-line text
         _ => EditMode::SingleLine,
@@ -316,6 +424,12 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
 
 /// Initial text to show in the editor for a given element.
 fn initial_text(element: &TagElement) -> Vec<String> {
+    if let EditMode::Hex { word } = edit_mode_for_vr(element.vr()) {
+        return match element.value() {
+            DicomValue::Primitive(value) => hex_lines(value, word),
+            _ => vec![String::new()],
+        };
+    }
     let raw = dicom::get_editable_value_string(element);
     // Normalize line endings (\r\n or \r → \n) then split.
     raw.replace("\r\n", "\n")
@@ -323,6 +437,21 @@ fn initial_text(element: &TagElement) -> Vec<String> {
         .split('\n')
         .map(|s| s.to_string())
         .collect()
+}
+
+fn hex_lines(value: &PrimitiveValue, word: bool) -> Vec<String> {
+    let (tokens, per_line): (Vec<String>, usize) = if word {
+        (
+            dicom::ow_words(value).iter().map(|w| format!("{w:04X}")).collect(),
+            HEX_WORDS_PER_LINE,
+        )
+    } else {
+        (value.to_bytes().iter().map(|b| format!("{b:02X}")).collect(), HEX_BYTES_PER_LINE)
+    };
+    if tokens.is_empty() {
+        return vec![String::new()];
+    }
+    tokens.chunks(per_line).map(|chunk| chunk.join(" ")).collect()
 }
 
 const VALUE_SEPARATOR: char = '\\';
@@ -338,10 +467,9 @@ const DS_MAX_LEN: usize = 16;
 fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
     let text = lines.first().map_or("", String::as_str);
     let value = match vr {
-        VR::LT | VR::ST | VR::UT => PrimitiveValue::from(lines.join("\r\n")),
         VR::US => PrimitiveValue::U16(parse_values(text, |s| parse_unsigned(s, u16::MAX.into()).map(|v| v as u16))?),
-        VR::UL => PrimitiveValue::U32(parse_values(text, |s| parse_unsigned(s, u32::MAX.into()).map(|v| v as u32))?),
-        VR::UV => PrimitiveValue::U64(parse_values(text, |s| parse_unsigned(s, u64::MAX))?),
+        VR::UL | VR::OL => PrimitiveValue::U32(parse_values(text, |s| parse_unsigned(s, u32::MAX.into()).map(|v| v as u32))?),
+        VR::UV | VR::OV => PrimitiveValue::U64(parse_values(text, |s| parse_unsigned(s, u64::MAX))?),
         VR::SS => PrimitiveValue::I16(parse_values(text, |s| {
             parse_signed(s, i16::MIN.into(), i16::MAX.into()).map(|v| v as i16)
         })?),
@@ -349,14 +477,419 @@ fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
             parse_signed(s, i32::MIN.into(), i32::MAX.into()).map(|v| v as i32)
         })?),
         VR::SV => PrimitiveValue::I64(parse_values(text, |s| parse_signed(s, i64::MIN, i64::MAX))?),
-        VR::FL => PrimitiveValue::F32(parse_values(text, parse_f32)?),
-        VR::FD => PrimitiveValue::F64(parse_values(text, parse_f64)?),
+        VR::FL | VR::OF => PrimitiveValue::F32(parse_values(text, parse_f32)?),
+        VR::FD | VR::OD => PrimitiveValue::F64(parse_values(text, parse_f64)?),
         VR::IS => PrimitiveValue::Strs(parse_values(text, |s| validate_is(s).map(|()| s.to_string()))?),
         VR::DS => PrimitiveValue::Strs(parse_values(text, |s| validate_ds(s).map(|()| s.to_string()))?),
         VR::AT => PrimitiveValue::Tags(parse_values(text, parse_tag)?),
-        _ => PrimitiveValue::from(text),
+        VR::OB | VR::UN => PrimitiveValue::U8(parse_hex_bytes(lines)?.into()),
+        VR::OW => PrimitiveValue::U16(parse_hex_words(lines)?.into()),
+        _ => match string_rule(vr) {
+            Some(rule) if rule.multi_valued => PrimitiveValue::Strs(parse_str_values(text, &rule)?),
+            Some(rule) => {
+                let text = if edit_mode_for_vr(vr) == EditMode::Multiline {
+                    lines.join("\r\n")
+                } else {
+                    text.to_string()
+                };
+                check_str_value(&text, &rule)?;
+                PrimitiveValue::from(text)
+            }
+            None => PrimitiveValue::from(text),
+        },
     };
+    if is_binary_vr(vr) && value.calculate_byte_len() > MAX_BINARY_EDIT_BYTES {
+        return Err(format!(
+            "Binary value too large ({} bytes, max {MAX_BINARY_EDIT_BYTES})",
+            value.calculate_byte_len()
+        ));
+    }
     Ok(value)
+}
+
+/// Bytes as whitespace-separated tokens of an even number of hex digits; an odd total is padded with 00 to even length.
+fn parse_hex_bytes(lines: &[String]) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for token in lines.iter().flat_map(|line| line.split_whitespace()) {
+        if token.len() % 2 != 0 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{token}: enter bytes as pairs of hex digits"));
+        }
+        for pair in token.as_bytes().chunks(2) {
+            let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+            bytes.push(u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?);
+        }
+    }
+    if bytes.len() % 2 != 0 {
+        bytes.push(0);
+    }
+    Ok(bytes)
+}
+
+/// Words as whitespace-separated tokens of 1 to 4 hex digits.
+fn parse_hex_words(lines: &[String]) -> Result<Vec<u16>, String> {
+    lines
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .map(|token| {
+            if token.len() > 4 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{token}: enter 16-bit words as 1 to 4 hex digits"));
+            }
+            u16::from_str_radix(token, 16).map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+type ValueCheck = fn(&str) -> Result<(), String>;
+
+/// Format, length and repertoire rules of a string VR (PS3.5 6.2). Lengths are per value, in characters.
+#[derive(Debug, Clone, Copy)]
+struct StringRule {
+    max_len: Option<usize>,
+    multi_valued: bool,
+    allowed: fn(char) -> bool,
+    check: Option<ValueCheck>,
+    /// Leading and trailing spaces are insignificant and removed from each value.
+    trim: bool,
+    uppercase: bool,
+    /// Values may contain characters outside the default repertoire, so they depend on (0008,0005).
+    charset_sensitive: bool,
+    hint: &'static str,
+}
+
+const TEXT_RULE: StringRule = StringRule {
+    max_len: None,
+    multi_valued: true,
+    allowed: is_text_char,
+    check: None,
+    trim: false,
+    uppercase: false,
+    charset_sensitive: true,
+    hint: "text",
+};
+
+const ASCII_RULE: StringRule = StringRule {
+    trim: true,
+    charset_sensitive: false,
+    ..TEXT_RULE
+};
+
+fn string_rule(vr: VR) -> Option<StringRule> {
+    let rule = match vr {
+        VR::AE => StringRule {
+            max_len: Some(16),
+            allowed: is_ae_char,
+            hint: "application entity, max 16",
+            ..ASCII_RULE
+        },
+        VR::AS => StringRule {
+            max_len: Some(4),
+            allowed: |c| c.is_ascii_digit() || matches!(c, 'D' | 'W' | 'M' | 'Y'),
+            check: Some(validate_as),
+            uppercase: true,
+            hint: "age nnnD, nnnW, nnnM or nnnY",
+            ..ASCII_RULE
+        },
+        VR::CS => StringRule {
+            max_len: Some(16),
+            allowed: |c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '_'),
+            uppercase: true,
+            hint: "code string, A-Z 0-9 _ and space, max 16",
+            ..ASCII_RULE
+        },
+        VR::DA => StringRule {
+            max_len: Some(8),
+            allowed: |c| c.is_ascii_digit(),
+            check: Some(validate_da),
+            hint: "date YYYYMMDD",
+            ..ASCII_RULE
+        },
+        VR::TM => StringRule {
+            max_len: Some(14),
+            allowed: |c| c.is_ascii_digit() || c == '.',
+            check: Some(validate_tm),
+            hint: "time HH[MM[SS[.FFFFFF]]]",
+            ..ASCII_RULE
+        },
+        VR::DT => StringRule {
+            max_len: Some(26),
+            allowed: |c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'),
+            check: Some(validate_dt),
+            hint: "date time YYYY[MM[DD[HH[MM[SS[.FFFFFF]]]]]][±HHMM]",
+            ..ASCII_RULE
+        },
+        VR::UI => StringRule {
+            max_len: Some(64),
+            allowed: |c| c.is_ascii_digit() || c == '.',
+            check: Some(validate_ui),
+            hint: "UID, digits and dots, max 64",
+            ..ASCII_RULE
+        },
+        VR::LO => StringRule {
+            max_len: Some(64),
+            hint: "text, max 64",
+            ..TEXT_RULE
+        },
+        VR::SH => StringRule {
+            max_len: Some(16),
+            hint: "text, max 16",
+            ..TEXT_RULE
+        },
+        VR::PN => StringRule {
+            check: Some(validate_pn),
+            hint: "person name Family^Given^Middle^Prefix^Suffix, groups separated by =",
+            ..TEXT_RULE
+        },
+        VR::UC => TEXT_RULE,
+        VR::LT => StringRule {
+            max_len: Some(10240),
+            multi_valued: false,
+            allowed: is_multiline_char,
+            hint: "multiline text, max 10240",
+            ..TEXT_RULE
+        },
+        VR::ST => StringRule {
+            max_len: Some(1024),
+            multi_valued: false,
+            allowed: is_multiline_char,
+            hint: "multiline text, max 1024",
+            ..TEXT_RULE
+        },
+        VR::UT => StringRule {
+            multi_valued: false,
+            allowed: is_multiline_char,
+            hint: "multiline text",
+            ..TEXT_RULE
+        },
+        VR::UR => StringRule {
+            multi_valued: false,
+            allowed: is_ae_char,
+            check: Some(validate_ur),
+            trim: false,
+            charset_sensitive: false,
+            hint: "URI or URL",
+            ..TEXT_RULE
+        },
+        _ => return None,
+    };
+    Some(rule)
+}
+
+fn is_text_char(c: char) -> bool {
+    !c.is_control()
+}
+
+fn is_multiline_char(c: char) -> bool {
+    !c.is_control() || matches!(c, '\r' | '\n' | '\t' | '\x0C')
+}
+
+/// Printable ASCII without the value separator (AE, UR).
+fn is_ae_char(c: char) -> bool {
+    (' '..='~').contains(&c) && c != VALUE_SEPARATOR
+}
+
+/// Splits backslash-separated string values without trimming them unless the rule says so; every value is checked.
+fn parse_str_values(text: &str, rule: &StringRule) -> Result<C<String>, String> {
+    let parts: Vec<&str> = text.split(VALUE_SEPARATOR).collect();
+    let is_multi = parts.len() > 1;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let value = if rule.trim { part.trim_matches([' ', '\0']) } else { part };
+            check_str_value(value, rule)
+                .map(|()| value.to_string())
+                .map_err(|msg| if is_multi { format!("Value {}: {msg}", i + 1) } else { msg })
+        })
+        .collect()
+}
+
+fn check_str_value(value: &str, rule: &StringRule) -> Result<(), String> {
+    if let Some(c) = value.chars().find(|&c| !(rule.allowed)(c)) {
+        return Err(format!("{c:?} is not allowed for this VR"));
+    }
+    if value.is_empty() {
+        return Ok(());
+    }
+    if let Some(max_len) = rule.max_len
+        && value.chars().count() > max_len
+    {
+        return Err(format!("Value must not exceed {max_len} characters"));
+    }
+    rule.check.map_or(Ok(()), |check| check(value))
+}
+
+fn check_charset(text: &str, charset: &SpecificCharacterSet) -> Result<(), String> {
+    let representable = |text: &str| {
+        if *charset == SpecificCharacterSet::ISO_IR_6 {
+            text.is_ascii()
+        } else {
+            charset.encode(text).is_ok()
+        }
+    };
+    if representable(text) {
+        return Ok(());
+    }
+    let mut buf = [0u8; 4];
+    let c = text.chars().find(|c| !representable(c.encode_utf8(&mut buf))).unwrap_or('?');
+    Err(format!(
+        "{c:?} is not representable in {}; set Specific Character Set (0008,0005), e.g. ISO_IR 192",
+        charset.name()
+    ))
+}
+
+fn check_charset_terms(value: &PrimitiveValue) -> Result<(), String> {
+    for term in value.to_multi_str().iter().filter(|term| !term.is_empty()) {
+        if SpecificCharacterSet::from_code(term).is_none() {
+            return Err(format!("{term} is not a supported Specific Character Set term"));
+        }
+    }
+    Ok(())
+}
+
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses a field of ASCII digits that was already checked with [`all_digits`].
+fn number(digits: &str) -> u32 {
+    digits.bytes().fold(0, |acc, b| acc * 10 + u32::from(b - b'0'))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Checks `YYYY[MM[DD]]` (digits already verified).
+fn check_date_fields(digits: &str) -> Result<(), String> {
+    let year = number(&digits[..4]);
+    if digits.len() >= 6 {
+        let month = number(&digits[4..6]);
+        if !(1..=12).contains(&month) {
+            return Err(format!("Month {month:02} is out of range"));
+        }
+        if digits.len() >= 8 {
+            let day = number(&digits[6..8]);
+            if day == 0 || day > days_in_month(year, month) {
+                return Err(format!("{digits} is not a valid calendar date"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks `HH[MM[SS]]` (digits already verified).
+fn check_time_fields(digits: &str) -> Result<(), String> {
+    let limits = [23, 59, 60];
+    for (i, limit) in limits.iter().enumerate().take(digits.len() / 2) {
+        if number(&digits[2 * i..2 * i + 2]) > *limit {
+            return Err("Time out of range (HH ≤ 23, MM ≤ 59, SS ≤ 60)".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn split_fraction(text: &str) -> (&str, Option<&str>) {
+    match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    }
+}
+
+fn is_valid_fraction(fraction: Option<&str>, whole_is_complete: bool) -> bool {
+    fraction.is_none_or(|f| whole_is_complete && all_digits(f) && f.len() <= 6)
+}
+
+fn validate_da(text: &str) -> Result<(), String> {
+    if text.len() != 8 || !all_digits(text) {
+        return Err("Enter a date as YYYYMMDD".to_string());
+    }
+    check_date_fields(text)
+}
+
+fn validate_tm(text: &str) -> Result<(), String> {
+    let (whole, fraction) = split_fraction(text);
+    if !matches!(whole.len(), 2 | 4 | 6) || !all_digits(whole) || !is_valid_fraction(fraction, whole.len() == 6) {
+        return Err("Enter a time as HH[MM[SS[.FFFFFF]]]".to_string());
+    }
+    check_time_fields(whole)
+}
+
+fn validate_dt(text: &str) -> Result<(), String> {
+    let invalid = || "Enter a date time as YYYY[MM[DD[HH[MM[SS[.FFFFFF]]]]]][±HHMM]".to_string();
+    let (main, offset) = match text.find(['+', '-']) {
+        Some(i) => (&text[..i], Some((text.as_bytes()[i] == b'-', &text[i + 1..]))),
+        None => (text, None),
+    };
+    let (whole, fraction) = split_fraction(main);
+    if !matches!(whole.len(), 4 | 6 | 8 | 10 | 12 | 14) || !all_digits(whole) || !is_valid_fraction(fraction, whole.len() == 14) {
+        return Err(invalid());
+    }
+    check_date_fields(&whole[..whole.len().min(8)])?;
+    if whole.len() > 8 {
+        check_time_fields(&whole[8..])?;
+    }
+    if let Some((negative, offset)) = offset {
+        if offset.len() != 4 || !all_digits(offset) || number(&offset[2..]) > 59 {
+            return Err(invalid());
+        }
+        let hhmm = number(offset);
+        if (negative && hhmm > 1200) || (!negative && hhmm > 1400) {
+            return Err("UTC offset must be within -1200 and +1400".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_as(text: &str) -> Result<(), String> {
+    let valid = text.len() == 4 && all_digits(&text[..3]) && matches!(text.as_bytes()[3], b'D' | b'W' | b'M' | b'Y');
+    if valid {
+        Ok(())
+    } else {
+        Err("Enter an age as nnnD, nnnW, nnnM or nnnY, e.g. 042Y".to_string())
+    }
+}
+
+fn validate_ui(text: &str) -> Result<(), String> {
+    for component in text.split('.') {
+        if component.is_empty() {
+            return Err("UID components must not be empty (no leading, trailing or double dots)".to_string());
+        }
+        if component.len() > 1 && component.starts_with('0') {
+            return Err(format!("UID component {component} must not start with 0"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pn(text: &str) -> Result<(), String> {
+    let groups: Vec<&str> = text.split('=').collect();
+    if groups.len() > 3 {
+        return Err("A person name has at most 3 component groups separated by =".to_string());
+    }
+    for group in groups {
+        if group.split('^').count() > 5 {
+            return Err("A person name group has at most 5 components separated by ^".to_string());
+        }
+        if group.chars().count() > 64 {
+            return Err("Each person name group must not exceed 64 characters".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_ur(text: &str) -> Result<(), String> {
+    if text.starts_with(' ') {
+        Err("URI must not start with a space".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// Parses backslash-separated values; empty input yields an empty value.
@@ -461,7 +994,7 @@ fn component_at(line: &str, cursor_col: usize) -> (String, usize) {
 }
 
 /// Is `c` admissible at the cursor position of `text_area` in `edit_mode`?
-fn accepts_char(edit_mode: &EditMode, text_area: &TextArea, c: char) -> bool {
+fn accepts_char(edit_mode: &EditMode, rule: Option<&StringRule>, text_area: &TextArea, c: char) -> bool {
     let (row, col) = text_area.cursor();
     let (component, col_in_component) = component_at(&text_area.lines()[row], col);
     let is_numeric = matches!(
@@ -474,7 +1007,11 @@ fn accepts_char(edit_mode: &EditMode, text_area: &TextArea, c: char) -> bool {
         EditMode::SignedInt { .. } => is_signed_char(c, &component, col_in_component),
         EditMode::Float { .. } => is_float_char(c, &component),
         EditMode::AttributeTag => is_tag_char(c),
-        EditMode::Multiline | EditMode::SingleLine => !c.is_control(),
+        EditMode::Multiline | EditMode::SingleLine => match rule {
+            Some(rule) => (rule.multi_valued && c == VALUE_SEPARATOR) || (rule.allowed)(c),
+            None => !c.is_control(),
+        },
+        EditMode::Hex { .. } => c.is_ascii_hexdigit() || c == ' ',
     }
 }
 
@@ -513,7 +1050,6 @@ fn is_tag_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom_dictionary_std::tags;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -598,7 +1134,7 @@ mod tests {
     #[test]
     fn test_edit_long_value_keeps_full_content() {
         let value = "C".repeat(150);
-        let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from(value.as_str()));
+        let elem = DataElement::new(tags::LONG_CODE_VALUE, VR::UC, PrimitiveValue::from(value.as_str()));
         let mut edit = TagEdit::new(&elem);
         edit.handle_key_event(key(KeyCode::Char('Z')));
         assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), format!("{value}Z"));
@@ -1158,6 +1694,367 @@ mod tests {
             assert_eq!(actual.value().multiplicity(), 2, "{}", expected.vr());
             assert_eq!(actual.to_multi_str().unwrap(), expected.to_multi_str().unwrap(), "{}", expected.vr());
             assert_eq!(actual.value().primitive(), expected.value().primitive(), "{}", expected.vr());
+        }
+    }
+
+    fn strs(values: &[&str]) -> PrimitiveValue {
+        PrimitiveValue::Strs(values.iter().map(|v| v.to_string()).collect())
+    }
+
+    #[test]
+    fn test_build_date() {
+        assert_eq!(build(VR::DA, "20240229"), Ok(strs(&["20240229"])));
+        for text in ["20230229", "2024.01.01", "20241301", "20240431", "2024010", "202401011"] {
+            assert!(build(VR::DA, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_build_time() {
+        for text in ["23", "2359", "235960.123456", "000000.1"] {
+            assert!(build(VR::TM, text).is_ok(), "{text}");
+        }
+        for text in ["24", "12:00", "1260", "126061", "123", "12.5", "120000.", "120000.1234567"] {
+            assert!(build(VR::TM, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_build_date_time() {
+        for text in [
+            "2024",
+            "202402",
+            "20240229",
+            "2024022912",
+            "20240229123059.123456",
+            "20240229123059+0100",
+            "2024-1200",
+            "2024+1400",
+        ] {
+            assert!(build(VR::DT, text).is_ok(), "{text}");
+        }
+        for text in [
+            "2024+1500",
+            "2024-1201",
+            "2024+0160",
+            "2024+01",
+            "20230229",
+            "20240229240000",
+            "202402291230.5",
+            "20240229123059.123456+01000",
+            "20240229123059.1234567+0100",
+        ] {
+            assert!(build(VR::DT, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_build_age_code_string_and_application_entity() {
+        assert!(build(VR::AS, "042Y").is_ok());
+        for text in ["42Y", "042", "042y", "042X", "0042Y"] {
+            assert!(build(VR::AS, text).is_err(), "{text}");
+        }
+        assert_eq!(build(VR::CS, " ORIGINAL "), Ok(strs(&["ORIGINAL"])));
+        assert!(build(VR::CS, "lower").is_err());
+        assert!(build(VR::CS, &"A".repeat(17)).is_err());
+        assert!(build(VR::AE, "STORESCP").is_ok());
+        assert!(build(VR::AE, &"A".repeat(17)).is_err());
+    }
+
+    #[test]
+    fn test_build_uid() {
+        for text in ["0.1", "1.2.840.10008.1.2.1", "2.25.0"] {
+            assert!(build(VR::UI, text).is_ok(), "{text}");
+        }
+        let long = format!("1.{}", "2".repeat(63));
+        for text in ["1.2.03", "1..2", ".1.2", "1.2.", "1.2a", long.as_str()] {
+            assert!(build(VR::UI, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_build_person_name() {
+        assert!(build(VR::PN, "Doe^John^M^Dr^Jr=Ideographic=Phonetic").is_ok());
+        assert!(build(VR::PN, "a=b=c=d").is_err());
+        assert!(build(VR::PN, "a^b^c^d^e^f").is_err());
+        assert!(build(VR::PN, &"x".repeat(65)).is_err());
+        assert!(build(VR::PN, &format!("{}={}", "x".repeat(64), "y".repeat(64))).is_ok());
+    }
+
+    #[test]
+    fn test_build_text_lengths_and_uri() {
+        assert!(build(VR::LO, &"x".repeat(64)).is_ok());
+        assert_eq!(
+            build(VR::LO, &"x".repeat(65)),
+            Err("Value must not exceed 64 characters".to_string())
+        );
+        assert!(build(VR::SH, &"x".repeat(17)).is_err());
+        assert!(build(VR::UC, &"x".repeat(1000)).is_ok());
+        assert!(build_value(VR::ST, &[String::from("a\\b"), "c".repeat(1019)]).is_ok());
+        assert!(build_value(VR::ST, &[String::from("a\\b"), "c".repeat(1020)]).is_err());
+        assert_eq!(
+            build(VR::UR, "http://host/a\\b").map(|v| v.multiplicity()),
+            Err("'\\\\' is not allowed for this VR".to_string())
+        );
+        assert!(build(VR::UR, " http://host").is_err());
+        assert_eq!(build(VR::UR, "http://host"), Ok(PrimitiveValue::from("http://host")));
+    }
+
+    #[test]
+    fn test_build_string_multi_values() {
+        let value = build(VR::CS, "A\\B").unwrap();
+        assert_eq!(value, strs(&["A", "B"]));
+        assert_eq!(value.multiplicity(), 2);
+        assert_eq!(build(VR::LO, " x\\y "), Ok(strs(&[" x", "y "])));
+        assert_eq!(build(VR::DA, "20240101\\"), Ok(strs(&["20240101", ""])));
+        assert_eq!(build(VR::LO, ""), Ok(strs(&[""])));
+        assert_eq!(
+            build(VR::DA, "20240101\\20240230"),
+            Err("Value 2: 20240230 is not a valid calendar date".to_string())
+        );
+    }
+
+    #[test]
+    fn test_typing_filters_and_uppercases_restricted_vrs() {
+        let mut edit = edit_with_text(tags::MODALITY, VR::CS, "");
+        type_text(&mut edit, "mr-_ 1\\ct");
+        assert_eq!(edit.text_area.lines(), ["MR_ 1\\CT"]);
+
+        let mut edit = edit_with_text(tags::STUDY_DATE, VR::DA, "");
+        type_text(&mut edit, "2024-01.01\\x2");
+        assert_eq!(edit.text_area.lines(), ["20240101\\2"]);
+
+        let mut edit = edit_with_text(tags::PATIENT_AGE, VR::AS, "");
+        edit.handle_paste("042y");
+        assert_eq!(edit.text_area.lines(), ["042Y"]);
+    }
+
+    #[test]
+    fn test_invalid_string_value_keeps_popup_open() {
+        let mut edit = edit_with_text(tags::STUDY_DATE, VR::DA, "");
+        type_text(&mut edit, "20230229");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Editing));
+        assert_eq!(edit.error_msg.as_deref(), Some("20230229 is not a valid calendar date"));
+    }
+
+    #[test]
+    fn test_confirm_unchanged_non_conforming_value_is_no_change() {
+        let elem = DataElement::new(tags::STUDY_DATE, VR::DA, PrimitiveValue::from("2024.01.01"));
+        let mut edit = TagEdit::new(&elem);
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Canceled));
+    }
+
+    fn commit_with_charset(charset: Option<&str>, vr: VR, text: &str) -> State {
+        let elem = DataElement::new(tags::PATIENT_NAME, vr, PrimitiveValue::from(""));
+        let mut edit = TagEdit::with_context(&elem, EditContext::with_specific_character_set(charset));
+        clear(&mut edit);
+        edit.handle_paste(text);
+        edit.handle_key_event(key(KeyCode::Enter))
+    }
+
+    #[test]
+    fn test_charset_check() {
+        for charset in [None, Some(""), Some("ISO_IR 6")] {
+            assert!(
+                matches!(commit_with_charset(charset, VR::PN, "Müller"), State::Editing),
+                "{charset:?}"
+            );
+        }
+        for charset in [Some("ISO_IR 100"), Some("ISO_IR 192"), Some("UNKNOWN")] {
+            assert_eq!(
+                updated_value(commit_with_charset(charset, VR::PN, "Müller")),
+                "Müller",
+                "{charset:?}"
+            );
+        }
+        assert!(matches!(commit_with_charset(Some("ISO_IR 100"), VR::LO, "Ω"), State::Editing));
+        assert_eq!(updated_value(commit_with_charset(Some("ISO_IR 126"), VR::LO, "Ω")), "Ω");
+    }
+
+    #[test]
+    fn test_charset_error_names_the_character_and_the_fix() {
+        let elem = DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("M"));
+        let mut edit = TagEdit::with_context(&elem, EditContext::with_specific_character_set(None));
+        type_text(&mut edit, "ü");
+        edit.handle_key_event(key(KeyCode::Enter));
+        assert_eq!(
+            edit.error_msg.as_deref(),
+            Some("'ü' is not representable in ISO_IR 6; set Specific Character Set (0008,0005), e.g. ISO_IR 192")
+        );
+    }
+
+    #[test]
+    fn test_context_from_dataset_uses_first_charset_value() {
+        let dataset = InMemDicomObject::from_element_iter([DataElement::new(
+            tags::SPECIFIC_CHARACTER_SET,
+            VR::CS,
+            strs(&["ISO_IR 192", "ISO 2022 IR 87"]),
+        )]);
+        assert_eq!(EditContext::for_dataset(&dataset).charset, Some(SpecificCharacterSet::ISO_IR_192));
+        assert_eq!(
+            EditContext::for_dataset(&InMemDicomObject::new_empty()).charset,
+            Some(SpecificCharacterSet::ISO_IR_6)
+        );
+    }
+
+    #[test]
+    fn test_specific_character_set_terms_are_checked() {
+        let elem = DataElement::new(tags::SPECIFIC_CHARACTER_SET, VR::CS, PrimitiveValue::from(""));
+        let mut edit = TagEdit::new(&elem);
+        type_text(&mut edit, "ISO_IR 999");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Editing));
+        clear(&mut edit);
+        type_text(&mut edit, "\\ISO 2022 IR 100");
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), "\\ISO 2022 IR 100");
+    }
+
+    #[test]
+    fn test_hex_initial_text_lines() {
+        let bytes: Vec<u8> = (0..18).collect();
+        let elem = DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::U8(bytes.into()));
+        assert_eq!(initial_text(&elem), ["00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F", "10 11"]);
+        let elem = DataElement::new(tags::LUT_DATA, VR::OW, PrimitiveValue::U16((0..9).map(|w| w * 0x1111).collect()));
+        assert_eq!(initial_text(&elem), ["0000 1111 2222 3333 4444 5555 6666 7777", "8888"]);
+        let elem = DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::Empty);
+        assert_eq!(initial_text(&elem), [""]);
+    }
+
+    #[test]
+    fn test_parse_hex() {
+        assert_eq!(
+            build(VR::OB, "0A1BFF 00"),
+            Ok(PrimitiveValue::U8([0x0A, 0x1B, 0xFF, 0x00][..].into()))
+        );
+        assert_eq!(
+            build(VR::OB, "0a 1b ff"),
+            Ok(PrimitiveValue::U8([0x0A, 0x1B, 0xFF, 0x00][..].into()))
+        );
+        assert_eq!(build(VR::UN, ""), Ok(PrimitiveValue::U8(C::new())));
+        assert_eq!(
+            build_value(VR::OB, &lines("01").into_iter().chain(lines(" 02  ")).collect::<Vec<_>>()),
+            Ok(PrimitiveValue::U8([1, 2][..].into()))
+        );
+        assert_eq!(build(VR::OW, "1 ABCD ffff"), Ok(PrimitiveValue::U16([1, 0xABCD, 0xFFFF][..].into())));
+        assert_eq!(build(VR::OB, "0A1"), Err("0A1: enter bytes as pairs of hex digits".to_string()));
+        assert!(build(VR::OB, "zz").is_err());
+        assert_eq!(
+            build(VR::OW, "12345"),
+            Err("12345: enter 16-bit words as 1 to 4 hex digits".to_string())
+        );
+        assert!(build(VR::OB, &"00".repeat(4096)).is_ok());
+        assert_eq!(
+            build(VR::OB, &"00".repeat(4097)),
+            Err("Binary value too large (4098 bytes, max 4096)".to_string())
+        );
+        assert!(build(VR::OW, &"1 ".repeat(2049)).is_err());
+    }
+
+    #[test]
+    fn test_hex_round_trip_through_editor() {
+        for (vr, value) in [
+            (VR::OB, PrimitiveValue::U8((0..40).collect())),
+            (VR::OW, PrimitiveValue::U16([0, 1, 0x8000, 0xFFFF, 0x1234, 5, 6, 7, 8][..].into())),
+        ] {
+            let elem = DataElement::new(tags::ICC_PROFILE, vr, value.clone());
+            assert_eq!(build_value(vr, &initial_text(&elem)), Ok(value), "{vr}");
+        }
+    }
+
+    #[test]
+    fn test_hex_editing_keys() {
+        let elem = DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::U8([1, 2][..].into()));
+        let mut edit = TagEdit::new(&elem);
+        type_text(&mut edit, " 0g3x");
+        assert_eq!(edit.text_area.lines(), ["01 02 03"]);
+        edit.handle_paste("\r\n04\t05\n");
+        assert_eq!(edit.text_area.lines(), ["01 02 03", "04 05", ""]);
+        edit.handle_paste("06 xy");
+        assert!(edit.error_msg.is_some());
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(updated.value().primitive(), Some(&PrimitiveValue::U8([1, 2, 3, 4, 5, 0][..].into())));
+    }
+
+    #[test]
+    fn test_other_numeric_binary_vrs_use_numeric_lists() {
+        assert_eq!(build(VR::OF, "1.5\\-2"), Ok(PrimitiveValue::F32([1.5, -2.0][..].into())));
+        assert_eq!(build(VR::OD, "0.25"), Ok(PrimitiveValue::F64([0.25][..].into())));
+        assert_eq!(build(VR::OL, "4294967295"), Ok(PrimitiveValue::U32([u32::MAX][..].into())));
+        assert!(build(VR::OL, "-1").is_err());
+        assert_eq!(build(VR::OV, "1\\2"), Ok(PrimitiveValue::U64([1, 2][..].into())));
+        assert!(build(VR::OD, &vec!["1"; 512].join("\\")).is_ok());
+        assert!(build(VR::OD, &vec!["1"; 513].join("\\")).is_err());
+
+        let elem = DataElement::new(tags::ICC_PROFILE, VR::OF, PrimitiveValue::F32([0.1, 2.5][..].into()));
+        let mut edit = TagEdit::new(&elem);
+        assert_eq!(edit.text_area.lines(), ["0.1\\2.5"]);
+        type_text(&mut edit, "x\\3");
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(updated.value().primitive(), Some(&PrimitiveValue::F32([0.1, 2.5, 3.0][..].into())));
+    }
+
+    #[test]
+    fn test_editability() {
+        use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
+        let ok = |elem: TagElement| editability(&elem);
+        assert!(ok(DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::U8(vec![0; 4096].into()))).is_ok());
+        assert!(ok(DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("x"))).is_ok());
+        assert_eq!(
+            ok(DataElement::new(tags::ICC_PROFILE, VR::OB, PrimitiveValue::U8(vec![0; 4098].into()))),
+            Err("binary value too large to edit (4098 bytes, max 4096)".to_string())
+        );
+        assert_eq!(
+            ok(DataElement::new(tags::LUT_DATA, VR::OW, PrimitiveValue::U16(vec![0; 2049].into()))),
+            Err("binary value too large to edit (4098 bytes, max 4096)".to_string())
+        );
+        assert_eq!(
+            ok(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64([0][..].into())
+            )),
+            Err("pixel data elements cannot be edited".to_string())
+        );
+        let fragments = PixelFragmentSequence::new_fragments(vec![vec![0u8; 4]]);
+        assert_eq!(
+            ok(DataElement::new(Tag(0x0009, 0x1010), VR::OB, fragments)),
+            Err("pixel data cannot be edited".to_string())
+        );
+        let seq: DataSetSequence<InMemDicomObject> = DataSetSequence::from(vec![InMemDicomObject::new_empty()]);
+        assert_eq!(
+            ok(DataElement::new(tags::REQUEST_ATTRIBUTES_SEQUENCE, VR::SQ, seq)),
+            Err("open the sequence and edit its elements".to_string())
+        );
+    }
+
+    #[test]
+    fn test_string_and_binary_vrs_write_read_round_trip() {
+        let cases = [
+            (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY", 2),
+            (tags::CALIBRATION_DATE, VR::DA, "20240229\\20231231", 2),
+            (tags::NAMES_OF_INTENDED_RECIPIENTS_OF_RESULTS, VR::PN, "Doe^John\\Roe^Jane", 2),
+            (tags::ADMITTING_DIAGNOSES_DESCRIPTION, VR::LO, " x\\y", 2),
+            (tags::ICC_PROFILE, VR::OB, "00 01 FE FF", 4),
+            (tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA, VR::OW, "0001 FFFF 8000", 3),
+            (tags::FLOAT_PIXEL_DATA, VR::OF, "1.5\\-2", 2),
+            (tags::SELECTOR_OD_VALUE, VR::OD, "0.25\\1e100", 2),
+            (tags::SELECTOR_OL_VALUE, VR::OL, "0\\4294967295", 2),
+            (tags::SELECTOR_OV_VALUE, VR::OV, "0\\18446744073709551615", 2),
+            (Tag(0x0009, 0x1010), VR::UN, "0A 0B", 2),
+        ];
+        let elements: Vec<TagElement> = cases
+            .iter()
+            .map(|&(tag, vr, text, _)| DataElement::new(tag, vr, build(vr, text).unwrap()))
+            .collect();
+
+        let read_back = write_and_read_back("string_and_binary_vrs_round_trip", elements.clone());
+        for (expected, &(.., multiplicity)) in elements.iter().zip(&cases) {
+            let actual = read_back.element(expected.tag()).unwrap();
+            assert_eq!(actual.vr(), expected.vr());
+            assert_eq!(actual.value().multiplicity(), multiplicity, "{}", expected.vr());
+            if is_binary_vr(expected.vr()) {
+                assert_eq!(actual.value().primitive(), expected.value().primitive(), "{}", expected.vr());
+            }
+            assert_eq!(actual.to_multi_str().unwrap(), expected.to_multi_str().unwrap(), "{}", expected.vr());
         }
     }
 }

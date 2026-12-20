@@ -1065,11 +1065,17 @@ fn truncate_with_ellipsis(value: String, max_chars: usize) -> String {
 pub fn get_value_string(elem: &TagElement) -> String {
     match elem.value() {
         dicom_core::DicomValue::Primitive(primitive_value) => match elem.vr() {
-            dicom_core::VR::OB | dicom_core::VR::OW => {
+            dicom_core::VR::OB | dicom_core::VR::UN => {
                 let bytes = primitive_value.to_bytes();
                 let hex_bytes: Vec<String> = bytes.iter().take(30).map(|b| format!("{:02X}", b)).collect();
                 let ellipsis = if bytes.len() > 30 { " ..." } else { "" };
                 format!("{}{}", hex_bytes.join(" "), ellipsis)
+            }
+            dicom_core::VR::OW => {
+                let words = ow_words(primitive_value);
+                let hex_words: Vec<String> = words.iter().take(15).map(|w| format!("{w:04X}")).collect();
+                let ellipsis = if words.len() > 15 { " ..." } else { "" };
+                format!("{}{}", hex_words.join(" "), ellipsis)
             }
             _ => truncate_with_ellipsis(to_single_line(&primitive_value.to_string()), MAX_VALUE_CHARS),
         },
@@ -1081,6 +1087,20 @@ pub fn get_value_string(elem: &TagElement) -> String {
             )
         }
         dicom_core::DicomValue::PixelSequence(_) => "pixel sequence".to_string(),
+    }
+}
+
+/// 16-bit words of an OW value; values not parsed as words are read as little-endian byte pairs.
+pub fn ow_words(value: &dicom_core::PrimitiveValue) -> Cow<'_, [u16]> {
+    match value {
+        dicom_core::PrimitiveValue::U16(words) => Cow::Borrowed(&words[..]),
+        other => Cow::Owned(
+            other
+                .to_bytes()
+                .chunks(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]))
+                .collect(),
+        ),
     }
 }
 

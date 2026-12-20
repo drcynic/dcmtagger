@@ -26,7 +26,7 @@ and reported. Only the headers are kept in memory; the pixel data of a file is r
   2                    - Sort tree by tags per series
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
-  i                    - Edit selected tag (sort orders 1 and 4 only, no binary VRs, sequences or their items)
+  i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
   w                    - Save modified files
   u                    - Undo last edit
   r                    - Redo last edit
@@ -79,10 +79,14 @@ and reported. Only the headers are kept in memory; the pixel data of a file is r
 
 ### Edit
 
+Values are checked against their VR (DICOM PS3.5 6.2): format (DA, TM, DT, AS, CS, UI, PN, ...), length per value and the characters the file's Specific Character Set (0008,0005) can represent.
+OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL/OV values as numbers. Confirming an unchanged value changes nothing.
+
 ```
   Esc                  - Leave and discard changes
-  Enter                - Leave and apply changes (inserts a newline for LT/ST/UT)
+  Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
+  \                    - Separates values of multi-valued elements
 ```
 
 ### Image
