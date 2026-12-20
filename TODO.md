@@ -25,7 +25,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
 - [ ] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now (in progress: dcmtagger-nested-edit-block)
 - [ ] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree) (in progress: dcmtagger-undo-node-id)
-- [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node
+- [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node (in progress: dcmtagger-search-cleanup)
+- [ ] Bracketed paste is not disabled again when the app panics (ratatui's panic hook only restores the terminal) (in progress: dcmtagger-panic-paste)
+- [ ] Edit popup: typing over a selection checks the input filter against the text around the cursor, not the text after deleting the selection
+- [ ] Edit popup: Ctrl shortcuts (Ctrl+A/E/K/Y) are blocked by the input filter in numeric and AT modes
 
 ## Done
 
