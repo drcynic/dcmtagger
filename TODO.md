@@ -19,10 +19,10 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Merge `i` and `m` into `i`: on an element the edit popup gets a scope choice (this file / series / study / subtree;
       wider scopes switch to the multi-edit form keeping the typed value); on nodes representing several files or tags `i`
 - [ ] Modifications overview: revert a single change (`x`) or a whole file (`X`) from the popup as an undoable `BatchEditCmd` (see `docs/plans/modifications-overview.md`)
-- [ ] Thumbnail grid: prefetch the thumbnails of all series in the background after startup (low priority, on-demand requests first) (in progress: dcmtagger-thumb-prefetch)
 
 ## Done
 
+- [x] Thumbnail grid: prefetch the thumbnails of all series in the background after startup (low priority, on-demand requests first)
 opens the multi-edit; `m` removed (user tests before pushing)
 - [x] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan

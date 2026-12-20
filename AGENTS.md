@@ -99,7 +99,7 @@ src/
 ├── dimse.rs         C-STORE/C-ECHO over dicom-ul, plain or TLS (no UI); in-process test SCP and rcgen test certs under #[cfg(test)]
 ├── send_popup.rs    Send popup (receiver, scope, progress/results), SendJob/EchoJob background threads, SendState
 ├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache, Kitty graphics protocol output, grid layout
-├── thumbnails.rs    Series thumbnails: LRU cache, background worker (queue replaced per request), uploaded thumbnail ids
+├── thumbnails.rs    Series thumbnails: LRU cache, background worker (on-demand queue replaced per request, low-priority prefetch queue), uploaded thumbnail ids
 └── pixel_codec.rs   Decompression of encapsulated pixel data: frame → fragment mapping, RLE (own decoder), JPEG (jpeg-decoder)
 ```
 
@@ -314,6 +314,15 @@ src/
   setting and downscales to at most 256 px (`kitty_image::thumbnail`). `App::run` polls `thumbs.receive()`; results of an older
   `epoch` are dropped. `ThumbnailCache` keeps results (also errors) with LRU eviction beyond 64 MiB. `refresh_after_batch` invalidates
   the thumbnails of the changed files, the overlay toggle all of them (both bump the epoch and delete the uploads).
+  Prefetch: `App::run` sets `thumbs.prefetch_enabled` after the first draw; each loop `App::prefetch_thumbnails` queues, once per
+  epoch and prebuild generation (so again after edits and the overlay toggle), the grid image (`series_thumbnail`) of every series of the
+  data set (`series_below(root)`, whole series in the tree order of the active sort order; nothing for a single series; keys already
+  available skipped) as `ThumbnailWorker::prefetch`. Workers take prefetch jobs only while the on-demand queue is empty; requests and
+  `cancel` leave the prefetch queue alone; keys already taken in the epoch (`started`) are not prefetched again. The prefetch queue gets
+  the free room of the cache in bytes and stops once its thumbnails used it; `Thumbnails::receive` inserts prefetched results only
+  without eviction (`insert_if_room`, else the prefetch queue is cleared until the next epoch). Prefetched thumbnails are uploaded only
+  when a grid shows them. While images are off (`I`) the prefetch queue is dropped and queued again when they are back on. Keys of
+  grids on directories holding part of a series (order 1) can differ from the whole-series key and are then read on demand.
   `kitty_image::grid_layout` picks the column count giving the largest thumbnails (cells at least 8 x 4 incl. a label row and a column
   gap, at most 128 cells); if the series do not fit, a page holds one cell less and the last cell shows "+N more". `render_grid` draws
   labels and placeholders ("…" pending, "no image", error text), `place_grid` uploads each thumbnail once (`UploadedThumbs`: ids from

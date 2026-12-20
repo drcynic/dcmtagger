@@ -657,6 +657,7 @@ impl<'a> App<'a> {
         terminal.draw(|frame| self.draw(frame))?;
         self.prebuild.enabled = true;
         self.start_prebuild();
+        self.thumbs.prefetch_enabled = true;
         while !self.exit {
             self.advance_playback(Instant::now());
             self.advance_modifications();
@@ -664,6 +665,7 @@ impl<'a> App<'a> {
             self.receive_prebuilt_trees();
             self.receive_send_events();
             self.thumbs.receive();
+            self.prefetch_thumbnails();
             self.handle_events()?;
         }
         if self.has_uploaded_image() {
@@ -2466,20 +2468,57 @@ impl<'a> App<'a> {
                 frame: 0,
             }));
         }
-        let below = self.files_in_order_below(node_id);
-        let first = *below.first()?;
-        let mut series = self.dicom_data.series_summaries(&below);
-        // Without file nodes (tag order) every hierarchy node holds whole series.
-        if tree.file_node(first).is_none() {
-            for summary in &mut series {
-                summary.files = self.dicom_data.same_series_keys(summary.files[0]);
-            }
-        }
+        let series = self.series_below(node_id);
         match series.as_slice() {
             [] => None,
             [single] => Some(Preview::Single(self.series_image(&single.files))),
             _ => Some(Preview::Grid(Arc::new(self.grid_target(&series)))),
         }
+    }
+
+    /// The files at or below `node_id` grouped into series as shown by its grid.
+    fn series_below(&self, node_id: tree_widget::Id) -> Vec<dicom::SeriesSummary<'_>> {
+        let below = self.files_in_order_below(node_id);
+        let Some(&first) = below.first() else { return Vec::new() };
+        let mut series = self.dicom_data.series_summaries(&below);
+        // Without file nodes (tag order) every hierarchy node holds whole series.
+        if self.tree_widget.file_node(first).is_none() {
+            for summary in &mut series {
+                summary.files = self.dicom_data.same_series_keys(summary.files[0]);
+            }
+        }
+        series
+    }
+
+    /// Queues the thumbnail of every series of the data set (whole series, in the tree order of the active sort order)
+    /// for background decoding, once per epoch and data generation; paused while images are off.
+    fn prefetch_thumbnails(&mut self) {
+        if !self.show_image {
+            self.thumbs.pause_prefetch();
+            return;
+        }
+        let generation = self.prebuild.generation();
+        if !self.thumbs.needs_prefetch(generation) {
+            return;
+        }
+        let series = self.series_below(self.tree_widget.root_id);
+        let keys = match series.len() {
+            0 | 1 => Vec::new(),
+            _ => series.iter().filter_map(|summary| self.series_thumbnail(&summary.files)).collect(),
+        };
+        self.thumbs
+            .prefetch(keys, !self.hide_overlays, generation, || self.dicom_data.clone());
+    }
+
+    /// The image of a series' grid cell; `None` without Rows/Columns/BitsAllocated in the header.
+    fn series_thumbnail(&self, files: &[&str]) -> Option<ImageKey> {
+        let key = self.series_image(files);
+        let has_pixels = self.dicom_data.dataset(&key.file).is_some_and(|dataset| {
+            [tags::ROWS, tags::COLUMNS, tags::BITS_ALLOCATED]
+                .into_iter()
+                .all(|tag| dataset.element(tag).is_ok())
+        });
+        has_pixels.then_some(key)
     }
 
     /// The middle file of a series, or the middle frame if the series is a single file.
@@ -2515,15 +2554,12 @@ impl<'a> App<'a> {
         let series = series
             .iter()
             .map(|summary| {
-                let key = self.series_image(&summary.files);
-                let header = self.dicom_data.dataset(&key.file);
-                let has_pixels = header.is_some_and(|dataset| {
-                    [tags::ROWS, tags::COLUMNS, tags::BITS_ALLOCATED]
-                        .into_iter()
-                        .all(|tag| dataset.element(tag).is_ok())
-                });
+                let image = self.series_thumbnail(&summary.files);
                 let images = match summary.files.len() {
-                    1 => header.map_or(1, |dataset| kitty_image::number_of_frames(dataset)) as usize,
+                    1 => self
+                        .dicom_data
+                        .dataset(summary.files[0])
+                        .map_or(1, |dataset| kitty_image::number_of_frames(dataset)) as usize,
                     files => files,
                 };
                 let name = [
@@ -2537,7 +2573,7 @@ impl<'a> App<'a> {
                 .join(" ");
                 let images = format!("{images} img");
                 GridSeries {
-                    image: has_pixels.then_some(key),
+                    image,
                     label: if name.is_empty() { images } else { format!("{name} · {images}") },
                     files: summary.files.iter().map(|file| file.to_string()).collect(),
                 }

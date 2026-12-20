@@ -46,6 +46,9 @@ pub struct Thumbnails {
     epoch: u64,
     /// Keys of the last request and the epoch it was made in.
     requested: Option<(u64, HashSet<ImageKey>)>,
+    /// Set once `App::run` started; prefetching is queued for every epoch and data generation (`prefetched`).
+    pub prefetch_enabled: bool,
+    prefetched: Option<(u64, u64)>,
 }
 
 impl Thumbnails {
@@ -64,14 +67,26 @@ impl Thumbnails {
         self.requested = None;
     }
 
-    /// Stores the finished thumbnails of the current epoch; `true` if there were any.
+    /// Stores the finished thumbnails of the current epoch; `true` if there were any. Prefetched thumbnails never
+    /// evict others: the first one that does not fit stops prefetching.
     pub fn receive(&mut self) -> bool {
         let mut received = false;
         for result in self.worker.try_receive() {
-            if result.epoch == self.epoch {
-                self.cache.insert(result.key, result.thumb);
-                received = true;
+            if result.epoch != self.epoch {
+                continue;
             }
+            if result.prefetch {
+                if self.cache.peek(&result.key).is_some() {
+                    continue;
+                }
+                if !self.cache.insert_if_room(result.key, result.thumb) {
+                    self.worker.clear_prefetch();
+                    continue;
+                }
+            } else {
+                self.cache.insert(result.key, result.thumb);
+            }
+            received = true;
         }
         received
     }
@@ -95,9 +110,34 @@ impl Thumbnails {
         self.worker.request(missing, self.epoch, overlays, generation, data);
     }
 
+    /// Cancels the on-demand requests; prefetch jobs stay queued.
     pub fn cancel(&mut self) {
         self.worker.clear();
         self.requested = None;
+    }
+
+    /// `true` if prefetching is enabled and was not queued yet for the current epoch and `generation`.
+    pub fn needs_prefetch(&self, generation: u64) -> bool {
+        self.prefetch_enabled && self.prefetched != Some((self.epoch, generation))
+    }
+
+    /// Replaces the prefetch queue with the `keys` not available yet, limited to the free room of the cache.
+    pub fn prefetch(&mut self, keys: Vec<ImageKey>, overlays: bool, generation: u64, data: impl FnOnce() -> DicomData) {
+        self.prefetched = Some((self.epoch, generation));
+        let keys: Vec<ImageKey> = keys.into_iter().filter(|key| !self.is_available(key)).collect();
+        let room = self.cache.room();
+        if keys.is_empty() || room == 0 {
+            self.worker.clear_prefetch();
+            return;
+        }
+        self.worker.prefetch(keys, room, self.epoch, overlays, generation, data);
+    }
+
+    /// Drops the prefetch queue; the next `needs_prefetch` is `true` again.
+    pub fn pause_prefetch(&mut self) {
+        if self.prefetched.take().is_some() {
+            self.worker.clear_prefetch();
+        }
     }
 }
 
@@ -116,7 +156,7 @@ impl Default for ThumbnailCache {
     }
 }
 
-fn thumb_bytes(thumb: &Thumb) -> usize {
+pub(crate) fn thumb_bytes(thumb: &Thumb) -> usize {
     64 + match thumb {
         Ok(rgb) => rgb.rgb.len(),
         Err(message) => message.len(),
@@ -136,6 +176,11 @@ impl ThumbnailCache {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Bytes that can be added without evicting.
+    pub fn room(&self) -> usize {
+        self.budget.saturating_sub(self.bytes)
     }
 
     pub fn peek(&self, key: &ImageKey) -> Option<&Thumb> {
@@ -169,6 +214,16 @@ impl ThumbnailCache {
             };
             self.remove(&oldest);
         }
+    }
+
+    /// Inserts `thumb` only if that evicts nothing.
+    pub fn insert_if_room(&mut self, key: ImageKey, thumb: Thumb) -> bool {
+        let replaced = self.entries.get(&key).map_or(0, |(old, _)| thumb_bytes(old));
+        if self.bytes - replaced + thumb_bytes(&thumb) > self.budget {
+            return false;
+        }
+        self.insert(key, thumb);
+        true
     }
 
     fn remove(&mut self, key: &ImageKey) {
@@ -210,11 +265,17 @@ pub struct ThumbResult {
     pub key: ImageKey,
     pub epoch: u64,
     pub thumb: Thumb,
+    pub prefetch: bool,
 }
 
 #[derive(Debug, Default)]
 struct Queue {
     jobs: VecDeque<ImageKey>,
+    /// Taken only while `jobs` is empty and `prefetch_room` (bytes, reduced by every prefetched thumbnail) is left.
+    prefetch: VecDeque<ImageKey>,
+    prefetch_room: usize,
+    /// Keys taken in `epoch`; prefetch jobs for them are skipped.
+    started: HashSet<ImageKey>,
     epoch: u64,
     overlays: bool,
     data: Arc<DicomData>,
@@ -225,7 +286,8 @@ struct Queue {
 type Shared = Arc<(Mutex<Queue>, Condvar)>;
 
 /// Decodes thumbnails in background threads (started on the first request) from a `DicomData` snapshot. A request
-/// replaces the queue; jobs already running finish and are reported.
+/// replaces the on-demand queue, a prefetch the low-priority prefetch queue; jobs already running finish and are
+/// reported. Every job uses the epoch, overlay setting and snapshot of the latest request or prefetch.
 #[derive(Debug)]
 pub struct ThumbnailWorker {
     shared: Shared,
@@ -249,6 +311,7 @@ impl Drop for ThumbnailWorker {
         if let Ok(mut queue) = queue.lock() {
             queue.closed = true;
             queue.jobs.clear();
+            queue.prefetch.clear();
         }
         wake.notify_all();
     }
@@ -281,22 +344,46 @@ impl ThumbnailWorker {
         self.shared.0.lock().unwrap().max_file_bytes = bytes;
     }
 
-    /// Replaces the queue with `keys`; `data` is only called (and the snapshot replaced) when `generation` differs
-    /// from the snapshot's.
+    /// Replaces the on-demand queue with `keys`; `data` is only called (and the snapshot replaced) when `generation`
+    /// differs from the snapshot's.
     pub fn request(&mut self, keys: Vec<ImageKey>, epoch: u64, overlays: bool, generation: u64, data: impl FnOnce() -> DicomData) {
+        self.queue(epoch, overlays, generation, data, |queue| queue.jobs = keys.into());
+    }
+
+    /// Replaces the prefetch queue with `keys`, to be decoded while no on-demand jobs wait and until about `room`
+    /// bytes of thumbnails are done.
+    pub fn prefetch(
+        &mut self,
+        keys: Vec<ImageKey>,
+        room: usize,
+        epoch: u64,
+        overlays: bool,
+        generation: u64,
+        data: impl FnOnce() -> DicomData,
+    ) {
+        self.queue(epoch, overlays, generation, data, |queue| {
+            queue.prefetch = keys.into();
+            queue.prefetch_room = room;
+        });
+    }
+
+    fn queue(&mut self, epoch: u64, overlays: bool, generation: u64, data: impl FnOnce() -> DicomData, fill: impl FnOnce(&mut Queue)) {
         {
             let mut queue = self.shared.0.lock().unwrap_or_else(|err| err.into_inner());
             if self.data_generation != Some(generation) {
                 queue.data = Arc::new(data());
                 self.data_generation = Some(generation);
             }
-            queue.jobs = keys.into();
+            if queue.epoch != epoch {
+                queue.started.clear();
+            }
+            fill(&mut queue);
             queue.epoch = epoch;
             queue.overlays = overlays;
         }
         if self.threads == 0 {
-            while let Some(result) = next_job(&self.shared, false).map(run_job) {
-                let _ = self.sender.send(result);
+            while let Some(job) = next_job(&self.shared, false) {
+                let _ = self.sender.send(finish_job(&self.shared, job));
             }
             return;
         }
@@ -306,7 +393,7 @@ impl ThumbnailWorker {
                 let (shared, sender) = (self.shared.clone(), self.sender.clone());
                 thread::spawn(move || {
                     while let Some(job) = next_job(&shared, true) {
-                        if sender.send(run_job(job)).is_err() {
+                        if sender.send(finish_job(&shared, job)).is_err() {
                             break;
                         }
                     }
@@ -320,6 +407,10 @@ impl ThumbnailWorker {
         self.shared.0.lock().unwrap_or_else(|err| err.into_inner()).jobs.clear();
     }
 
+    pub fn clear_prefetch(&mut self) {
+        self.shared.0.lock().unwrap_or_else(|err| err.into_inner()).prefetch.clear();
+    }
+
     pub fn try_receive(&self) -> Vec<ThumbResult> {
         self.receiver.try_iter().collect()
     }
@@ -327,6 +418,7 @@ impl ThumbnailWorker {
 
 struct Job {
     key: ImageKey,
+    prefetch: bool,
     epoch: u64,
     overlays: bool,
     data: Arc<DicomData>,
@@ -340,9 +432,21 @@ fn next_job(shared: &Shared, wait: bool) -> Option<Job> {
         if queue.closed {
             return None;
         }
-        if let Some(key) = queue.jobs.pop_front() {
+        let job = match queue.jobs.pop_front() {
+            Some(key) => Some((key, false)),
+            None if queue.prefetch_room > 0 => {
+                let Queue { prefetch, started, .. } = &mut *queue;
+                std::iter::from_fn(|| prefetch.pop_front())
+                    .find(|key| !started.contains(key))
+                    .map(|key| (key, true))
+            }
+            None => None,
+        };
+        if let Some((key, prefetch)) = job {
+            queue.started.insert(key.clone());
             return Some(Job {
                 key,
+                prefetch,
                 epoch: queue.epoch,
                 overlays: queue.overlays,
                 data: queue.data.clone(),
@@ -356,12 +460,19 @@ fn next_job(shared: &Shared, wait: bool) -> Option<Job> {
     }
 }
 
-fn run_job(job: Job) -> ThumbResult {
+fn finish_job(shared: &Shared, job: Job) -> ThumbResult {
     let thumb = make_thumbnail(&job.data, &job.key, job.overlays, job.max_file_bytes);
+    if job.prefetch {
+        let mut queue = shared.0.lock().unwrap_or_else(|err| err.into_inner());
+        if queue.epoch == job.epoch {
+            queue.prefetch_room = queue.prefetch_room.saturating_sub(thumb_bytes(&thumb));
+        }
+    }
     ThumbResult {
         key: job.key,
         epoch: job.epoch,
         thumb,
+        prefetch: job.prefetch,
     }
 }
 
@@ -678,5 +789,66 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("a=d,d=I,i=1000") && out.contains("a=d,d=I,i=1001"), "{out:?}");
         assert!(uploaded.is_empty());
+    }
+
+    #[test]
+    fn on_demand_jobs_go_first_and_started_keys_are_not_prefetched() {
+        let worker = ThumbnailWorker::synchronous();
+        {
+            let mut queue = worker.shared.0.lock().unwrap();
+            queue.jobs = VecDeque::from([key("x")]);
+            queue.prefetch = VecDeque::from([key("x"), key("p"), key("q")]);
+            queue.prefetch_room = usize::MAX;
+        }
+        let order: Vec<(String, bool)> = std::iter::from_fn(|| next_job(&worker.shared, false))
+            .map(|job| (job.key.file, job.prefetch))
+            .collect();
+        assert_eq!(order, [("x".into(), false), ("p".into(), true), ("q".into(), true)]);
+    }
+
+    #[test]
+    fn requests_and_cancels_keep_the_prefetch_queue() {
+        let data = DicomData::from_datasets(true, vec![]);
+        let mut thumbs = Thumbnails {
+            worker: ThumbnailWorker::synchronous(),
+            ..Thumbnails::default()
+        };
+        {
+            let mut queue = thumbs.worker.shared.0.lock().unwrap();
+            queue.jobs = VecDeque::from([key("stale")]);
+            queue.prefetch = VecDeque::from([key("p")]);
+            queue.prefetch_room = usize::MAX;
+        }
+        thumbs.cancel();
+        assert_eq!(thumbs.worker.shared.0.lock().unwrap().prefetch.len(), 1);
+
+        thumbs.worker.request(vec![key("x")], 0, true, 1, || data.clone());
+        let results: Vec<(String, bool)> = thumbs
+            .worker
+            .try_receive()
+            .into_iter()
+            .map(|result| (result.key.file, result.prefetch))
+            .collect();
+        assert_eq!(results, [("x".into(), false), ("p".into(), true)]);
+    }
+
+    #[test]
+    fn prefetch_stops_when_its_room_is_used() {
+        let data = DicomData::from_datasets(true, vec![]);
+        let mut worker = ThumbnailWorker::synchronous();
+        worker.prefetch(vec![key("a"), key("b"), key("c")], 1, 0, true, 1, || data.clone());
+        let results = worker.try_receive();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(worker.shared.0.lock().unwrap().prefetch.len() == 2);
+    }
+
+    #[test]
+    fn insert_if_room_never_evicts() {
+        let mut cache = ThumbnailCache::with_budget(2 * (64 + 300));
+        assert!(cache.insert_if_room(key("a"), Ok(rgb(10, 10))));
+        assert!(cache.insert_if_room(key("b"), Ok(rgb(10, 10))));
+        assert!(!cache.insert_if_room(key("c"), Ok(rgb(10, 10))));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.room(), 0);
     }
 }

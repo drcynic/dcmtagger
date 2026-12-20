@@ -222,8 +222,8 @@ per frame for multi-frame overlays; "overlay" in the panel title marks an image 
 shown for uncompressed monochrome images only.
 A node holding several series (a study, a patient, or a directory; not the root) shows a grid of thumbnails, one per series
 (its middle image) labeled with series number, modality, description and image count. Thumbnails are read in the
-background once the selection stays on the node; series without pixel data show "no image", files above 256 MiB are
-skipped. In image mode the grid has a cursor; `Enter` selects that series in the tree and shows its image.
+background right after startup (up to a 64 MiB cache) and, for those not read yet, once the selection stays on the node;
+series without pixel data show "no image", files above 256 MiB are skipped. In image mode the grid has a cursor; `Enter` selects that series in the tree and shows its image.
 Supported transfer syntaxes: uncompressed (native and encapsulated), RLE Lossless, JPEG Baseline, JPEG Extended (8 bit only), JPEG Lossless
 and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "Image not supported" with the transfer syntax name.
 

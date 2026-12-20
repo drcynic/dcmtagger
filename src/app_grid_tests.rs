@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::thumbnails::ThumbnailWorker;
+use crate::thumbnails::{ThumbnailCache, ThumbnailWorker, thumb_bytes};
 use dicom_core::{DataElement, PrimitiveValue, VR};
 
 const PANEL: Rect = Rect::new(30, 0, 50, 30);
@@ -436,4 +436,125 @@ fn enter_in_tag_order_selects_the_series_node() {
     assert_eq!(app.tree_widget.selected_id, app.tree_widget.nodes[study].children[1]);
     draw(&mut app);
     assert_eq!(app.shown_image.as_ref().map(|key| key.file.as_str()), Some("b2.dcm"));
+}
+
+fn image_key(file: &str) -> ImageKey {
+    ImageKey {
+        file: file.into(),
+        frame: 0,
+    }
+}
+
+fn prefetch(app: &mut App) {
+    app.thumbs.prefetch_enabled = true;
+    app.prefetch_thumbnails();
+    app.thumbs.receive();
+}
+
+#[test]
+fn startup_prefetch_shows_a_study_grid_without_reading_and_uploads_only_when_shown() {
+    let (mut app, dir) = two_series_app("prefetch");
+    let out = select_file(&mut app, "a1.dcm");
+    assert!(!out.contains("i=1000"), "{out:?}");
+    prefetch(&mut app);
+    assert!(app.thumbs.is_available(&image_key("a2.dcm")) && app.thumbs.is_available(&image_key("b2.dcm")));
+    let out = draw(&mut app);
+    assert!(
+        !out.contains("a=t,"),
+        "prefetched thumbnails are not uploaded before they are shown: {out:?}"
+    );
+
+    for file in ["a1.dcm", "a2.dcm", "a3.dcm", "b1.dcm", "b2.dcm"] {
+        fs::remove_file(dir.0.join(file)).unwrap();
+    }
+    app.grid.debounce = Duration::from_secs(3600);
+    let out = select_study(&mut app);
+    assert_eq!(out.matches("a=t,").count(), 2, "{out:?}");
+    assert!(!panel_text(&app).contains('…'), "{}", panel_text(&app));
+}
+
+#[test]
+fn prefetch_does_not_evict_and_stops_at_the_cache_budget() {
+    let (mut app, _dir) = two_series_app("prefetch-budget");
+    prefetch(&mut app);
+    let one = thumb_bytes(app.thumbs.cache.peek(&image_key("a2.dcm")).unwrap());
+
+    let (mut app, _dir2) = two_series_app("prefetch-budget2");
+    app.thumbs.cache = ThumbnailCache::with_budget(2 * one + one / 2);
+    app.thumbs.cache.insert(image_key("other"), Err("x".repeat(one - 64)));
+    prefetch(&mut app);
+
+    assert!(app.thumbs.cache.peek(&image_key("other")).is_some(), "not evicted");
+    assert_eq!(app.thumbs.cache.len(), 2);
+    assert!(app.thumbs.is_available(&image_key("a2.dcm")));
+    assert!(!app.thumbs.is_available(&image_key("b2.dcm")));
+    assert!(
+        !app.thumbs.needs_prefetch(app.prebuild.generation()),
+        "not queued again in the same epoch"
+    );
+}
+
+#[test]
+fn prefetch_skips_series_without_pixels_and_does_not_read_large_files() {
+    let (_, dir) = two_series_app("prefetch-skip");
+    write_file(
+        &dir.0,
+        "c1.dcm",
+        &Series {
+            uid: "1.1.3",
+            number: "3",
+            modality: "SR",
+            description: "Report",
+        },
+        1,
+        false,
+    );
+    let mut app = load(&dir.0);
+    app.thumbs.worker.set_max_file_bytes(16);
+    prefetch(&mut app);
+
+    assert_eq!(app.thumbs.cache.len(), 2);
+    for file in ["a2.dcm", "b2.dcm"] {
+        assert!(
+            matches!(app.thumbs.cache.peek(&image_key(file)), Some(Err(message)) if message.contains("large file")),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn prefetch_is_queued_again_after_a_data_change_or_the_overlay_toggle() {
+    let (mut app, _dir) = two_series_app("prefetch-requeue");
+    prefetch(&mut app);
+    let old = app.dicom_data.dataset("b2.dcm").unwrap().element(tags::MODALITY).unwrap().clone();
+    let new = DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("OT"));
+    app.execute_cmd(Box::new(BatchEditCmd::single("b2.dcm".into(), old, new)));
+    assert!(!app.thumbs.is_available(&image_key("b2.dcm")));
+    assert!(app.thumbs.needs_prefetch(app.prebuild.generation()));
+    prefetch(&mut app);
+    assert!(app.thumbs.is_available(&image_key("b2.dcm")));
+
+    app.toggle_overlays();
+    assert_eq!(app.thumbs.cache.len(), 0);
+    prefetch(&mut app);
+    assert_eq!(app.thumbs.cache.len(), 2);
+}
+
+#[test]
+fn prefetch_pauses_while_images_are_off_and_skips_a_single_series() {
+    let (mut app, _dir) = two_series_app("prefetch-off");
+    app.toggle_images();
+    prefetch(&mut app);
+    assert_eq!(app.thumbs.cache.len(), 0);
+    app.toggle_images();
+    prefetch(&mut app);
+    assert_eq!(app.thumbs.cache.len(), 2);
+
+    let dir = temp_dir("prefetch-single");
+    write_file(&dir, "a1.dcm", &CT, 1, true);
+    write_file(&dir, "a2.dcm", &CT, 2, true);
+    let _dir = TempDir(dir.clone());
+    let mut app = load(&dir);
+    prefetch(&mut app);
+    assert_eq!(app.thumbs.cache.len(), 0, "no grid without several series");
 }
