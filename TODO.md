@@ -23,6 +23,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
+- [ ] Image mode: `o` also toggles DICOM overlays (in progress: dcmtagger-overlay-o)
 
 ## Done
 
