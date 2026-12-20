@@ -21,6 +21,10 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       back to the saved state (see `App::saved_states`)
 - [ ] Overview of all current modifications: a popup/mode listing per file the changed, added and removed elements
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
+- [ ] Image preview on a series or directory node: show the middle slice (by InstanceNumber/slice position, else tree
+      order) instead of the first file; for a single multi-frame file the middle frame
+- [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
+      needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
 
 ## Done
 
