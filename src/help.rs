@@ -243,7 +243,7 @@ Multi-edit:
   j/k                  - Scroll the preview (outside text fields)
   ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)
   ↑/↓/ctrl+n/ctrl+p    - In the tag field: choose among the matching keywords (also when adding with a)
-  Enter/Tab            - In the tag field: take the chosen keyword (the field text is selected when it is focused again)
+  Enter/Tab            - In the tag field: take the chosen keyword (selected again when refocused)
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 
