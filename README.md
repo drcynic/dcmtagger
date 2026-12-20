@@ -86,7 +86,7 @@ dcmtagger [OPTIONS] <INPUT_PATH>
 ### Image
 
 Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom, window and (for multi-frame images) the frame are shown in the panel title.
-A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series and for all frames of a file.
+A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series and for all frames of a file. Window/level only applies to monochrome images; for palette color and RGB images the W/L keys show a hint instead.
 
 ```
   h/←/l/→              - Pan left/right (when zoomed in)
