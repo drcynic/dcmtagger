@@ -206,6 +206,11 @@ fn is_multi_frame(dataset: &FileDicomObject<InMemDicomObject>) -> bool {
 }
 
 fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, FileDicomObject<InMemDicomObject>)> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("file name of {} is not valid UTF-8", path.display()))?
+        .to_string();
     let dataset = if skip_pixel_data {
         dicom_object::OpenFileOptions::new()
             .read_until(dicom_dictionary_std::tags::PIXEL_DATA)
@@ -213,7 +218,6 @@ fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, F
     } else {
         dicom_object::open_file(path)?
     };
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string();
 
     Ok((filename, dataset))
 }
@@ -504,6 +508,56 @@ mod tests {
 
         let err = result.unwrap_err().to_string();
         assert!(err.contains("failed to read DICOM file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn try_copy_test_dcm_to_non_utf8_name(dir: &Path, name: &[u8]) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir.join(std::ffi::OsStr::from_bytes(name));
+        match fs::copy(TEST_DCM, &path) {
+            Ok(_) => Some(path),
+            Err(err) => {
+                eprintln!("skipping test: file system rejects non-UTF-8 file names ({err})");
+                None
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_skips_files_with_non_utf8_names_in_directory() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("non-utf8-dir");
+        fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
+        let copies = [b"b\xff.dcm".as_slice(), b"c\xfe.dcm".as_slice()].map(|name| try_copy_test_dcm_to_non_utf8_name(&dir, name));
+        if copies.iter().any(Option::is_none) {
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        let dicom_data = DicomData::new(&dir, true).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(dicom_data.num_files(), 1);
+        assert!(dicom_data.datasets_by_filename.contains_key("a.dcm"));
+        assert_eq!(dicom_data.skipped_files, vec!["b\u{FFFD}.dcm", "c\u{FFFD}.dcm"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_fails_on_single_file_with_non_utf8_name() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("non-utf8-single");
+        let Some(file) = try_copy_test_dcm_to_non_utf8_name(&dir, b"d\xff.dcm") else {
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        };
+
+        let result = DicomData::new(&file, true);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("failed to read DICOM file") && err.contains("not valid UTF-8"), "{err}");
     }
 
     #[test]
