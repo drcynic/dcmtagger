@@ -95,6 +95,7 @@ impl<'a> App<'a> {
 
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
+        let handler_text = dicom_data.skipped_files_message().unwrap_or_default();
 
         Ok(App {
             input_path: param.input_path,
@@ -103,6 +104,7 @@ impl<'a> App<'a> {
             text_area,
             show_debug_info: param.debug,
             image,
+            handler_text,
             ..Default::default()
         })
     }

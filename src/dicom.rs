@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use dicom_core::header::Header;
 use dicom_core::{Length, Tag};
 use dicom_object::{FileDicomObject, InMemDicomObject};
@@ -22,16 +22,20 @@ pub struct DicomData {
     root_path: PathBuf,
     datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
     num_values_and_max_length_by_tag: HashMap<Tag, (usize, Option<u32>)>,
+    skipped_files: Vec<String>,
 }
+
+const MAX_LISTED_SKIPPED_FILES: usize = 3;
 
 impl DicomData {
     pub fn new(path: &Path, skip_pixel_data: bool) -> Result<Self> {
         let mut datasets_by_filename = BTreeMap::new();
+        let mut skipped_files = Vec::new();
 
         if path.is_dir() {
-            let mut dir_entries = fs::read_dir(path)?
-                .map(|res| res.map(|e| e.path()))
-                .collect::<Result<Vec<_>, io::Error>>()?;
+            let mut dir_entries = fs::read_dir(path)
+                .and_then(|entries| entries.map(|res| res.map(|e| e.path())).collect::<Result<Vec<_>, io::Error>>())
+                .with_context(|| format!("failed to read directory {}", path.display()))?;
             dir_entries.sort();
 
             for entry_path in &dir_entries {
@@ -39,11 +43,20 @@ impl DicomData {
                     continue;
                 }
 
-                let (filename, dataset) = read_dataset(entry_path, skip_pixel_data)?;
-                datasets_by_filename.insert(filename, dataset);
+                match read_dataset(entry_path, skip_pixel_data) {
+                    Ok((filename, dataset)) => {
+                        datasets_by_filename.insert(filename, dataset);
+                    }
+                    Err(_) => skipped_files.push(display_filename(entry_path)),
+                }
+            }
+
+            if datasets_by_filename.is_empty() {
+                bail!("no valid DICOM file found in directory {}", path.display());
             }
         } else {
-            let (filename, dataset) = read_dataset(path, skip_pixel_data)?;
+            let (filename, dataset) =
+                read_dataset(path, skip_pixel_data).with_context(|| format!("failed to read DICOM file {}", path.display()))?;
             datasets_by_filename.insert(filename, dataset);
         }
 
@@ -53,7 +66,27 @@ impl DicomData {
             root_path: PathBuf::from(path),
             datasets_by_filename,
             num_values_and_max_length_by_tag,
+            skipped_files,
         })
+    }
+
+    pub fn skipped_files_message(&self) -> Option<String> {
+        if self.skipped_files.is_empty() {
+            return None;
+        }
+        let mut listed = self
+            .skipped_files
+            .iter()
+            .take(MAX_LISTED_SKIPPED_FILES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.skipped_files.len() > MAX_LISTED_SKIPPED_FILES {
+            listed.push_str(", ...");
+        }
+        let count = self.skipped_files.len();
+        let plural = if count == 1 { "" } else { "s" };
+        Some(format!("Skipped {count} non-DICOM or unreadable file{plural}: {listed}"))
     }
 
     pub fn num_files(&self) -> usize {
@@ -179,6 +212,11 @@ fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, F
     let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string();
 
     Ok((filename, dataset))
+}
+
+fn display_filename(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 fn read_data_into_tree(
@@ -394,6 +432,95 @@ mod tests {
         let elem = text_element(&format!("{}{}", value, "ü".repeat(20)));
         let result = get_value_string(&elem);
         assert_eq!(result, format!("{}M...", "x".repeat(76)));
+    }
+
+    const TEST_DCM: &str = "testdata/test.dcm";
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dcmtagger-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn assert_real_test_dcm() {
+        let bytes = fs::read(TEST_DCM).unwrap();
+        assert!(
+            bytes.len() > 132 && &bytes[128..132] == b"DICM",
+            "{TEST_DCM} is not a DICOM file (Git LFS pointer not fetched?)"
+        );
+    }
+
+    #[test]
+    fn test_new_skips_non_dicom_files_in_directory() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("skip");
+        fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
+        fs::write(dir.join(".DS_Store"), b"junk").unwrap();
+        fs::write(dir.join("notes.txt"), b"not a dicom file").unwrap();
+        fs::create_dir(dir.join("subdir")).unwrap();
+
+        let dicom_data = DicomData::new(&dir, false).unwrap();
+        let tree = dicom_data.tree_sorted_by_filename();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(tree.nodes[tree.root_id].children.len(), 1);
+        assert_eq!(dicom_data.num_files(), 1);
+        assert_eq!(dicom_data.skipped_files, vec![".DS_Store", "notes.txt"]);
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 2 non-DICOM or unreadable files: .DS_Store, notes.txt")
+        );
+    }
+
+    #[test]
+    fn test_new_without_invalid_files_has_no_skip_message() {
+        assert_real_test_dcm();
+        let dicom_data = DicomData::new(Path::new(TEST_DCM), false).unwrap();
+        assert_eq!(dicom_data.num_files(), 1);
+        assert_eq!(dicom_data.skipped_files_message(), None);
+    }
+
+    #[test]
+    fn test_new_fails_on_directory_without_dicom_files() {
+        let dir = temp_test_dir("empty");
+        fs::write(dir.join(".DS_Store"), b"junk").unwrap();
+
+        let result = DicomData::new(&dir, false);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("no valid DICOM file found"), "{err}");
+    }
+
+    #[test]
+    fn test_new_fails_on_invalid_single_file() {
+        let dir = temp_test_dir("single");
+        let file = dir.join(".DS_Store");
+        fs::write(&file, b"junk").unwrap();
+
+        let result = DicomData::new(&file, true);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("failed to read DICOM file"), "{err}");
+    }
+
+    #[test]
+    fn test_new_fails_on_missing_path() {
+        assert!(DicomData::new(Path::new("does/not/exist.dcm"), false).is_err());
+    }
+
+    #[test]
+    fn test_skipped_files_message_truncates_long_list() {
+        let dicom_data = DicomData {
+            skipped_files: ["a", "b", "c", "d"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 4 non-DICOM or unreadable files: a, b, c, ...")
+        );
     }
 
     #[test]
