@@ -23,6 +23,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported (in progress: dcmtagger-lut-sequences)
 - [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
+- [ ] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus
+      selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
+- [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
+      without TLS / mutual TLS; larger task, needs a plan
 
 ## Done
 
