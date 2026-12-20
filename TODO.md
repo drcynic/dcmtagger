@@ -22,12 +22,12 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Image display on by default at startup (requested 2026-12-20) (in progress: dcmtagger-image-default-help)
-- [ ] Do not render the image while the help overlay is shown (it overlaps the help text) (requested 2026-12-20) (in progress: dcmtagger-image-default-help-2)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
 
 ## Done
 
+- [x] Do not render the image while the help overlay is shown (it overlaps the help text) (requested 2026-12-20)
+- [x] Image display on by default at startup (requested 2026-12-20)
 - [x] Image: per-frame VOI LUT (`FrameVOILUTSequence` in functional groups) is not detected
 - [x] Image: if frame 0 fails to decode and the dataset has no window, all frames fail (min/max fallback is always taken from frame 0)
 - [x] Image: YBR_FULL and other uncompressed color formats are reported as unsupported; signed RGB/palette data not handled

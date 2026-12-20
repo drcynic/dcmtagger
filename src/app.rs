@@ -181,6 +181,7 @@ impl<'a> App<'a> {
             text_area,
             show_debug_info: param.debug,
             status,
+            show_image: true,
             ..Default::default()
         })
     }
@@ -1087,8 +1088,13 @@ impl<'a> App<'a> {
         title
     }
 
+    /// Kitty images are drawn above the text, so they would cover the help overlay and the edit popup.
+    fn image_covered_by_overlay(&self) -> bool {
+        matches!(self.mode, Mode::Help(_) | Mode::Edit(_))
+    }
+
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
-        if self.show_image && self.shown_image.is_some() && self.image_status.is_none() {
+        if self.show_image && self.shown_image.is_some() && self.image_status.is_none() && !self.image_covered_by_overlay() {
             self.image_area = Rect {
                 x: image_area.x + 1,
                 y: image_area.y + 1,
@@ -1755,6 +1761,64 @@ mod tests {
         }
         assert!(!app.image_title().contains("W/L"), "{}", app.image_title());
         assert!(app.image_title().contains("zoom 1.0x"), "{}", app.image_title());
+    }
+
+    fn place(app: &mut App) -> String {
+        let mut out = Vec::new();
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn help_overlay_hides_image_placement_and_restores_it_without_upload() {
+        for enter_image_mode in [false, true] {
+            let mut app = shown_image_app();
+            if enter_image_mode {
+                press(&mut app, KeyCode::Tab);
+            }
+            assert!(place(&mut app).contains("a=p"));
+
+            press(&mut app, KeyCode::Char('?'));
+            assert!(matches!(app.mode, Mode::Help(_)));
+            assert!(update(&mut app).is_empty());
+            let hidden = place(&mut app);
+            assert!(!hidden.contains("a=p"), "{hidden:?}");
+            assert!(hidden.contains("a=d,d=i,"), "{hidden:?}");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(update(&mut app).is_empty());
+            let restored = place(&mut app);
+            assert!(restored.contains("a=p") && !restored.contains("a=t"), "{restored:?}");
+            assert_eq!(matches!(app.mode, Mode::Image), enter_image_mode);
+        }
+    }
+
+    #[test]
+    fn edit_popup_hides_image_placement() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        let hidden = place(&mut app);
+        assert!(!hidden.contains("a=p") && hidden.contains("a=d,d=i,"), "{hidden:?}");
+
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert!(update(&mut app).is_empty());
+        let restored = place(&mut app);
+        assert!(restored.contains("a=p") && !restored.contains("a=t"), "{restored:?}");
+    }
+
+    #[test]
+    fn new_app_shows_images_without_uploading_before_first_render() {
+        let app = App::new(AppParameter {
+            input_path: "testdata".to_string(),
+            debug: false,
+            skip_pixel_data: false,
+        })
+        .unwrap();
+        assert!(app.show_image);
+        assert!(!app.has_uploaded_image());
+        assert_eq!(app.shown_image, None);
     }
 
     #[test]
