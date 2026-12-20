@@ -62,6 +62,22 @@ enum SearchDirection {
     Backward,
 }
 
+#[derive(Debug, PartialEq)]
+enum ImageAction {
+    Keep,
+    Load(String),
+    Clear,
+}
+
+fn image_action(show_image: bool, shown_file: Option<&str>, selected_file: Option<&str>) -> ImageAction {
+    match selected_file.filter(|_| show_image) {
+        None if shown_file.is_some() => ImageAction::Clear,
+        None => ImageAction::Keep,
+        Some(selected) if shown_file == Some(selected) => ImageAction::Keep,
+        Some(selected) => ImageAction::Load(selected.to_string()),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct App<'a> {
     input_path: String,
@@ -77,7 +93,8 @@ pub struct App<'a> {
     exit: bool,
     show_debug_info: bool,
     show_image: bool,
-    shown_image_id: Option<tree_widget::Id>,
+    /// File whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
+    shown_image_file: Option<String>,
     image: KittyImage,
     image_status: Option<String>,
     pub modified_files: BTreeSet<String>,
@@ -338,6 +355,7 @@ impl<'a> App<'a> {
 
     fn execute_cmd(&mut self, cmd: Box<dyn AppCmd + Send + Sync>) {
         cmd.execute(self);
+        self.invalidate_image();
         self.undo_stack.push(cmd);
         self.redo_stack.clear();
     }
@@ -345,6 +363,7 @@ impl<'a> App<'a> {
     fn undo_cmd(&mut self) {
         if let Some(change) = self.undo_stack.pop() {
             change.undo(self);
+            self.invalidate_image();
             self.redo_stack.push(change);
         } else {
             self.handler_text = "Nothing to undo".to_string();
@@ -354,6 +373,7 @@ impl<'a> App<'a> {
     fn redo_cmd(&mut self) {
         if let Some(change) = self.redo_stack.pop() {
             change.execute(self);
+            self.invalidate_image();
             self.undo_stack.push(change);
         } else {
             self.handler_text = "Nothing to redo".to_string();
@@ -362,7 +382,43 @@ impl<'a> App<'a> {
 
     fn toggle_images(&mut self) {
         self.show_image = !self.show_image;
-        self.handler_text = format!("Images toggled to: {}", self.shown_image_id.is_some());
+        self.handler_text = format!("Images toggled to: {}", self.show_image);
+    }
+
+    fn invalidate_image(&mut self) {
+        self.shown_image_file = None;
+        self.image_status = None;
+    }
+
+    fn selected_file(&self) -> Option<&str> {
+        let node = self.tree_widget.nodes.get(self.tree_widget.selected_id)?;
+        node.source.as_ref().map(|source| source.filename.as_str())
+    }
+
+    fn update_image(&mut self, out: &mut impl io::Write) {
+        match image_action(self.show_image, self.shown_image_file.as_deref(), self.selected_file()) {
+            ImageAction::Keep => {}
+            ImageAction::Clear => {
+                let _ = self.image.delete(out);
+                self.shown_image_file = None;
+                self.image_status = None;
+            }
+            ImageAction::Load(filename) => {
+                match self.dicom_data.dicom_obj_and_path_for_filename(&filename).0 {
+                    Some(dataset) => match kitty_image::rgb_image_from_dataset(dataset) {
+                        Ok(rgb_image) => {
+                            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
+                            let _ = image.upload(out);
+                            self.image = image;
+                            self.image_status = None;
+                        }
+                        Err(message) => self.image_status = Some(message),
+                    },
+                    None => self.image_status = Some("File not loaded".to_string()),
+                }
+                self.shown_image_file = Some(filename);
+            }
+        }
     }
 
     fn exit(&mut self, force_exit_when_modified: bool) {
@@ -425,12 +481,14 @@ impl<'a> App<'a> {
     fn sort_by_filename(&mut self) {
         self.sort_order = SortOrder::Filename;
         self.tree_widget = self.dicom_data.tree_sorted_by_filename();
+        self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
         self.handler_text = "sorted by filename".to_string();
     }
 
     fn sort_by_tag(&mut self, min_diff: usize) {
         self.tree_widget = self.dicom_data.tree_sorted_by_tag(min_diff);
+        self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
         let root_node = self.tree_widget.nodes.get(self.tree_widget.root_id).unwrap();
         let children = root_node.children.clone();
@@ -633,26 +691,7 @@ impl<'a> App<'a> {
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        if self.show_image {
-            let selected_id = self.tree_widget.selected_id;
-            if (self.shown_image_id.is_none() || (self.shown_image_id.is_some() && self.shown_image_id.unwrap() != selected_id))
-                && let Some(node) = self.tree_widget.nodes.get(selected_id)
-                && let Some(source) = &node.source
-                && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
-            {
-                match kitty_image::rgb_image_from_dataset(dataset) {
-                    Ok(rgb_image) => {
-                        let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
-                        let _ = image.upload(&mut std::io::stdout());
-                        self.image = image;
-                        self.image_status = None;
-                    }
-                    Err(message) => self.image_status = Some(message),
-                }
-            }
-        } else {
-            let _ = self.image.delete(&mut std::io::stdout());
-        }
+        self.update_image(&mut io::stdout());
 
         buf.set_style(area, theme::base());
         let [main_area, footer_area] = self.layouted_areas(area);
@@ -725,7 +764,7 @@ impl<'a> Widget for &mut App<'a> {
             _ => {}
         }
 
-        if self.show_image && self.image_status.is_none() {
+        if self.show_image && self.shown_image_file.is_some() && self.image_status.is_none() {
             let image_rect = Rect {
                 x: image_area.x + 1,
                 y: image_area.y + 1,
@@ -812,6 +851,143 @@ mod tests {
         assert_eq!(app.modified_files, BTreeSet::from(["missing.dcm".to_string()]));
         assert_eq!(app.handler_text, "Saved 2 of 3 file(s), failed: missing.dcm (file not loaded)");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_action_loads_only_when_selected_file_changes() {
+        assert_eq!(image_action(true, None, Some("a.dcm")), ImageAction::Load("a.dcm".to_string()));
+        assert_eq!(image_action(true, Some("a.dcm"), Some("a.dcm")), ImageAction::Keep);
+        assert_eq!(
+            image_action(true, Some("a.dcm"), Some("b.dcm")),
+            ImageAction::Load("b.dcm".to_string())
+        );
+    }
+
+    #[test]
+    fn image_action_clears_when_hidden_or_no_file_selected() {
+        assert_eq!(image_action(false, Some("a.dcm"), Some("a.dcm")), ImageAction::Clear);
+        assert_eq!(image_action(true, Some("a.dcm"), None), ImageAction::Clear);
+        assert_eq!(image_action(false, None, Some("a.dcm")), ImageAction::Keep);
+        assert_eq!(image_action(true, None, None), ImageAction::Keep);
+    }
+
+    fn image_app() -> App<'static> {
+        let dicom_data = DicomData::new(Path::new("testdata"), false).unwrap();
+        let tree_widget = dicom_data.tree_sorted_by_filename();
+        App {
+            dicom_data,
+            tree_widget,
+            show_image: true,
+            ..Default::default()
+        }
+    }
+
+    fn tag_nodes_of(app: &App, filename: &str) -> Vec<tree_widget::Id> {
+        app.tree_widget
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.source.as_ref().is_some_and(|s| s.filename == filename))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn select_and_update(app: &mut App, id: tree_widget::Id) -> Vec<u8> {
+        app.tree_widget.selected_id = id;
+        let mut out = Vec::new();
+        app.update_image(&mut out);
+        out
+    }
+
+    #[test]
+    fn image_is_not_reloaded_when_moving_within_one_file() {
+        let mut app = image_app();
+        let nodes = tag_nodes_of(&app, "test.dcm");
+        assert!(nodes.len() > 1);
+
+        select_and_update(&mut app, nodes[0]);
+        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+
+        assert!(select_and_update(&mut app, nodes[1]).is_empty());
+        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+    }
+
+    #[test]
+    fn image_is_reloaded_for_another_file() {
+        let mut app = image_app();
+        let first = tag_nodes_of(&app, "test.dcm")[0];
+        let second = tag_nodes_of(&app, "test2.dcm")[0];
+
+        select_and_update(&mut app, first);
+        select_and_update(&mut app, second);
+
+        assert_eq!(app.shown_image_file.as_deref(), Some("test2.dcm"));
+    }
+
+    #[test]
+    fn image_is_reloaded_after_edit_undo_and_redo() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        select_and_update(&mut app, node_id);
+        let source = app.tree_widget.nodes[node_id].source.as_ref().unwrap();
+        let element = app
+            .dicom_data
+            .dicom_obj_for_source(source)
+            .unwrap()
+            .element(source.tag)
+            .unwrap()
+            .clone();
+        let filename = source.filename.clone();
+
+        app.execute_cmd(Box::new(TagEditCmd::new(node_id, filename, element.clone(), element)));
+        assert_eq!(app.shown_image_file, None);
+        select_and_update(&mut app, node_id);
+
+        app.undo_cmd();
+        assert_eq!(app.shown_image_file, None);
+        select_and_update(&mut app, node_id);
+
+        app.redo_cmd();
+        assert_eq!(app.shown_image_file, None);
+    }
+
+    #[test]
+    fn image_is_reloaded_after_sort_order_change() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        select_and_update(&mut app, node_id);
+
+        app.sort_by_tag(0);
+
+        assert_eq!(app.shown_image_file, None);
+    }
+
+    #[test]
+    fn image_is_cleared_when_toggled_off() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        select_and_update(&mut app, node_id);
+
+        app.toggle_images();
+        let selected_id = app.tree_widget.selected_id;
+        let out = select_and_update(&mut app, selected_id);
+
+        assert_eq!(app.handler_text, "Images toggled to: false");
+        assert!(!out.is_empty());
+        assert_eq!(app.shown_image_file, None);
+    }
+
+    #[test]
+    fn image_and_status_are_cleared_for_node_without_file() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        select_and_update(&mut app, node_id);
+        app.image_status = Some("stale".to_string());
+
+        let root_id = app.tree_widget.root_id;
+        select_and_update(&mut app, root_id);
+
+        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.image_status, None);
     }
 
     #[test]

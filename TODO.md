@@ -18,8 +18,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Improved image preview with zoom, pan and window/level support
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
-  - [ ] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`); also hide the (in progress: dcmtagger-shown-image-id)
-        previous image/message when the selected node has no file (e.g. group node in tag sort order)
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`; (in progress: dcmtagger-numeric-edit)
@@ -33,6 +31,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`); also hide the
+        previous image/message when the selected node has no file (e.g. group node in tag sort order)
 - [x] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`)
 - [x] Help overlay scrolls only to `len - 3`, independent of the popup height
 - [x] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving
