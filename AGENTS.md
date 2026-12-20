@@ -68,6 +68,7 @@ src/
 ├── app_send_tests.rs Tests of the send integration (child module of app, kept out of app.rs to limit merge conflicts)
 ├── app_anonymize_tests.rs Tests of the anonymize integration (child module of app)
 ├── app_middle_image_tests.rs Tests of the image chosen for nodes above the files (child module of app)
+├── app_highlight_tests.rs Tests of the highlighting of modified nodes (child module of app)
 ├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
 ├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
 ├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
@@ -76,6 +77,7 @@ src/
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
+├── modified_marks.rs Nodes to highlight as modified (`modified_nodes`), tree → `ElementPath` (`element_path`)
 ├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
 ├── tag_add.rs       Add popup: tag (hex or keyword) and VR of a new element, then the edit popup takes the value
@@ -187,6 +189,15 @@ src/
    "changed on disk since loading" if mtime or size differ from `file_stamps`, builds the file with `full_dataset` (header from memory,
    PixelData and following elements from disk), writes `.<name>.dcmtagger-tmp` next to it, copies the permissions and renames it over the
    original. Files that fail stay marked as modified.
+   Modified nodes: `update_modified` (called per changed file by `BatchEditCmd`) stores in `modified_tags` the top-level tags that differ
+   from `saved_states` (`dicom::differing_tags`, removed and inserted elements included) and bumps `modification_generation`; save and
+   undo back to the saved state clear them. Before drawing the tree, `App::update_highlighted_nodes` recomputes
+   `modified_marks::modified_nodes` only if the active tree's `highlight_stamp` differs from the generation (a new or rebuilt tree has
+   none); the set is stored in the `TreeWidget` and drawn with `TreeWidgetRenderer::highlighted_style` (`theme::modified`, yellow text).
+   Marked: file nodes of modified files, top-level element nodes of modified tags, nodes inside them whose element differs from the
+   saved one (or items added since), and all ancestors. With file nodes (orders 1/4) only the subtrees of modified files are walked;
+   tag-sorted trees are walked from the root, skipping the element nodes of tag headers whose tag is not modified in any file
+   (~4 ms with all ~1000 files of a 187k-node tree modified).
 6. Quit only with `Q`; with unsaved changes the first `Q` warns, a second `Q` in a row discards and quits.
 7. Status: `App::debug`/`info`/`warn`/`error` set `StatusLine`; the footer shows the latest non-debug message, debug messages
    (key/navigation traces) only with `-d/--debug`. Cleared on the next key press in browse/image mode.

@@ -25,6 +25,7 @@ use crate::app_cmd::{AppCmd, BatchEditCmd, ElementChange};
 use crate::deid;
 use crate::dicom::{self, DicomData, ElementOp, ElementPath, SeqStep, TagSource};
 use crate::help::HelpOverlay;
+use crate::modified_marks::{self, Modifications};
 use crate::move_files::{self, MoveKind};
 
 use crate::kitty_image::{
@@ -516,6 +517,10 @@ pub struct App<'a> {
     /// Kept across playbacks.
     cine_rate: CineRate,
     pub modified_files: BTreeSet<String>,
+    /// Top-level tags of the modified files that differ from `saved_states`.
+    modified_tags: HashMap<String, HashSet<dicom_core::Tag>>,
+    /// Incremented whenever `modified_files` or `modified_tags` change; stamps the highlighted nodes of a tree.
+    modification_generation: u64,
     /// State at load or last save of the files changed since, to tell when undo restores it.
     saved_states: HashMap<String, SavedFileState>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
@@ -616,7 +621,7 @@ impl<'a> App<'a> {
         if !self.modified_files.is_empty() {
             spans.push(Span::styled(
                 format!(" ● {} modified ", self.modified_files.len()),
-                Style::default().fg(theme::ORANGE),
+                theme::modified(),
             ));
             spans.push(Span::styled("─", theme::accent()));
         }
@@ -1215,29 +1220,7 @@ impl<'a> App<'a> {
     /// sequence) gives the item index, else it is the only item (see `dicom::read_seq`). `None` if the data has no such
     /// element (outdated tree) or the node is no element.
     fn element_path(&self, id: tree_widget::Id) -> Option<ElementPath> {
-        let tree = &self.tree_widget;
-        let source = tree.nodes.get(id)?.source.as_ref()?;
-        let mut parents = Vec::new();
-        let mut item = 0;
-        let mut current = tree.nodes[id].parent_id;
-        while let Some(ancestor_id) = current {
-            let ancestor = &tree.nodes[ancestor_id];
-            match &ancestor.source {
-                Some(sequence) => {
-                    parents.push(SeqStep { tag: sequence.tag, item });
-                    item = 0;
-                }
-                None if self.is_item_node(ancestor_id) => item = ancestor.sibling_index,
-                None => break,
-            }
-            current = ancestor.parent_id;
-        }
-        parents.reverse();
-        let path = ElementPath {
-            filename: source.filename.clone(),
-            parents,
-            tag: source.tag,
-        };
+        let path = modified_marks::element_path(&self.tree_widget, id)?;
         self.dicom_data.element_at(&path).is_some().then_some(path)
     }
 
@@ -2353,9 +2336,11 @@ impl<'a> App<'a> {
 
         let total = self.modified_files.len();
         let mut failures = Vec::new();
+        self.modification_generation += 1;
         self.modified_files.retain(|filename| match self.dicom_data.save_file(filename) {
             Ok(()) => {
                 self.saved_states.remove(filename);
+                self.modified_tags.remove(filename);
                 false
             }
             Err(e) => {
@@ -2389,24 +2374,48 @@ impl<'a> App<'a> {
 
     /// Marks `file` as modified unless it equals its state at load or last save again.
     pub fn update_modified(&mut self, file: &str) {
-        let unchanged = self.saved_states.get(file).is_some_and(|saved| {
-            let same_tail = match (&saved.tail_filter, self.dicom_data.tail_filter(file)) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            };
-            same_tail
-                && self
-                    .dicom_data
-                    .shared_dataset(file)
-                    .is_some_and(|current| Arc::ptr_eq(current, &saved.dataset) || dicom::same_file_object(current, &saved.dataset))
-        });
-        if unchanged {
+        self.modification_generation += 1;
+        let current = self.dicom_data.shared_dataset(file);
+        let Some((saved, current)) = self.saved_states.get(file).zip(current) else {
+            self.modified_files.insert(file.to_string());
+            return;
+        };
+        let same_tail = match (&saved.tail_filter, self.dicom_data.tail_filter(file)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let tags = if Arc::ptr_eq(current, &saved.dataset) {
+            HashSet::new()
+        } else {
+            dicom::differing_tags(current, &saved.dataset)
+        };
+        if same_tail && tags.is_empty() && current.meta() == saved.dataset.meta() {
             self.saved_states.remove(file);
             self.modified_files.remove(file);
+            self.modified_tags.remove(file);
         } else {
             self.modified_files.insert(file.to_string());
+            self.modified_tags.insert(file.to_string(), tags);
         }
+    }
+
+    /// Recomputes the highlighted (modified) nodes of the active tree if the modifications or the tree changed.
+    fn update_highlighted_nodes(&mut self) {
+        let stamp = self.modification_generation;
+        if self.tree_widget.highlight_stamp() == Some(stamp) {
+            return;
+        }
+        let saved_states = &self.saved_states;
+        let saved = |file: &str| saved_states.get(file).map(|state| &**state.dataset);
+        let modifications = Modifications {
+            files: &self.modified_files,
+            tags: &self.modified_tags,
+            saved: &saved,
+            current: &self.dicom_data,
+        };
+        let marks = modified_marks::modified_nodes(&self.tree_widget, &modifications);
+        self.tree_widget.set_highlighted(marks, stamp);
     }
 
     fn show_help(&mut self) {
@@ -2871,6 +2880,10 @@ mod anonymize_tests;
 #[path = "app_middle_image_tests.rs"]
 mod middle_image_tests;
 
+#[cfg(test)]
+#[path = "app_highlight_tests.rs"]
+mod highlight_tests;
+
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let window_size = crossterm::terminal::window_size().ok();
@@ -2910,10 +2923,12 @@ impl<'a> Widget for &mut App<'a> {
             .title_bottom(Line::from(status).right_aligned());
 
         let visual_rows = self.visual_rows(usize::from(list_area.height));
+        self.update_highlighted_nodes();
         let tree_renderer = tree_widget::TreeWidgetRenderer::new()
             .block(tree_block)
             .selection_style(theme::selection())
             .marked(&visual_rows, theme::visual_selection(), theme::visual_selection_cursor())
+            .highlighted_style(theme::modified())
             .guide_style(theme::border())
             .highlighter(theme::node_spans);
         StatefulWidget::render(tree_renderer, list_area, buf, &mut self.tree_widget);
@@ -6746,5 +6761,21 @@ mod load_timing {
         println!("reset_view after E (snapshot restore): {elapsed:?}");
         app.tree_widget.expand_recursive(root_id);
         app.tree_widget.collapse_recursive(root_id);
+
+        app.modified_files = app.dicom_data.dataset_keys().map(str::to_string).collect();
+        app.modified_tags = app
+            .modified_files
+            .iter()
+            .map(|file| (file.clone(), HashSet::from([tags::MANUFACTURER])))
+            .collect();
+        for key in ['1', '2', '4'] {
+            press(&mut app, key);
+            app.modification_generation += 1;
+            let (_, elapsed) = timed(|| app.update_highlighted_nodes());
+            println!(
+                "highlighted nodes with all files modified (one tag each) in {:?}: {elapsed:?}",
+                app.sort_order
+            );
+        }
     }
 }

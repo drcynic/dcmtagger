@@ -9,6 +9,7 @@ mod dimse;
 mod file_open;
 mod help;
 mod kitty_image;
+mod modified_marks;
 mod move_files;
 mod multi_edit;
 mod person_name;

@@ -517,11 +517,7 @@ impl DicomData {
     }
 
     pub fn element_at(&self, path: &ElementPath) -> Option<&TagElement> {
-        let mut obj: &InMemDicomObject = self.dataset(&path.filename)?;
-        for step in &path.parents {
-            obj = obj.element(step.tag).ok()?.items()?.get(step.item)?;
-        }
-        obj.element(path.tag).ok()
+        element_in(self.dataset(&path.filename)?, path)
     }
 
     /// Directory tree (directories first, chains of single subdirectories merged) with the file subtrees below; for a
@@ -866,18 +862,33 @@ pub const STUDY_LAYOUT_TAGS: [Tag; 11] = [
     tags::INSTANCE_NUMBER,
 ];
 
-/// String value without surrounding whitespace and `\0` padding; `None` if missing or empty.
-/// Equality of file meta and elements; `PartialEq` of dicom-core 0.10 treats two undefined lengths as different (like NaN),
-/// so sequences never compare equal.
-pub fn same_file_object(a: &FileDicomObject<InMemDicomObject>, b: &FileDicomObject<InMemDicomObject>) -> bool {
-    a.meta() == b.meta() && same_object(a, b)
-}
-
 fn same_object(a: &InMemDicomObject, b: &InMemDicomObject) -> bool {
     a.iter().count() == b.iter().count() && a.iter().zip(b.iter()).all(|(x, y)| same_element(x, y))
 }
 
-fn same_element(a: &TagElement, b: &TagElement) -> bool {
+/// Top-level tags whose elements differ between `a` and `b`, including elements present in only one of them.
+pub fn differing_tags(a: &InMemDicomObject, b: &InMemDicomObject) -> HashSet<Tag> {
+    let mut tags: HashSet<Tag> = a
+        .iter()
+        .filter(|elem| b.element(elem.tag()).ok().is_none_or(|other| !same_element(elem, other)))
+        .map(|elem| elem.tag())
+        .collect();
+    tags.extend(b.iter().map(|elem| elem.tag()).filter(|&tag| a.element(tag).is_err()));
+    tags
+}
+
+/// The element at `path` (its file name is ignored) inside `obj`.
+pub fn element_in<'o>(obj: &'o InMemDicomObject, path: &ElementPath) -> Option<&'o TagElement> {
+    let mut obj = obj;
+    for step in &path.parents {
+        obj = obj.element(step.tag).ok()?.items()?.get(step.item)?;
+    }
+    obj.element(path.tag).ok()
+}
+
+/// Element equality; `PartialEq` of dicom-core 0.10 treats two undefined lengths as different (like NaN), so sequences
+/// never compare equal.
+pub fn same_element(a: &TagElement, b: &TagElement) -> bool {
     use dicom_core::DicomValue;
     let (x, y) = (a.header(), b.header());
     let same_len = x.len.get() == y.len.get();
@@ -906,6 +917,7 @@ fn same_padded_strings(x: &PrimitiveValue, y: &PrimitiveValue) -> bool {
     x.len() == y.len() && x.iter().map(trim).eq(y.iter().map(trim))
 }
 
+/// String value without surrounding whitespace and `\0` padding; `None` if missing or empty.
 pub fn trimmed_string(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
     let value = dataset.element(tag).ok()?.to_str().ok()?;
     let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());

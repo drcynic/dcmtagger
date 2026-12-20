@@ -16,9 +16,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
-- [ ] Highlight modified nodes: files, tags (elements) and their ancestors (directories, patient/study/series, groups, tag (in progress: dcmtagger-highlight-modified)
-      headers) changed since load/last save are shown in a distinct color in all sort orders; cleared by save or by undo
-      back to the saved state (see `App::saved_states`)
 - [ ] Overview of all current modifications: a popup/mode listing per file the changed, added and removed elements
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
@@ -27,6 +24,9 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Highlight modified nodes: files, tags (elements) and their ancestors (directories, patient/study/series, groups, tag
+      headers) changed since load/last save are shown in a distinct color in all sort orders; cleared by save or by undo
+      back to the saved state (see `App::saved_states`)
 - [x] Image preview on a series or directory node: show the middle slice (by InstanceNumber/slice position, else tree
       order) instead of the first file; for a single multi-frame file the middle frame
 - [x] Overlays (PS3.3 C.9, groups 6000–601E): draw OverlayData (60xx,3000, 1 bit) at OverlayOrigin over the image in a

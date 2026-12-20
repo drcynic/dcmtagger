@@ -83,6 +83,9 @@ pub struct TreeWidget {
     search_index: Option<SearchIndex>,
     /// Distinguishes trees, whose node ids may coincide.
     serial: u64,
+    /// Nodes drawn with the renderer's highlighted style, valid for the stamp they were computed for.
+    highlighted: HashSet<Id>,
+    highlight_stamp: Option<u64>,
 }
 
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +121,7 @@ impl TreeWidget {
         self.search_index = None;
         self.rows_valid = false;
         self.initial_rows_valid = false;
+        self.highlight_stamp = None;
         child_id
     }
 
@@ -131,6 +135,24 @@ impl TreeWidget {
 
     pub fn file_node(&self, file: &str) -> Option<Id> {
         self.file_nodes.get(file).copied()
+    }
+
+    pub fn has_file_nodes(&self) -> bool {
+        !self.file_nodes.is_empty()
+    }
+
+    /// Stamp passed to the last `set_highlighted`; `None` after the tree changed.
+    pub fn highlight_stamp(&self) -> Option<u64> {
+        self.highlight_stamp
+    }
+
+    pub fn set_highlighted(&mut self, ids: HashSet<Id>, stamp: u64) {
+        self.highlighted = ids;
+        self.highlight_stamp = Some(stamp);
+    }
+
+    pub fn is_highlighted(&self, id: Id) -> bool {
+        self.highlighted.contains(&id)
     }
 
     /// Changes the text of a node; the search index is rebuilt on the next search.
@@ -707,6 +729,7 @@ pub struct TreeWidgetRenderer<'a> {
     marked: Option<&'a HashSet<Id>>,
     marked_style: Style,
     marked_selection_style: Style,
+    highlighted_style: Style,
 }
 
 impl<'a> TreeWidgetRenderer<'a> {
@@ -719,6 +742,7 @@ impl<'a> TreeWidgetRenderer<'a> {
             marked: None,
             marked_style: Style::default(),
             marked_selection_style: Style::default(),
+            highlighted_style: Style::default(),
         }
     }
 
@@ -742,6 +766,12 @@ impl<'a> TreeWidgetRenderer<'a> {
         self.marked = Some(marked);
         self.marked_style = style;
         self.marked_selection_style = selection_style;
+        self
+    }
+
+    /// Patched onto the text (not the guides) of the nodes set with `TreeWidget::set_highlighted`.
+    pub const fn highlighted_style(mut self, style: Style) -> Self {
+        self.highlighted_style = style;
         self
     }
 
@@ -786,7 +816,12 @@ impl<'a> TreeWidgetRenderer<'a> {
             (false, false) => {}
         }
         let mut spans = vec![Span::styled(format!("{tree}{branch}{fold}"), self.guide_style)];
-        spans.extend((self.highlighter)(&node.text, depth));
+        let text_spans = (self.highlighter)(&node.text, depth);
+        if state.is_highlighted(node_id) {
+            spans.extend(text_spans.into_iter().map(|span| span.patch_style(self.highlighted_style)));
+        } else {
+            spans.extend(text_spans);
+        }
         let mut line = Line::from(spans);
         if is_selected {
             line = line.patch_style(Style::default().add_modifier(Modifier::BOLD));

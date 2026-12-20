@@ -35,7 +35,7 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   a                    - Add an element next to the selection (on a sequence: add an empty item)
   d                    - Delete the selected element or sequence item
   A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
-  w                    - Save modified files
+  w                    - Save modified files (nodes changed since loading or saving are shown in yellow)
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
   r                    - Redo last edit

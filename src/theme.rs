@@ -43,6 +43,11 @@ pub fn visual_selection_cursor() -> Style {
     Style::default().bg(Color::Rgb(104, 82, 70))
 }
 
+/// Text of tree nodes changed since load or last save and the "● n modified" chip; not orange, which "Item n" nodes use.
+pub fn modified() -> Style {
+    Style::default().fg(YELLOW)
+}
+
 pub fn chip<'a>(text: impl Into<String>) -> Span<'a> {
     Span::styled(
         format!(" {} ", text.into()),
