@@ -20,8 +20,8 @@ use ratatui::{
 };
 use tui_textarea::{Input, TextArea};
 
-use crate::app_cmd::{AppCmd, BatchEditCmd};
-use crate::dicom::{self, DicomData, TagSource};
+use crate::app_cmd::{AppCmd, BatchEditCmd, ElementChange};
+use crate::dicom::{self, DicomData, ElementOp, ElementPath, SeqStep, TagSource};
 use crate::help::HelpOverlay;
 use crate::move_files::{self, MoveKind};
 
@@ -33,6 +33,7 @@ use crate::multi_edit::{self, MultiEdit};
 use crate::receivers::ConfigPaths;
 use crate::send_popup::{self, SendAction, SendPopup, SendState};
 use crate::status::{StatusLevel, StatusLine};
+use crate::tag_add::{self, TagAdd};
 use crate::tag_edit::{self, EditContext, TagEdit};
 use crate::theme;
 use crate::tree_widget::{self, SearchDirection};
@@ -58,9 +59,24 @@ enum Mode {
     Help(HelpOverlay),
     Search,
     Edit(Box<TagEdit>),
+    AddElement(Box<TagAdd>),
     MultiEdit(Box<MultiEdit>),
     Image,
     Send(Box<SendPopup>),
+}
+
+/// The element the open edit popup writes; `adding` if it does not exist yet.
+#[derive(Debug)]
+struct EditTarget {
+    path: ElementPath,
+    adding: bool,
+}
+
+/// The dataset or sequence item the open add popup adds an element to.
+#[derive(Debug)]
+struct AddContainer {
+    filename: Arc<str>,
+    parents: Vec<SeqStep>,
 }
 
 const ZOOM_STEP: f64 = 1.25;
@@ -68,6 +84,16 @@ const PAN_STEP_FRACTION: f64 = 0.1;
 const WINDOW_STEP_FRACTION: f64 = 0.04;
 const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+const OUTDATED_TREE: &str = "tree is out of date, press the key of the sort order to rebuild it";
+
+/// E.g. `file.dcm › RequestAttributesSequence[1]`.
+fn container_label(filename: &str, parents: &[SeqStep]) -> String {
+    if parents.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{filename} › {}", dicom::parents_label(parents))
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 enum SortOrder {
@@ -432,6 +458,8 @@ pub struct App<'a> {
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     send: SendState,
+    edit_target: Option<EditTarget>,
+    add_container: Option<AddContainer>,
 }
 
 impl<'a> App<'a> {
@@ -542,6 +570,7 @@ impl<'a> App<'a> {
             Mode::Browse => &BROWSE_HINTS,
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
+            Mode::AddElement(_) => &[("enter", "next"), ("esc", "cancel")],
             Mode::MultiEdit(_) => &[("enter", "apply"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
             Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
@@ -646,6 +675,7 @@ impl<'a> App<'a> {
                     self.switch_to_edit_mode();
                 }
                 KeyCode::Char('m') => self.open_multi_edit(),
+                KeyCode::Char('a') => self.add_at_selection(),
                 KeyCode::Up if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_prev_sibling(),
                 KeyCode::Char('K') => self.move_to_prev_sibling(),
                 KeyCode::Down if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_next_sibling(),
@@ -656,6 +686,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('n') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.move_down(),
                 KeyCode::Char('d') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.move_half_page_down(),
                 KeyCode::Char('u') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.move_half_page_up(),
+                KeyCode::Char('d') => self.delete_selected(),
                 KeyCode::Char('f') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.move_page_down(),
                 KeyCode::PageDown => self.move_page_down(),
                 KeyCode::Char('b') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.move_page_up(),
@@ -737,20 +768,24 @@ impl<'a> App<'a> {
             },
             Mode::Edit(ref mut tag_edit) => match tag_edit.handle_key_event(key_event) {
                 tag_edit::State::Updated(new_element) => {
-                    if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
-                        && let Some(source) = &node.source
-                        && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
-                        && let Some(old_element) = dataset.element(source.tag).ok().cloned()
-                    {
-                        let filename = source.filename.to_string();
-                        self.execute_cmd(Box::new(BatchEditCmd::single(filename, old_element, new_element)));
-                    }
                     self.mode = Mode::Browse;
+                    if let Some(target) = self.edit_target.take() {
+                        self.commit_edit(target, new_element);
+                    }
                 }
                 tag_edit::State::Canceled => {
                     self.mode = Mode::Browse;
+                    self.edit_target = None;
                 }
                 tag_edit::State::Editing => {}
+            },
+            Mode::AddElement(ref mut popup) => match popup.handle_key_event(key_event) {
+                tag_add::State::Confirmed(tag, vr) => self.add_element(tag, vr),
+                tag_add::State::Canceled => {
+                    self.mode = Mode::Browse;
+                    self.add_container = None;
+                }
+                tag_add::State::Editing => {}
             },
             Mode::Send(ref mut popup) => {
                 let action = popup.handle_key_event(key_event, self.send.job.as_ref());
@@ -781,6 +816,7 @@ impl<'a> App<'a> {
                 self.apply_search_text_edit(modified);
             }
             Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
+            Mode::AddElement(ref mut popup) => popup.handle_paste(text),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.handle_paste(text, &self.dicom_data),
             Mode::Browse | Mode::Help(_) | Mode::Image | Mode::Send(_) => {}
         }
@@ -913,30 +949,297 @@ impl<'a> App<'a> {
     }
 
     fn switch_to_edit_mode(&mut self) {
-        if !self.sort_order.has_file_subtrees() {
-            self.warn("editing currently only possible in sort orders '1' and '4'");
+        let id = self.tree_widget.selected_id;
+        let Some(node) = self.tree_widget.nodes.get(id) else { return };
+        if node.source.is_none() {
+            if self.is_tag_header(id) {
+                self.warn("select a file below the tag header to edit it");
+            } else {
+                self.warn("no editable tag selected");
+            }
             return;
         }
-        // Only element nodes carry a source, so an ancestor with a source is the enclosing sequence element.
-        // TagSource has no path into the sequence; editing would hit the top-level element with the same tag.
-        if self.tree_widget.has_ancestor_with_source(self.tree_widget.selected_id) {
-            self.warn("editing elements inside sequences is not supported yet");
+        let Some(path) = self.element_path(id) else {
+            self.warn(OUTDATED_TREE);
+            return;
+        };
+        let (Some(dataset), Some(element)) = (self.dicom_data.dataset(&path.filename), self.dicom_data.element_at(&path)) else {
+            return;
+        };
+        if let Err(msg) = tag_edit::editability(element) {
+            self.warn(msg);
             return;
         }
-        let edit = self
-            .tree_widget
-            .nodes
-            .get(self.tree_widget.selected_id)
-            .and_then(|node| node.source.as_ref())
-            .and_then(|source| {
-                let dataset = self.dicom_data.dicom_obj_for_source(source)?;
-                let element = dataset.element(source.tag).ok()?;
-                Some(tag_edit::editability(element).map(|()| TagEdit::with_context(element, EditContext::for_dataset(dataset))))
-            });
-        match edit {
-            Some(Ok(edit)) => self.mode = Mode::Edit(Box::new(edit)),
-            Some(Err(msg)) => self.warn(msg),
-            None => self.warn("no editable tag selected"),
+        let mut context = EditContext::for_dataset(dataset);
+        if !path.parents.is_empty() {
+            context = context.with_path_label(path.label());
+        }
+        self.mode = Mode::Edit(Box::new(TagEdit::with_context(element, context)));
+        self.edit_target = Some(EditTarget { path, adding: false });
+    }
+
+    /// A tag header of the tag-sorted orders: no element itself, element nodes of several files below.
+    fn is_tag_header(&self, id: tree_widget::Id) -> bool {
+        let tree = &self.tree_widget;
+        self.sort_order.is_tag_sorted()
+            && tree.file_node_of(id).is_none()
+            && tree.nodes[id]
+                .children
+                .first()
+                .is_some_and(|&child| tree.nodes[child].source.is_some())
+    }
+
+    /// The path of an element node: each ancestor with a source is a sequence, an "Item n" node (no source, below a
+    /// sequence) gives the item index, else it is the only item (see `dicom::read_seq`). `None` if the data has no such
+    /// element (outdated tree) or the node is no element.
+    fn element_path(&self, id: tree_widget::Id) -> Option<ElementPath> {
+        let tree = &self.tree_widget;
+        let source = tree.nodes.get(id)?.source.as_ref()?;
+        let mut parents = Vec::new();
+        let mut item = 0;
+        let mut current = tree.nodes[id].parent_id;
+        while let Some(ancestor_id) = current {
+            let ancestor = &tree.nodes[ancestor_id];
+            match &ancestor.source {
+                Some(sequence) => {
+                    parents.push(SeqStep { tag: sequence.tag, item });
+                    item = 0;
+                }
+                None if self.is_item_node(ancestor_id) => item = ancestor.sibling_index,
+                None => break,
+            }
+            current = ancestor.parent_id;
+        }
+        parents.reverse();
+        let path = ElementPath {
+            filename: source.filename.clone(),
+            parents,
+            tag: source.tag,
+        };
+        self.dicom_data.element_at(&path).is_some().then_some(path)
+    }
+
+    fn is_item_node(&self, id: tree_widget::Id) -> bool {
+        let tree = &self.tree_widget;
+        tree.nodes[id].source.is_none() && tree.nodes[id].parent_id.is_some_and(|parent| tree.nodes[parent].source.is_some())
+    }
+
+    /// The sequence and the index of an "Item n" node.
+    fn item_of(&self, id: tree_widget::Id) -> Option<(ElementPath, usize)> {
+        let node = self.tree_widget.nodes.get(id)?;
+        if !self.is_item_node(id) {
+            return None;
+        }
+        Some((self.element_path(node.parent_id?)?, node.sibling_index))
+    }
+
+    /// Applies `op` inside the item reached through `parents` (or to the dataset) of `filename` as one undo step, as a
+    /// change of the whole top-level element. Returns whether anything changed.
+    fn apply_element_op(&mut self, filename: &str, parents: &[SeqStep], op: ElementOp, label: String) -> bool {
+        let top_tag = parents.first().map_or(op.tag(), |step| step.tag);
+        let Some(dataset) = self.dicom_data.dataset(filename) else {
+            return false;
+        };
+        let old = dataset.element(top_tag).ok().cloned();
+        let Some(new) = dicom::changed_top_level(old.as_ref(), parents, op) else {
+            self.warn(OUTDATED_TREE);
+            return false;
+        };
+        if old == new {
+            return false;
+        }
+        let cmd = match (old, new) {
+            (Some(old), Some(new)) => BatchEditCmd {
+                label,
+                ..BatchEditCmd::single(filename.to_string(), old, new)
+            },
+            (old, new) => BatchEditCmd::new(
+                label,
+                vec![ElementChange {
+                    filename: filename.to_string(),
+                    tag: top_tag,
+                    old,
+                    new,
+                }],
+            ),
+        };
+        self.execute_cmd(Box::new(cmd));
+        true
+    }
+
+    fn commit_edit(&mut self, target: EditTarget, element: dicom::TagElement) {
+        let EditTarget { path, adding } = target;
+        let label = if adding { format!("add {}", path.label()) } else { path.label() };
+        if self.apply_element_op(&path.filename, &path.parents, ElementOp::Put(element), label) && adding {
+            self.select_element(&path);
+        }
+    }
+
+    /// `a`: appends an empty item to a selected sequence, else opens the add popup for the dataset or item that contains
+    /// the selection.
+    fn add_at_selection(&mut self) {
+        let id = self.tree_widget.selected_id;
+        let container = if let Some(path) = self.element_path(id) {
+            if self
+                .dicom_data
+                .element_at(&path)
+                .is_some_and(|elem| elem.vr() == dicom_core::VR::SQ)
+            {
+                self.append_item(&path);
+                return;
+            }
+            Some(AddContainer {
+                filename: path.filename,
+                parents: path.parents,
+            })
+        } else if let Some((sequence, item)) = self.item_of(id) {
+            let mut parents = sequence.parents;
+            parents.push(SeqStep { tag: sequence.tag, item });
+            Some(AddContainer {
+                filename: sequence.filename,
+                parents,
+            })
+        } else if self.tree_widget.nodes.get(id).is_some_and(|node| node.source.is_none())
+            && let Some(file_node) = self.tree_widget.file_node_of(id)
+            && let Some(filename) = self.tree_widget.nodes[file_node].file.clone()
+        {
+            Some(AddContainer {
+                filename,
+                parents: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let Some(container) = container else {
+            self.warn("select a file, an element or a sequence item to add an element");
+            return;
+        };
+        let location = container_label(&container.filename, &container.parents);
+        self.mode = Mode::AddElement(Box::new(TagAdd::new(location)));
+        self.add_container = Some(container);
+    }
+
+    fn append_item(&mut self, sequence: &ElementPath) {
+        let label = format!("add item to {}", sequence.label());
+        let op = ElementOp::PushItem(sequence.tag);
+        if self.apply_element_op(&sequence.filename, &sequence.parents, op, label)
+            && let Some(sq_id) = self.node_for_element(sequence)
+            && let Some(&item_id) = self.tree_widget.nodes[sq_id].children.last()
+        {
+            self.select_node(item_id);
+        }
+    }
+
+    /// Second step of `a`: a sequence is added empty right away, any other element opens the editor with an empty value.
+    fn add_element(&mut self, tag: dicom_core::Tag, vr: dicom_core::VR) {
+        let Some(container) = &self.add_container else { return };
+        let path = ElementPath {
+            filename: container.filename.clone(),
+            parents: container.parents.clone(),
+            tag,
+        };
+        if self.dicom_data.element_at(&path).is_some() {
+            if let Mode::AddElement(popup) = &mut self.mode {
+                popup.set_error(format!("{tag} already exists here, edit it with i"));
+            }
+            return;
+        }
+        self.add_container = None;
+        self.mode = Mode::Browse;
+        if vr == dicom_core::VR::SQ {
+            let element = dicom::TagElement::new(tag, vr, dicom_core::value::DataSetSequence::empty());
+            let label = format!("add {}", path.label());
+            if self.apply_element_op(&path.filename, &path.parents, ElementOp::Put(element), label) {
+                self.select_element(&path);
+            }
+            return;
+        }
+        let Some(dataset) = self.dicom_data.dataset(&path.filename) else {
+            return;
+        };
+        let mut context = EditContext::for_dataset(dataset);
+        if !path.parents.is_empty() {
+            context = context.with_path_label(path.label());
+        }
+        let element = dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::Empty);
+        self.mode = Mode::Edit(Box::new(TagEdit::with_context(&element, context).adding()));
+        self.edit_target = Some(EditTarget { path, adding: true });
+    }
+
+    /// `d`: deletes the selected element or sequence item (undo restores it).
+    fn delete_selected(&mut self) {
+        let id = self.tree_widget.selected_id;
+        let anchor = self.file_anchor(id);
+        let deleted = if let Some(path) = self.element_path(id) {
+            if path.parents.is_empty() && [tags::SOP_CLASS_UID, tags::SOP_INSTANCE_UID].contains(&path.tag) {
+                self.warn("SOP Class UID and SOP Instance UID cannot be deleted");
+                return;
+            }
+            if matches!(path.tag.group(), 0x0002 | 0x7FE0) {
+                self.warn("file meta and pixel data elements cannot be deleted");
+                return;
+            }
+            let label = format!("delete {}", path.label());
+            self.apply_element_op(&path.filename, &path.parents, ElementOp::Remove(path.tag), label)
+        } else if let Some((sequence, item)) = self.item_of(id) {
+            let label = format!("delete item {} of {}", item + 1, sequence.label());
+            self.apply_element_op(
+                &sequence.filename,
+                &sequence.parents,
+                ElementOp::RemoveItem(sequence.tag, item),
+                label,
+            )
+        } else {
+            self.warn("select an element or a sequence item to delete");
+            return;
+        };
+        if deleted && let Some(anchor) = anchor {
+            self.select_near_anchor(anchor);
+        }
+    }
+
+    /// Selects the node at the anchor, else its previous sibling, else the nearest existing ancestor.
+    fn select_near_anchor(&mut self, mut anchor: FileAnchor) {
+        while !anchor.path.is_empty() {
+            if let Some(id) = self.node_for_anchor(&anchor) {
+                self.select_node(id);
+                return;
+            }
+            let last = anchor.path.last_mut().unwrap();
+            if *last > 0 {
+                *last -= 1;
+            } else {
+                anchor.path.pop();
+            }
+        }
+        if let Some(id) = self.node_for_anchor(&anchor) {
+            self.select_node(id);
+        }
+    }
+
+    fn node_for_element(&self, path: &ElementPath) -> Option<tree_widget::Id> {
+        let tree = &self.tree_widget;
+        tree.nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|s| s.tag == path.tag && s.filename == path.filename)
+            })
+            .map(|(id, _)| id)
+            .find(|&id| self.element_path(id).as_ref() == Some(path))
+    }
+
+    fn select_element(&mut self, path: &ElementPath) {
+        if let Some(id) = self.node_for_element(path) {
+            self.select_node(id);
+        }
+    }
+
+    fn select_node(&mut self, id: tree_widget::Id) {
+        self.tree_widget.selected_id = id;
+        if let Some(parent_id) = self.tree_widget.nodes[id].parent_id {
+            self.tree_widget.open(parent_id);
         }
     }
 
@@ -1022,18 +1325,20 @@ impl<'a> App<'a> {
 
     fn refresh_active_tree(&mut self, sources: &[TagSource], layout_tag: bool, structural: bool) {
         let tag_sorted = self.sort_order.is_tag_sorted();
-        if tag_sorted && (layout_tag || structural) {
+        let rebuild = structural || (layout_tag && (tag_sorted || matches!(self.sort_order, SortOrder::Study { .. })));
+        if !rebuild && self.dicom_data.refresh_nodes_for(&mut self.tree_widget, sources, tag_sorted) {
+            self.tree_needs_rebuild |= tag_sorted;
+        } else if tag_sorted {
             self.rebuild_tag_tree();
-            return;
+        } else {
+            self.rebuild_keeping_state();
         }
-        if structural || (layout_tag && matches!(self.sort_order, SortOrder::Study { .. })) {
-            let state = self.tree_state();
-            self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
-            self.restore_tree_state(&state, true);
-            return;
-        }
-        self.dicom_data.refresh_nodes_for(&mut self.tree_widget, sources, tag_sorted);
-        self.tree_needs_rebuild |= tag_sorted;
+    }
+
+    fn rebuild_keeping_state(&mut self) {
+        let state = self.tree_state();
+        self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
+        self.restore_tree_state(&state, true);
     }
 
     /// Element texts in file subtrees are refreshed in place; trees whose nodes may change are dropped. In the tag-sorted
@@ -1048,9 +1353,7 @@ impl<'a> App<'a> {
                     SortOrder::Study { .. } => !layout_tag,
                     SortOrder::Tag | SortOrder::TagWithDiffs => false,
                 };
-            if keep {
-                self.dicom_data.refresh_nodes_for(tree, sources, false);
-            } else {
+            if !keep || !self.dicom_data.refresh_nodes_for(tree, sources, false) {
                 dropped.extend(self.tree_cache.remove(&order));
             }
         }
@@ -1949,7 +2252,10 @@ impl<'a> App<'a> {
 
     /// Kitty images are drawn above the text, so they would cover the help overlay and the edit popup.
     fn image_covered_by_overlay(&self) -> bool {
-        matches!(self.mode, Mode::Help(_) | Mode::Edit(_) | Mode::MultiEdit(_) | Mode::Send(_))
+        matches!(
+            self.mode,
+            Mode::Help(_) | Mode::Edit(_) | Mode::AddElement(_) | Mode::MultiEdit(_) | Mode::Send(_)
+        )
     }
 
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
@@ -2125,6 +2431,7 @@ impl<'a> Widget for &mut App<'a> {
         match self.mode {
             Mode::Help(ref mut help_overlay) => help_overlay.render(area, buf),
             Mode::Edit(ref mut tag_edit) => tag_edit.render(area, buf),
+            Mode::AddElement(ref popup) => popup.render(area, buf),
             Mode::Send(ref mut popup) => popup.render(area, buf, &self.send),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.render(area, buf),
             _ => {}
@@ -3469,18 +3776,411 @@ mod tests {
         ids
     }
 
+    fn replace_edit_text(app: &mut App, text: &str) {
+        assert!(matches!(app.mode, Mode::Edit(_)), "editor not open");
+        for _ in 0..80 {
+            press(app, KeyCode::Backspace);
+        }
+        app.handle_paste(text);
+    }
+
     #[test]
-    fn elements_inside_sequences_are_not_editable() {
+    fn nested_element_is_edited_inside_its_item_and_undo_restores_the_sequence() {
         let mut app = app_with_nested_study_instance_uid();
-        let ids = study_instance_uid_nodes(&app);
-        assert_eq!(ids.len(), 2);
-        assert!(app.tree_widget.nodes[ids[1]].text.contains("9.9.9"));
+        let original_sequence = app
+            .dicom_data
+            .dataset("nested.dcm")
+            .unwrap()
+            .element(tags::REQUEST_ATTRIBUTES_SEQUENCE)
+            .unwrap()
+            .clone();
+        let builds = app.tree_builds;
+        app.tree_widget.selected_id = study_instance_uid_nodes(&app)[1];
 
-        app.tree_widget.selected_id = ids[1];
-        app.switch_to_edit_mode();
+        press(&mut app, KeyCode::Char('i'));
+        replace_edit_text(&mut app, "9.9.8");
+        press(&mut app, KeyCode::Enter);
 
-        assert!(matches!(app.mode, Mode::Browse), "nested element must not open the editor");
-        assert_eq!(status_text(&app), "editing elements inside sequences is not supported yet");
+        assert!(matches!(app.mode, Mode::Browse));
+        let dataset = app.dicom_data.dataset("nested.dcm").unwrap();
+        assert_eq!(dataset.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap(), "1.1.1");
+        let path = app.element_path(study_instance_uid_nodes(&app)[1]).unwrap();
+        assert_eq!(app.dicom_data.element_at(&path).unwrap().to_str().unwrap(), "9.9.8");
+        assert_eq!(path.label(), "RequestAttributesSequence[1] › StudyInstanceUID");
+        assert_eq!(status_text(&app), "Update: applied RequestAttributesSequence[1] › StudyInstanceUID");
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
+        assert_eq!(
+            app.tree_builds, builds,
+            "a nested StudyInstanceUID is no layout change, texts are refreshed in place"
+        );
+        assert!(app.modified_files.contains("nested.dcm"));
+
+        app.undo_cmd();
+        let restored = app
+            .dicom_data
+            .dataset("nested.dcm")
+            .unwrap()
+            .element(tags::REQUEST_ATTRIBUTES_SEQUENCE)
+            .unwrap();
+        assert_eq!(restored.value(), original_sequence.value());
+        assert_eq!(restored.header().len.0, original_sequence.header().len.0);
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
+        app.redo_cmd();
+        assert_eq!(app.dicom_data.element_at(&path).unwrap().to_str().unwrap(), "9.9.8");
+    }
+
+    fn sequence_dataset(sop_instance_uid: &str) -> InMemDicomObject {
+        use dicom_core::{DataElement, PrimitiveValue, value::DataSetSequence};
+        let reference = |uid: &str| {
+            InMemDicomObject::from_element_iter([DataElement::new(
+                tags::REFERENCED_SOP_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from(uid),
+            )])
+        };
+        let code = InMemDicomObject::from_element_iter([DataElement::new(tags::CODE_VALUE, VR::SH, PrimitiveValue::from("A"))]);
+        let mut second = reference("2.2");
+        second.put(DataElement::new(
+            tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![code]),
+        ));
+        InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.7")),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(sop_instance_uid)),
+            DataElement::new(
+                tags::REFERENCED_IMAGE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![reference("1.1"), second]),
+            ),
+            DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("P1")),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.1.1")),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.1.2")),
+        ])
+    }
+
+    /// Two files `a.dcm` and `b.dcm` of one series, each with a two-item sequence whose second item has a nested sequence.
+    fn sequence_app() -> App<'static> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("dcmtagger-sequences-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, uid) in [("a.dcm", "1.2.3.1"), ("b.dcm", "1.2.3.2")] {
+            let file = sequence_dataset(uid)
+                .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+                .unwrap();
+            file.write_to_file(dir.join(name)).unwrap();
+        }
+        let app = new_app(dir.to_str().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        app
+    }
+
+    fn node_with(app: &App, filename: &str, tag: dicom_core::Tag, text: &str) -> tree_widget::Id {
+        app.tree_widget
+            .nodes
+            .iter()
+            .find(|(_, node)| node.source.as_ref().is_some_and(|s| s.tag == tag && &*s.filename == filename) && node.text.contains(text))
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no node {tag} {text:?} in {filename}"))
+    }
+
+    fn item_node(app: &App, filename: &str, item: usize) -> tree_widget::Id {
+        let sq = element_node(app, filename, tags::REFERENCED_IMAGE_SEQUENCE);
+        app.tree_widget.nodes[sq].children[item]
+    }
+
+    fn path(filename: &str, parents: &[(dicom_core::Tag, usize)], tag: dicom_core::Tag) -> ElementPath {
+        ElementPath {
+            filename: filename.into(),
+            parents: parents.iter().map(|&(tag, item)| SeqStep { tag, item }).collect(),
+            tag,
+        }
+    }
+
+    fn value_at(app: &App, path: &ElementPath) -> String {
+        app.dicom_data
+            .element_at(path)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0')
+            .to_string()
+    }
+
+    #[test]
+    fn element_path_follows_items_and_nested_sequences() {
+        let app = sequence_app();
+        let sq = tags::REFERENCED_IMAGE_SEQUENCE;
+        let cases = [
+            (element_node(&app, "a.dcm", tags::PATIENT_ID), path("a.dcm", &[], tags::PATIENT_ID)),
+            (element_node(&app, "a.dcm", sq), path("a.dcm", &[], sq)),
+            (
+                node_with(&app, "a.dcm", tags::REFERENCED_SOP_INSTANCE_UID, "1.1"),
+                path("a.dcm", &[(sq, 0)], tags::REFERENCED_SOP_INSTANCE_UID),
+            ),
+            (
+                node_with(&app, "b.dcm", tags::REFERENCED_SOP_INSTANCE_UID, "2.2"),
+                path("b.dcm", &[(sq, 1)], tags::REFERENCED_SOP_INSTANCE_UID),
+            ),
+            (
+                node_with(&app, "a.dcm", tags::CODE_VALUE, "A"),
+                path("a.dcm", &[(sq, 1), (tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE, 0)], tags::CODE_VALUE),
+            ),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(app.element_path(id).as_ref(), Some(&expected));
+        }
+        assert_eq!(app.element_path(item_node(&app, "a.dcm", 1)), None);
+        assert_eq!(app.item_of(item_node(&app, "a.dcm", 1)), Some((path("a.dcm", &[], sq), 1)));
+        assert_eq!(
+            path("a.dcm", &[(sq, 1), (tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE, 0)], tags::CODE_VALUE).label(),
+            "ReferencedImageSequence[2] › PurposeOfReferenceCodeSequence[1] › CodeValue"
+        );
+    }
+
+    #[test]
+    fn nested_edits_in_items_keep_all_trees_equal_to_a_fresh_build() {
+        let mut app = sequence_app();
+        visit_all_orders(&mut app);
+        let sq = tags::REFERENCED_IMAGE_SEQUENCE;
+        let second = path("a.dcm", &[(sq, 1)], tags::REFERENCED_SOP_INSTANCE_UID);
+        let code = path("a.dcm", &[(sq, 1), (tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE, 0)], tags::CODE_VALUE);
+
+        app.tree_widget.selected_id = node_with(&app, "a.dcm", tags::REFERENCED_SOP_INSTANCE_UID, "2.2");
+        press(&mut app, KeyCode::Char('i'));
+        replace_edit_text(&mut app, "2.5");
+        press(&mut app, KeyCode::Enter);
+        app.tree_widget.selected_id = node_with(&app, "a.dcm", tags::CODE_VALUE, "A");
+        press(&mut app, KeyCode::Char('i'));
+        replace_edit_text(&mut app, "B");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(value_at(&app, &second), "2.5");
+        assert_eq!(value_at(&app, &path("a.dcm", &[(sq, 0)], tags::REFERENCED_SOP_INSTANCE_UID)), "1.1");
+        assert_eq!(value_at(&app, &code), "B");
+        assert_eq!(value_at(&app, &path("b.dcm", &[(sq, 1)], tags::REFERENCED_SOP_INSTANCE_UID)), "2.2");
+        assert_matches_fresh_build(&app, "after nested edits");
+        assert!(
+            app.tree_cache.contains_key(&SortOrder::Study { all_levels: false }),
+            "refreshed in place"
+        );
+        for key in ['2', '3', '4', '4', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_matches_fresh_build(&app, &format!("after {key}"));
+        }
+        app.undo_cmd();
+        assert_eq!(value_at(&app, &code), "A");
+        for key in ['4', '2', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_matches_fresh_build(&app, &format!("after undo and {key}"));
+        }
+    }
+
+    #[test]
+    fn adding_an_element_selects_it_and_undo_and_redo_match_a_fresh_build() {
+        let mut app = sequence_app();
+        let group = app.tree_widget.nodes[element_node(&app, "a.dcm", tags::PATIENT_ID)]
+            .parent_id
+            .unwrap();
+        app.tree_widget.selected_id = group;
+
+        press(&mut app, KeyCode::Char('a'));
+        assert!(matches!(app.mode, Mode::AddElement(_)));
+        app.handle_paste("Occupation");
+        press(&mut app, KeyCode::Enter);
+        app.handle_paste("hello");
+        press(&mut app, KeyCode::Enter);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        let comments = path("a.dcm", &[], tags::OCCUPATION);
+        assert_eq!(value_at(&app, &comments), "hello");
+        assert_eq!(app.element_path(app.tree_widget.selected_id), Some(comments.clone()));
+        assert_eq!(status_text(&app), "Update: applied add (0010,2180)");
+        assert_matches_fresh_build(&app, "after add");
+
+        app.undo_cmd();
+        assert!(app.dicom_data.element_at(&comments).is_none());
+        assert_matches_fresh_build(&app, "after undo");
+        app.redo_cmd();
+        assert_eq!(value_at(&app, &comments), "hello");
+        assert_matches_fresh_build(&app, "after redo");
+    }
+
+    #[test]
+    fn added_element_may_keep_its_empty_value_and_existing_tags_are_refused() {
+        let mut app = sequence_app();
+        app.tree_widget.selected_id = element_node(&app, "a.dcm", tags::PATIENT_ID);
+
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_paste("PatientID");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::AddElement(_)), "the tag exists, the popup stays open");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_paste("0009,1001 US");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let added = app
+            .dicom_data
+            .element_at(&path("a.dcm", &[], dicom_core::Tag(0x0009, 0x1001)))
+            .unwrap();
+        assert_eq!(added.vr(), VR::US);
+        assert!(added.value().primitive().unwrap().calculate_byte_len() == 0);
+        assert_matches_fresh_build(&app, "after adding an empty element");
+    }
+
+    #[test]
+    fn items_are_added_to_sequences_and_elements_into_items() {
+        let mut app = sequence_app();
+        let sq = tags::REFERENCED_IMAGE_SEQUENCE;
+        app.tree_widget.selected_id = element_node(&app, "a.dcm", sq);
+
+        press(&mut app, KeyCode::Char('a'));
+        let items = |app: &App| app.dicom_data.element_at(&path("a.dcm", &[], sq)).unwrap().items().unwrap().len();
+        assert_eq!(items(&app), 3);
+        assert_eq!(app.item_of(app.tree_widget.selected_id), Some((path("a.dcm", &[], sq), 2)));
+        assert_eq!(app.tree_widget.nodes[app.tree_widget.selected_id].text, "Item 3");
+        assert_matches_fresh_build(&app, "after adding an item");
+
+        press(&mut app, KeyCode::Char('a'));
+        assert!(matches!(app.mode, Mode::AddElement(_)));
+        app.handle_paste("ReferencedSOPInstanceUID");
+        press(&mut app, KeyCode::Enter);
+        app.handle_paste("3.3");
+        press(&mut app, KeyCode::Enter);
+        let added = path("a.dcm", &[(sq, 2)], tags::REFERENCED_SOP_INSTANCE_UID);
+        assert_eq!(value_at(&app, &added), "3.3");
+        assert_eq!(app.element_path(app.tree_widget.selected_id), Some(added));
+        assert_matches_fresh_build(&app, "after adding into the item");
+
+        app.undo_cmd();
+        app.undo_cmd();
+        assert_eq!(items(&app), 2);
+        assert_matches_fresh_build(&app, "after undo");
+    }
+
+    #[test]
+    fn new_empty_sequence_gets_an_item_node_to_add_elements_to() {
+        let mut app = sequence_app();
+        app.tree_widget.selected_id = element_node(&app, "a.dcm", tags::PATIENT_ID);
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_paste("ReferencedStudySequence");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse), "sequences are added without the value editor");
+        let sequence = path("a.dcm", &[], tags::REFERENCED_STUDY_SEQUENCE);
+        assert_eq!(app.element_path(app.tree_widget.selected_id), Some(sequence.clone()));
+        assert!(app.tree_widget.nodes[app.tree_widget.selected_id].children.is_empty());
+
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.tree_widget.nodes[app.tree_widget.selected_id].text, "Item 1");
+        press(&mut app, KeyCode::Char('a'));
+        app.handle_paste("ReferencedSOPClassUID");
+        press(&mut app, KeyCode::Enter);
+        app.handle_paste("1.2.3");
+        press(&mut app, KeyCode::Enter);
+        let added = path("a.dcm", &[(tags::REFERENCED_STUDY_SEQUENCE, 0)], tags::REFERENCED_SOP_CLASS_UID);
+        assert_eq!(value_at(&app, &added), "1.2.3");
+        assert_eq!(
+            app.tree_widget.nodes[app.tree_widget.selected_id].parent_id,
+            app.node_for_element(&sequence)
+        );
+        assert_matches_fresh_build(&app, "after filling the item");
+    }
+
+    #[test]
+    fn deleting_elements_and_items_selects_a_neighbor_and_undo_restores_them() {
+        let mut app = sequence_app();
+        let sq = tags::REFERENCED_IMAGE_SEQUENCE;
+        let original = app.dicom_data.element_at(&path("a.dcm", &[], sq)).unwrap().clone();
+
+        app.tree_widget.selected_id = node_with(&app, "a.dcm", tags::CODE_VALUE, "A");
+        press(&mut app, KeyCode::Char('d'));
+        assert!(
+            app.dicom_data
+                .element_at(&path(
+                    "a.dcm",
+                    &[(sq, 1), (tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE, 0)],
+                    tags::CODE_VALUE
+                ))
+                .is_none()
+        );
+        assert_eq!(
+            app.tree_widget.nodes[app.tree_widget.selected_id].text, "Item 1",
+            "the emptied item gets a node"
+        );
+        assert_matches_fresh_build(&app, "after deleting a nested element");
+
+        app.tree_widget.selected_id = item_node(&app, "a.dcm", 0);
+        press(&mut app, KeyCode::Char('d'));
+        let items = app
+            .dicom_data
+            .element_at(&path("a.dcm", &[], sq))
+            .unwrap()
+            .items()
+            .unwrap()
+            .to_vec();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].element(tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE).is_ok());
+        assert_eq!(status_text(&app), "Update: applied delete item 1 of (0008,1140)");
+        assert_matches_fresh_build(&app, "after deleting an item");
+
+        app.tree_widget.selected_id = element_node(&app, "a.dcm", tags::PATIENT_ID);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.dicom_data.element_at(&path("a.dcm", &[], tags::PATIENT_ID)).is_none());
+        assert_eq!(
+            selected_source(&app),
+            Some((tags::STUDY_INSTANCE_UID, "a.dcm".to_string())),
+            "next sibling"
+        );
+        assert_matches_fresh_build(&app, "after deleting a top-level element");
+
+        for _ in 0..3 {
+            app.undo_cmd();
+        }
+        let restored = app.dicom_data.element_at(&path("a.dcm", &[], sq)).unwrap();
+        assert_eq!(
+            format!("{restored:?}"),
+            format!("{original:?}"),
+            "exactly restored, header lengths included"
+        );
+        assert!(app.dicom_data.element_at(&path("a.dcm", &[], tags::PATIENT_ID)).is_some());
+        assert_matches_fresh_build(&app, "after undo");
+    }
+
+    #[test]
+    fn sop_uids_cannot_be_deleted_and_ctrl_d_still_scrolls() {
+        let mut app = sequence_app();
+        for tag in [tags::SOP_CLASS_UID, tags::SOP_INSTANCE_UID] {
+            app.tree_widget.selected_id = element_node(&app, "a.dcm", tag);
+            press(&mut app, KeyCode::Char('d'));
+            assert!(app.dicom_data.element_at(&path("a.dcm", &[], tag)).is_some());
+            assert_eq!(status_text(&app), "SOP Class UID and SOP Instance UID cannot be deleted");
+        }
+        app.tree_widget.selected_id = element_node(&app, "a.dcm", tags::PATIENT_ID);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(app.dicom_data.element_at(&path("a.dcm", &[], tags::PATIENT_ID)).is_some());
+        assert!(app.undo_stack.is_empty());
+
+        app.tree_widget.selected_id = app.tree_widget.root_id;
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(status_text(&app), "select an element or a sequence item to delete");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(status_text(&app), "select a file, an element or a sequence item to add an element");
+    }
+
+    #[test]
+    fn nested_edit_popup_shows_the_path() {
+        let mut app = app_with_nested_study_instance_uid();
+        app.tree_widget.selected_id = study_instance_uid_nodes(&app)[1];
+        press(&mut app, KeyCode::Char('i'));
+        let Mode::Edit(edit) = &app.mode else { panic!("editor not open") };
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 160, 20));
+        edit.render(buffer.area, &mut buffer);
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Path     RequestAttributesSequence[1] › StudyInstanceUID"), "{text}");
     }
 
     #[test]
@@ -3864,19 +4564,51 @@ mod tests {
     }
 
     #[test]
-    fn editing_is_allowed_in_study_order_but_not_in_tag_order() {
-        let mut app = search_app();
+    fn editing_works_in_all_orders_but_not_on_tag_headers() {
+        let mut app = single_series_search_app();
         press(&mut app, KeyCode::Char('4'));
         app.tree_widget.selected_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
         app.switch_to_edit_mode();
         assert!(matches!(app.mode, Mode::Edit(_)));
-
         app.mode = Mode::Browse;
-        app.sort_by_tag(0);
-        app.tree_widget.selected_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
-        app.switch_to_edit_mode();
-        assert!(matches!(app.mode, Mode::Browse));
-        assert_eq!(status_text(&app), "editing currently only possible in sort orders '1' and '4'");
+
+        for (min_diff, tag, value) in [(0, tags::MANUFACTURER, "Edited"), (1, tags::SOP_INSTANCE_UID, "1.2.3.4.5")] {
+            app.sort_by_tag(min_diff);
+            app.tree_widget.selected_id = element_node(&app, "test.dcm", tag);
+            press(&mut app, KeyCode::Char('i'));
+            replace_edit_text(&mut app, value);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.mode, Mode::Browse));
+            let dataset = app.dicom_data.dataset("test.dcm").unwrap();
+            assert_eq!(dataset.element(tag).unwrap().to_str().unwrap(), value);
+            assert_eq!(node_texts(&app.tree_widget), node_texts(&app.sort_order.build_tree(&app.dicom_data)));
+            app.undo_cmd();
+            assert_eq!(node_texts(&app.tree_widget), node_texts(&app.sort_order.build_tree(&app.dicom_data)));
+            app.redo_cmd();
+
+            let header_id = app.tree_widget.nodes[element_node(&app, "test.dcm", tag)].parent_id.unwrap();
+            app.tree_widget.selected_id = header_id;
+            press(&mut app, KeyCode::Char('i'));
+            assert!(matches!(app.mode, Mode::Browse));
+            assert_eq!(status_text(&app), "select a file below the tag header to edit it");
+        }
+    }
+
+    #[test]
+    fn tag_edited_to_equal_values_stays_in_order_3_until_the_next_rebuild() {
+        let mut app = single_series_search_app();
+        app.sort_by_tag(1);
+        for file in ["test.dcm", "test2.dcm"] {
+            app.tree_widget.selected_id = element_node(&app, file, tags::SOP_INSTANCE_UID);
+            press(&mut app, KeyCode::Char('i'));
+            replace_edit_text(&mut app, "1.2.3.4.5");
+            press(&mut app, KeyCode::Enter);
+        }
+
+        assert_eq!(selected_source(&app), Some((tags::SOP_INSTANCE_UID, "test2.dcm".to_string())));
+        assert_eq!(tag_texts(&app.tree_widget, tags::SOP_INSTANCE_UID).len(), 3);
+        press(&mut app, KeyCode::Char('3'));
+        assert!(tag_texts(&app.tree_widget, tags::SOP_INSTANCE_UID).is_empty());
     }
 
     #[test]

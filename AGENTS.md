@@ -68,6 +68,7 @@ src/
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
 ├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
+├── tag_add.rs       Add popup: tag (hex or keyword) and VR of a new element, then the edit popup takes the value
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
@@ -84,7 +85,7 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
   orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
-- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)`.
+- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `AddElement(Box<TagAdd>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
@@ -95,7 +96,10 @@ src/
   input). Used by `datasets_by_filename`, `TagSource.filename`, `ElementChange.filename`, `ImageKey.file` and `modified_files`; the file path is
   `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
-- `TagSource { tag, filename: Arc<str> }`: links a tree node to its top-level element in a dataset (no path into sequences).
+- `TagSource { tag, filename: Arc<str> }`: links a tree node to its element (its own tag, also inside sequences; no path).
+- `ElementPath { filename, parents: Vec<SeqStep { tag, item }>, tag }` (`dicom.rs`): an element inside sequence items, derived from the
+  tree by `App::element_path` (ancestors with a source are sequences, an "Item n" node gives the item index, else item 0) and
+  checked with `DicomData::element_at`. `read_seq` adds "Item n" nodes if a sequence has several items or its only item is empty.
 - `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, a private open set,
   per-node visible row counts `rows` (1 + rows of the children if open; computed once in `mark_initial_state`, updated incrementally by
   `set_open`, so render, `scroll_to_selection`, `visible_index`/`visible_count`/`last_visible` never walk all visible nodes; `visible_nodes`
@@ -140,7 +144,14 @@ src/
    thread from a `DicomData` clone; `run` polls the channel each loop (`receive_prebuilt_trees`). Every data change increments the shared
    `generation`; results of an older generation, of the active order or of an already cached order are dropped, an outdated build stops
    before its next tree. Missing orders are requested again after invalidations. Large trees are freed in a background thread.
-3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ`, no pixel data (group 7FE0) and binary values only up to 4096 bytes (`tag_edit::editability`); string VRs are validated per PS3.5 6.2.
+3. Edit: `i` → `switch_to_edit_mode` (all sort orders; on a tag header it warns). Elements inside sequence items are editable; not `SQ`, no pixel data (group 7FE0) and binary values only up to 4096 bytes (`tag_edit::editability`); string VRs are validated per PS3.5 6.2.
+   The target is kept in `App::edit_target`. Every element change goes through `App::apply_element_op(filename, parents, ElementOp, label)`:
+   `dicom::changed_top_level` applies `Put`/`Remove`/`PushItem`/`RemoveItem` inside the item on a copy of the top-level element, the result
+   is one `BatchEditCmd` replacing (or inserting/removing) the whole top-level element. `a` (`add_at_selection`): on a sequence appends an
+   empty item, else opens `Mode::AddElement` for the dataset or item containing the selection (SQ added empty, other VRs open the editor
+   with an empty value, `TagEdit::adding`); the new node is selected. `d` (`delete_selected`) removes the element or item (refuses top-level
+   SOP Class/Instance UID and groups 0002/7FE0) and selects a neighbor. `DicomData::refresh_nodes_for` returns `false` if the nodes below
+   a sequence no longer match its items; then the active tree is rebuilt (`rebuild_keeping_state` / `rebuild_tag_tree`) and cached trees are dropped.
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
 4. `State::Updated(elem)` → `BatchEditCmd::single(filename, old, new)` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
    All data changes go through `BatchEditCmd` (see "Batch edits" below): it writes the elements, marks the files as modified, calls

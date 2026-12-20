@@ -6,14 +6,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Open
 
-- [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
-  - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
-  - [ ] Sequences (`SQ`), currently blocked
-  - [x] Multi-valued string elements (VM > 1, backslash-separated); an edit turns `["A","B"]` into the single string `"A\B"`
-        (numeric VRs and `IS`/`DS` already support `\`-separated values)
-  - [x] Validation for date/time VRs (`DA`, `TM`, `DT`)
-  - [x] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
-  - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
@@ -25,7 +17,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
 - [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
 - [ ] Compressed decode phase 3 (optional): JPEG-LS (CharLS) and JPEG XL (`jxl-oxide`); 12-bit JPEG Extended needs another decoder
-- [ ] Edit all tag types, phases B, D, E: editing in orders 2/3, elements inside sequence items, add/delete elements and items (`docs/plans/edit-all-tag-types.md`) (in progress: dcmtagger-edit-tags-bde)
 - [ ] DICOM send phases 2 + 3: receiver management in the TUI, TLS/mTLS (`docs/plans/dicom-send.md`) (in progress: dcmtagger-send-p23)
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
@@ -33,6 +24,15 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
+  - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
+  - [x] Sequences (`SQ`), currently blocked
+  - [x] Multi-valued string elements (VM > 1, backslash-separated); an edit turns `["A","B"]` into the single string `"A\B"`
+        (numeric VRs and `IS`/`DS` already support `\`-separated values)
+  - [x] Validation for date/time VRs (`DA`, `TM`, `DT`)
+  - [x] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
+  - [x] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
+- [x] Edit all tag types, phases B, D, E: editing in orders 2/3, elements inside sequence items, add/delete elements and items (`docs/plans/edit-all-tag-types.md`)
 - [x] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory (concept: `docs/plans/cine-upload.md`)
 - [x] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [x] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)

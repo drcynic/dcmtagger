@@ -180,8 +180,10 @@ const fn raw_help_text() -> &'static str {
   2                    - Sort tree by tags per series
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
-  i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
+  i                    - Edit selected tag, also inside sequences (no pixel data; binary max 4096 bytes)
   m                    - Set a tag in many files at once (series of the selected file, or files below the node)
+  a                    - Add an element next to the selection (on a sequence: add an empty item)
+  d                    - Delete the selected element or sequence item
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit

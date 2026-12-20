@@ -10,6 +10,7 @@ mod pixel_codec;
 mod receivers;
 mod send_popup;
 mod status;
+mod tag_add;
 mod tag_edit;
 mod theme;
 mod tree_widget;

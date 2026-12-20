@@ -30,8 +30,10 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   2                    - Sort tree by tags per series
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
-  i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
+  i                    - Edit selected tag, also inside sequences (no pixel data; binary max 4096 bytes)
   m                    - Set a tag in many files at once (series of the selected file, or files below the node)
+  a                    - Add an element next to the selection (on a sequence: add an empty item)
+  d                    - Delete the selected element or sequence item
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
@@ -87,6 +89,14 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
 
 Values are checked against their VR (DICOM PS3.5 6.2): format (DA, TM, DT, AS, CS, UI, PN, ...), length per value and the characters the file's Specific Character Set (0008,0005) can represent.
 OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL/OV values as numbers. Confirming an unchanged value changes nothing.
+In the tag orders (`2`/`3`) select the element node of a file below the tag header. Elements inside sequence items are
+edited in place; undo restores the whole sequence.
+
+`a` asks for the tag (`(gggg,eeee)` or a keyword, followed by the VR if the dictionary does not know the tag) and then
+opens the editor with an empty value; a sequence (SQ) is added empty. The element goes into the dataset or sequence item
+that contains the selection (on a file or group node: the dataset, on an "Item n" node: that item). `a` on a sequence
+adds an empty item to it. `d` deletes the selected element or item without asking (`u` undoes it); SOP Class UID and SOP
+Instance UID cannot be deleted.
 
 ```
   Esc                  - Leave and discard changes

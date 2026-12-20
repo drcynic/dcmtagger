@@ -25,6 +25,120 @@ pub struct TagSource {
     pub filename: Arc<str>,
 }
 
+/// One step into a sequence: the sequence element and the index of the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqStep {
+    pub tag: Tag,
+    pub item: usize,
+}
+
+/// An element anywhere in a file: `tag` inside the item reached through `parents` (empty for a top-level element).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementPath {
+    pub filename: Arc<str>,
+    pub parents: Vec<SeqStep>,
+    pub tag: Tag,
+}
+
+impl ElementPath {
+    pub fn top_level_tag(&self) -> Tag {
+        self.parents.first().map_or(self.tag, |step| step.tag)
+    }
+
+    /// E.g. `RequestAttributesSequence[1] › StudyInstanceUID`; the plain tag for a top-level element.
+    pub fn label(&self) -> String {
+        if self.parents.is_empty() {
+            return self.tag.to_string();
+        }
+        format!("{} › {}", parents_label(&self.parents), tag_keyword(self.tag))
+    }
+}
+
+/// E.g. `RequestAttributesSequence[1] › ReferencedStudySequence[2]`.
+pub fn parents_label(parents: &[SeqStep]) -> String {
+    let steps: Vec<String> = parents
+        .iter()
+        .map(|step| format!("{}[{}]", tag_keyword(step.tag), step.item + 1))
+        .collect();
+    steps.join(" › ")
+}
+
+/// The dictionary keyword, else the tag as `(gggg,eeee)`.
+fn tag_keyword(tag: Tag) -> String {
+    use dicom_core::DataDictionary;
+    dicom_dictionary_std::StandardDataDictionary
+        .by_tag(tag)
+        .map_or_else(|| tag.to_string(), |entry| entry.alias.to_string())
+}
+
+/// A change inside one dataset or sequence item, see `changed_top_level`.
+#[derive(Debug, Clone)]
+pub enum ElementOp {
+    Put(TagElement),
+    Remove(Tag),
+    PushItem(Tag),
+    RemoveItem(Tag, usize),
+}
+
+impl ElementOp {
+    pub fn tag(&self) -> Tag {
+        match self {
+            ElementOp::Put(elem) => elem.header().tag,
+            ElementOp::Remove(tag) | ElementOp::PushItem(tag) | ElementOp::RemoveItem(tag, _) => *tag,
+        }
+    }
+
+    fn apply(self, obj: &mut InMemDicomObject) -> Option<()> {
+        match self {
+            ElementOp::Put(elem) => {
+                obj.put(elem);
+                Some(())
+            }
+            ElementOp::Remove(tag) => obj.remove_element(tag).then_some(()),
+            ElementOp::PushItem(tag) => update_items(obj, tag, |items| items.push(InMemDicomObject::new_empty())),
+            ElementOp::RemoveItem(tag, index) => update_items(obj, tag, |items| (index < items.len()).then(|| items.remove(index)))
+                .flatten()
+                .map(|_| ()),
+        }
+    }
+}
+
+fn update_items<R>(obj: &mut InMemDicomObject, tag: Tag, f: impl FnOnce(&mut dicom_core::value::C<InMemDicomObject>) -> R) -> Option<R> {
+    let mut elem = obj.take_element(tag).ok()?;
+    let result = elem.items_mut().map(f);
+    obj.put(elem);
+    result
+}
+
+/// The top-level element after applying `op` inside the item reached through `parents` (or to the dataset itself if
+/// `parents` is empty), starting from `old_top` (`None`: absent). The result is `Some(None)` if the element is removed,
+/// `None` if the path or the operation does not fit the data.
+pub fn changed_top_level(old_top: Option<&TagElement>, parents: &[SeqStep], op: ElementOp) -> Option<Option<TagElement>> {
+    let top_tag = parents.first().map_or(op.tag(), |step| step.tag);
+    let mut container = InMemDicomObject::new_empty();
+    if let Some(old) = old_top {
+        container.put(old.clone());
+    }
+    apply_at(&mut container, parents, op)?;
+    Some(container.element(top_tag).ok().cloned())
+}
+
+fn apply_at(obj: &mut InMemDicomObject, parents: &[SeqStep], op: ElementOp) -> Option<()> {
+    let Some((step, rest)) = parents.split_first() else {
+        return op.apply(obj);
+    };
+    update_items(obj, step.tag, |items| {
+        items.get_mut(step.item).and_then(|item| apply_at(item, rest, op))
+    })
+    .flatten()
+}
+
+/// `read_seq` shows an "Item n" node per item if there is more than one item, or if the only item is empty (so it can be
+/// selected); otherwise the elements of the only item hang directly below the sequence node.
+fn has_item_nodes(items: &[InMemDicomObject]) -> bool {
+    items.len() > 1 || items.first().is_some_and(|item| item.iter().next().is_none())
+}
+
 pub type ProgressFn<'a> = &'a (dyn Fn(usize, usize) + Sync);
 
 /// Cloning is cheap (the headers are shared until one of them is changed), e.g. to build trees in another thread.
@@ -365,6 +479,14 @@ impl DicomData {
         self.datasets_by_filename.get_mut(&*source.filename).map(Arc::make_mut)
     }
 
+    pub fn element_at(&self, path: &ElementPath) -> Option<&TagElement> {
+        let mut obj: &InMemDicomObject = self.dataset(&path.filename)?;
+        for step in &path.parents {
+            obj = obj.element(step.tag).ok()?.items()?.get(step.item)?;
+        }
+        obj.element(path.tag).ok()
+    }
+
     /// Directory tree (directories first, chains of single subdirectories merged) with the file subtrees below; for a
     /// single file the root is its file node.
     pub fn tree_sorted_by_filename(&self) -> tree_widget::TreeWidget {
@@ -393,8 +515,9 @@ impl DicomData {
     /// Updates the texts of the top-level element nodes of `sources` (in the tag-sorted layout all element nodes of their
     /// tags in the same series, whose field width depends on the other files, and their tag headers, each once) to what a
     /// rebuild of the tree would produce, without invalidating node ids. Does not add or remove nodes, even if the number
-    /// of distinct values or the series of a file changed.
-    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, sources: &[TagSource], tag_sorted: bool) {
+    /// of distinct values or the series of a file changed. Nodes inside sequences are refreshed too; returns `false` if
+    /// their structure no longer matches the data (items or elements added or removed), then the tree must be rebuilt.
+    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, sources: &[TagSource], tag_sorted: bool) -> bool {
         if tag_sorted && self.has_tag_sorted_layout() {
             let wanted: HashSet<(Tag, &str)> = sources.iter().map(|s| (s.tag, &*s.filename)).collect();
             let mut header_ids = Vec::new();
@@ -412,8 +535,9 @@ impl DicomData {
             for header_id in header_ids {
                 self.refresh_tag_header(tree_widget, header_id);
             }
-            return;
+            return true;
         }
+        let mut matches = true;
         for source in sources {
             let Some(elem) = self
                 .dicom_obj_for_source(source)
@@ -423,8 +547,13 @@ impl DicomData {
             };
             for id in top_level_nodes_of(tree_widget, source) {
                 tree_widget.set_text(id, element_text(elem, source.tag));
+                matches &= match elem.value() {
+                    dicom_core::DicomValue::Sequence(seq) => refresh_sequence_nodes(tree_widget, id, seq.items()),
+                    _ => tree_widget.nodes[id].children.is_empty(),
+                };
             }
         }
+        matches
     }
 
     /// Recomputes the texts of a tag header and its element nodes (the files of one series) from their current values.
@@ -570,6 +699,42 @@ impl DicomData {
         }
         tree_widget
     }
+}
+
+/// Updates the texts below a sequence node laid out by `read_seq`; `false` if the nodes do not match `items`.
+fn refresh_sequence_nodes(tree_widget: &mut tree_widget::TreeWidget, sq_id: tree_widget::Id, items: &[InMemDicomObject]) -> bool {
+    let children = tree_widget.nodes[sq_id].children.clone();
+    if !has_item_nodes(items) {
+        return match items.first() {
+            Some(item) => refresh_item_nodes(tree_widget, &children, item),
+            None => children.is_empty(),
+        };
+    }
+    children.len() == items.len()
+        && children.iter().zip(items).all(|(&item_id, item)| {
+            let item_children = tree_widget.nodes[item_id].children.clone();
+            tree_widget.nodes[item_id].source.is_none() && refresh_item_nodes(tree_widget, &item_children, item)
+        })
+}
+
+fn refresh_item_nodes(tree_widget: &mut tree_widget::TreeWidget, children: &[tree_widget::Id], item: &InMemDicomObject) -> bool {
+    let mut elems = item.iter();
+    for &id in children {
+        let Some(elem) = elems.next() else { return false };
+        let tag = elem.header().tag;
+        if tree_widget.nodes[id].source.as_ref().is_none_or(|source| source.tag != tag) {
+            return false;
+        }
+        tree_widget.set_text(id, element_text(elem, tag));
+        let matches = match elem.value() {
+            dicom_core::DicomValue::Sequence(seq) => refresh_sequence_nodes(tree_widget, id, seq.items()),
+            _ => tree_widget.nodes[id].children.is_empty(),
+        };
+        if !matches {
+            return false;
+        }
+    }
+    elems.next().is_none()
 }
 
 /// The top-level element nodes of `source` in a tree with file subtrees.
@@ -1089,8 +1254,9 @@ fn read_seq(
     seq: &dicom_core::value::DataSetSequence<InMemDicomObject>,
     parent_id: slotmap::DefaultKey,
 ) {
+    let item_nodes = has_item_nodes(seq.items());
     for (idx, item) in seq.items().iter().enumerate() {
-        let parent_id = if seq.multiplicity() > 1 {
+        let parent_id = if item_nodes {
             tree_widget.add_child(&format!("Item {}", idx + 1), parent_id, None)
         } else {
             parent_id
@@ -1335,6 +1501,104 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::Write;
     use std::path::Path;
+
+    fn sequence_of(items: Vec<InMemDicomObject>) -> TagElement {
+        DataElement::new(
+            tags::REFERENCED_IMAGE_SEQUENCE,
+            VR::SQ,
+            dicom_core::value::DataSetSequence::from(items),
+        )
+    }
+
+    fn uid_item(uid: &str) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter([DataElement::new(
+            tags::REFERENCED_SOP_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(uid),
+        )])
+    }
+
+    #[test]
+    fn test_changed_top_level_applies_operations_inside_items() {
+        let top = sequence_of(vec![uid_item("1"), uid_item("2")]);
+        let step = |item| {
+            [SeqStep {
+                tag: tags::REFERENCED_IMAGE_SEQUENCE,
+                item,
+            }]
+        };
+        let leaf = DataElement::new(tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("3"));
+
+        let changed = changed_top_level(Some(&top), &step(1), ElementOp::Put(leaf.clone()))
+            .unwrap()
+            .unwrap();
+        let values: Vec<_> = changed
+            .items()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item.element(tags::REFERENCED_SOP_INSTANCE_UID)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(values, ["1", "3"]);
+        assert!(
+            changed_top_level(Some(&top), &step(2), ElementOp::Put(leaf)).is_none(),
+            "wrong item index"
+        );
+        assert!(
+            changed_top_level(Some(&top), &step(0), ElementOp::Remove(tags::PATIENT_ID)).is_none(),
+            "nothing to remove"
+        );
+
+        let pushed = changed_top_level(Some(&top), &[], ElementOp::PushItem(tags::REFERENCED_IMAGE_SEQUENCE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pushed.items().unwrap().len(), 3);
+        let removed = changed_top_level(Some(&top), &[], ElementOp::RemoveItem(tags::REFERENCED_IMAGE_SEQUENCE, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed.items().unwrap(), &[uid_item("2")]);
+        assert!(changed_top_level(Some(&top), &[], ElementOp::RemoveItem(tags::REFERENCED_IMAGE_SEQUENCE, 2)).is_none());
+        assert_eq!(
+            changed_top_level(Some(&top), &[], ElementOp::Remove(tags::REFERENCED_IMAGE_SEQUENCE)),
+            Some(None)
+        );
+        assert_eq!(top.items().unwrap().len(), 2, "the original is not changed");
+    }
+
+    #[test]
+    fn test_refresh_sequence_nodes_detects_structure_changes() {
+        let data = DicomData::from_datasets(
+            false,
+            vec![("f", DicomData::test_dataset(vec![sequence_of(vec![uid_item("1"), uid_item("2")])]))],
+        );
+        let mut tree = data.tree_sorted_by_filename();
+        let sq_id = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.source.as_ref().is_some_and(|s| s.tag == tags::REFERENCED_IMAGE_SEQUENCE))
+            .unwrap()
+            .0;
+        assert!(refresh_sequence_nodes(&mut tree, sq_id, &[uid_item("1"), uid_item("5")]));
+        assert!(tree.nodes.values().any(|node| node.text.ends_with(": 5")));
+        assert!(!refresh_sequence_nodes(&mut tree, sq_id, &[uid_item("1")]), "item count differs");
+        assert!(
+            !refresh_sequence_nodes(&mut tree, sq_id, &[uid_item("1"), InMemDicomObject::new_empty()]),
+            "element removed"
+        );
+    }
+
+    #[test]
+    fn test_item_nodes_are_shown_for_several_items_or_one_empty_item() {
+        assert!(!has_item_nodes(&[]));
+        assert!(!has_item_nodes(&[uid_item("1")]));
+        assert!(has_item_nodes(&[InMemDicomObject::new_empty()]));
+        assert!(has_item_nodes(&[uid_item("1"), uid_item("2")]));
+    }
 
     fn text_element(value: &str) -> TagElement {
         DataElement::new(dicom_dictionary_std::tags::PATIENT_NAME, VR::PN, PrimitiveValue::from(value))

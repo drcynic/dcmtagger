@@ -43,6 +43,8 @@ const HEX_WORDS_PER_LINE: usize = 8;
 pub struct EditContext {
     /// Character set text values must be representable in; `None` disables the check.
     charset: Option<SpecificCharacterSet>,
+    /// Where a nested element sits, e.g. `RequestAttributesSequence[1] › StudyInstanceUID`.
+    path_label: Option<String>,
 }
 
 impl EditContext {
@@ -54,6 +56,11 @@ impl EditContext {
         Self::with_specific_character_set(first_value.as_deref())
     }
 
+    pub fn with_path_label(mut self, label: String) -> Self {
+        self.path_label = Some(label);
+        self
+    }
+
     /// Missing or empty means the default repertoire; an unknown term disables the check.
     fn with_specific_character_set(first_value: Option<&str>) -> Self {
         let code = first_value.map_or("", str::trim);
@@ -62,7 +69,7 @@ impl EditContext {
         } else {
             SpecificCharacterSet::from_code(code)
         };
-        Self { charset }
+        Self { charset, path_label: None }
     }
 }
 
@@ -82,6 +89,8 @@ pub struct TagEdit {
     rule: Option<StringRule>,
     context: EditContext,
     error_msg: Option<String>,
+    /// The element does not exist yet, so confirming the initial (empty) value adds it.
+    adding: bool,
 }
 
 impl TagEdit {
@@ -109,7 +118,13 @@ impl TagEdit {
             edit_mode,
             context,
             error_msg: None,
+            adding: false,
         }
+    }
+
+    pub fn adding(mut self) -> Self {
+        self.adding = true;
+        self
     }
 
     /// Returns the editing [`State`] after processing the key:
@@ -224,7 +239,8 @@ impl TagEdit {
         };
 
         let error_rows = if self.error_msg.is_some() { 1u16 } else { 0 };
-        let popup_height = 2 + 4 + error_rows + text_lines;
+        let path_rows = if self.context.path_label.is_some() { 1u16 } else { 0 };
+        let popup_height = 2 + 4 + path_rows + error_rows + text_lines;
         let popup_width = (area.width as f32 * 0.65) as u16;
         let popup_x = (area.width.saturating_sub(popup_width)) / 2;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2;
@@ -244,7 +260,7 @@ impl TagEdit {
             .border_style(theme::accent())
             .style(theme::base())
             .padding(Padding::horizontal(1))
-            .title(Line::from(theme::chip("Edit Tag")))
+            .title(Line::from(theme::chip(if self.adding { "Add Tag" } else { "Edit Tag" })))
             .title_bottom(Line::from(theme::key_hints(&[(confirm_key, "confirm"), ("esc", "cancel")])).right_aligned());
 
         let inner_area = outer_block.inner(popup_area);
@@ -252,6 +268,7 @@ impl TagEdit {
 
         // Build vertical layout inside the popup
         let mut constraints = vec![
+            Constraint::Length(path_rows),
             Constraint::Length(1), // group
             Constraint::Length(1), // element
             Constraint::Length(1), // name
@@ -263,10 +280,14 @@ impl TagEdit {
         constraints.push(Constraint::Length(text_lines)); // input
 
         let rows = Layout::vertical(constraints).split(inner_area);
+        let (path_row, rows) = (rows[0], &rows[1..]);
 
         let label = |text: &'static str| Span::styled(text, theme::muted());
         let value = |text: String| Span::styled(text, Style::default().fg(theme::FG));
         let tag = self.element.header().tag();
+        if let Some(path) = &self.context.path_label {
+            Line::from(vec![label("Path     "), value(path.clone())]).render(path_row, buf);
+        }
         Line::from(vec![label("Group    "), value(format!("0x{:04X}", tag.group()))]).render(rows[0], buf);
         Line::from(vec![label("Element  "), value(format!("0x{:04X}", tag.element()))]).render(rows[1], buf);
         Line::from(vec![
@@ -301,7 +322,7 @@ impl TagEdit {
 
     fn try_commit(&mut self) -> State {
         let lines = self.text_area.lines();
-        if lines == self.initial_lines.as_slice() {
+        if lines == self.initial_lines.as_slice() && !self.adding {
             return State::Canceled;
         }
 
