@@ -16,6 +16,7 @@ static HELP_TEXT: LazyLock<Vec<&str>> = LazyLock::new(help_text);
 pub struct HelpOverlay {
     scroll_offset: usize,
     visible_height: usize,
+    num_rows: usize,
 }
 
 impl HelpOverlay {
@@ -25,9 +26,11 @@ impl HelpOverlay {
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
         let popup_area = popup_area(area);
+        let rows = wrapped_help_rows(content_width(popup_area));
         self.visible_height = popup_area.height.saturating_sub(2) as usize;
+        self.num_rows = rows.len();
         self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
-        render_help_overlay(popup_area, buf, self.scroll_offset);
+        render_help_overlay(popup_area, buf, rows, self.scroll_offset);
     }
 
     pub fn scroll_up(&mut self) {
@@ -43,9 +46,15 @@ impl HelpOverlay {
     }
 
     fn max_scroll_offset(&self) -> usize {
-        num_help_text_lines().saturating_sub(self.visible_height)
+        self.num_rows.saturating_sub(self.visible_height)
     }
 }
+
+const HORIZONTAL_PADDING: u16 = 1;
+const KEY_DESC_SEPARATOR: &str = " - ";
+const KEY_DESC_GAP: &str = "  ";
+const MIN_DESC_WIDTH: usize = 12;
+const NARROW_DESC_INDENT: usize = 4;
 
 fn popup_area(area: Rect) -> Rect {
     let popup_width = (area.width as f32 * 0.6) as u16;
@@ -58,45 +67,106 @@ fn popup_area(area: Rect) -> Rect {
     }
 }
 
-fn render_help_overlay(popup_area: Rect, buf: &mut Buffer, scroll_offset: usize) {
+fn content_width(popup_area: Rect) -> usize {
+    popup_area.width.saturating_sub(2 + 2 * HORIZONTAL_PADDING) as usize
+}
+
+fn render_help_overlay(popup_area: Rect, buf: &mut Buffer, rows: Vec<Line<'static>>, scroll_offset: usize) {
     Clear.render(popup_area, buf);
 
     let visible_height = popup_area.height.saturating_sub(2) as usize;
-    let help_text = HELP_TEXT
-        .iter()
-        .skip(scroll_offset)
-        .take(visible_height)
-        .map(|line| styled_help_line(line))
-        .collect::<Vec<_>>();
+    let help_text = rows.into_iter().skip(scroll_offset).take(visible_height).collect::<Vec<_>>();
 
     let help_block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::accent())
         .style(theme::base())
-        .padding(Padding::horizontal(1))
+        .padding(Padding::horizontal(HORIZONTAL_PADDING))
         .title(Line::from(theme::chip("Help")))
         .title_bottom(Line::from(theme::key_hints(&[("j/k", "scroll"), ("?/esc", "close")])).right_aligned());
 
     Paragraph::new(help_text).block(help_block).render(popup_area, buf);
 }
 
-fn styled_help_line(line: &str) -> Line<'_> {
-    if let Some((keys, desc)) = line.split_once(" - ") {
-        Line::from(vec![
-            Span::styled(keys, theme::accent().add_modifier(Modifier::BOLD)),
-            Span::styled("  ", theme::muted()),
-            Span::styled(desc, Style::default().fg(theme::FG)),
-        ])
+fn wrapped_help_rows(width: usize) -> Vec<Line<'static>> {
+    HELP_TEXT.iter().flat_map(|line| wrap_help_line(line, width.max(1))).collect()
+}
+
+fn wrap_help_line(line: &'static str, width: usize) -> Vec<Line<'static>> {
+    let key_style = theme::accent().add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(theme::FG);
+
+    let Some((keys, desc)) = line.split_once(KEY_DESC_SEPARATOR) else {
+        let heading_style = theme::accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        return indented_rows(line, 0, width, heading_style);
+    };
+
+    let desc_column = text_width(keys) + KEY_DESC_GAP.len();
+    if width >= desc_column + MIN_DESC_WIDTH {
+        let mut desc_rows = wrap_text(desc, width - desc_column).into_iter();
+        let first_row = Line::from(vec![
+            Span::styled(keys, key_style),
+            Span::styled(KEY_DESC_GAP, theme::muted()),
+            Span::styled(desc_rows.next().unwrap_or_default(), desc_style),
+        ]);
+        std::iter::once(first_row)
+            .chain(desc_rows.map(|row| Line::from(Span::styled(format!("{:desc_column$}{row}", ""), desc_style))))
+            .collect()
     } else {
-        Line::from(Span::styled(
-            line,
-            theme::accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        ))
+        let key_indent = keys.len() - keys.trim_start().len();
+        let mut rows = indented_rows(keys.trim(), key_indent, width, key_style);
+        rows.extend(indented_rows(desc, NARROW_DESC_INDENT, width, desc_style));
+        rows
     }
 }
 
-fn num_help_text_lines() -> usize {
-    HELP_TEXT.len()
+fn indented_rows(text: &str, indent: usize, width: usize, style: Style) -> Vec<Line<'static>> {
+    let indent = indent.min(width.saturating_sub(1));
+    wrap_text(text, width - indent)
+        .into_iter()
+        .map(|row| Line::from(Span::styled(format!("{:indent$}{row}", ""), style)))
+        .collect()
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        for chunk in split_to_width(word, width) {
+            if !row.is_empty() && text_width(&row) + 1 + text_width(chunk) > width {
+                rows.push(std::mem::take(&mut row));
+            }
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(chunk);
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn split_to_width(word: &str, width: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut chunk_width = 0;
+    for (index, ch) in word.char_indices() {
+        let ch_width = text_width(&word[index..index + ch.len_utf8()]);
+        if chunk_width + ch_width > width && index > start {
+            chunks.push(&word[start..index]);
+            start = index;
+            chunk_width = 0;
+        }
+        chunk_width += ch_width;
+    }
+    chunks.push(&word[start..]);
+    chunks
+}
+
+fn text_width(text: &str) -> usize {
+    Span::raw(text).width()
 }
 
 fn help_text<'a>() -> Vec<&'a str> {
@@ -183,9 +253,17 @@ mod tests {
     }
 
     fn scroll_to_end(overlay: &mut HelpOverlay) {
-        for _ in 0..num_help_text_lines() * 2 {
+        loop {
+            let before = overlay.scroll_offset;
             overlay.scroll_down();
+            if overlay.scroll_offset == before {
+                break;
+            }
         }
+    }
+
+    fn non_whitespace(text: &str) -> String {
+        text.chars().filter(|ch| !ch.is_whitespace()).collect()
     }
 
     fn popup_content_lines(buf: &Buffer) -> Vec<String> {
@@ -209,7 +287,7 @@ mod tests {
         assert_eq!(visible_height, 19);
 
         scroll_to_end(&mut overlay);
-        assert_eq!(overlay.scroll_offset, num_help_text_lines() - visible_height);
+        assert_eq!(overlay.scroll_offset, HELP_TEXT.len() - visible_height);
 
         let buf = render(&mut overlay, 200, 30);
         let lines = popup_content_lines(&buf);
@@ -221,7 +299,7 @@ mod tests {
     fn no_scrolling_when_everything_fits() {
         let mut overlay = HelpOverlay::new();
         render(&mut overlay, 200, 200);
-        assert!(overlay.visible_height >= num_help_text_lines());
+        assert!(overlay.visible_height >= HELP_TEXT.len());
 
         scroll_to_end(&mut overlay);
         assert_eq!(overlay.scroll_offset, 0);
@@ -234,7 +312,7 @@ mod tests {
         scroll_to_end(&mut overlay);
 
         render(&mut overlay, 200, 60);
-        assert_eq!(overlay.scroll_offset, num_help_text_lines() - overlay.visible_height);
+        assert_eq!(overlay.scroll_offset, HELP_TEXT.len() - overlay.visible_height);
 
         render(&mut overlay, 200, 200);
         assert_eq!(overlay.scroll_offset, 0);
@@ -271,5 +349,85 @@ mod tests {
             .collect();
         assert!(!help_lines.is_empty());
         assert_eq!(help_lines, readme_lines);
+    }
+
+    #[test]
+    fn wide_popup_does_not_wrap() {
+        let mut overlay = HelpOverlay::new();
+        render(&mut overlay, 200, 30);
+        assert_eq!(overlay.num_rows, HELP_TEXT.len());
+    }
+
+    #[test]
+    fn wrapped_rows_never_exceed_width() {
+        for width in 1..=120 {
+            for row in wrapped_help_rows(width) {
+                assert!(row.width() <= width, "width {width}: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_popup_loses_no_text() {
+        let mut overlay = HelpOverlay::new();
+        let buf = render(&mut overlay, 50, 400);
+        assert!(overlay.num_rows > HELP_TEXT.len());
+        assert!(overlay.visible_height >= overlay.num_rows);
+
+        let rendered = popup_content_lines(&buf).join("\n");
+        assert_eq!(
+            non_whitespace(&rendered),
+            non_whitespace(&raw_help_text().replace(KEY_DESC_SEPARATOR, KEY_DESC_GAP))
+        );
+    }
+
+    #[test]
+    fn long_descriptions_wrap_with_hanging_indent() {
+        let mut overlay = HelpOverlay::new();
+        let buf = render(&mut overlay, 120, 400);
+        let lines = popup_content_lines(&buf);
+        let edit_line = HELP_TEXT.iter().find(|line| line.trim_start().starts_with("i ")).unwrap();
+        let desc_column = edit_line.split_once(KEY_DESC_SEPARATOR).unwrap().0.len() + KEY_DESC_GAP.len();
+
+        let start = lines.iter().position(|line| line.trim_start().starts_with("i ")).unwrap();
+        assert!(lines[start].ends_with(|ch: char| !ch.is_whitespace()));
+        let continuation = &lines[start + 1];
+        assert_eq!(continuation.len() - continuation.trim_start().len(), desc_column, "{continuation:?}");
+        assert!(
+            lines[start + 1..]
+                .iter()
+                .take_while(|line| !line.trim_start().starts_with("w "))
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn narrow_popup_scrolls_to_last_row_without_over_scrolling() {
+        let (width, height) = (50, 30);
+        let mut full = HelpOverlay::new();
+        let expected = popup_content_lines(&render(&mut full, width, 400));
+        let expected = &expected[..full.num_rows];
+
+        let mut overlay = HelpOverlay::new();
+        let mut seen = Vec::new();
+        loop {
+            let lines = popup_content_lines(&render(&mut overlay, width, height));
+            let before = overlay.scroll_offset;
+            overlay.scroll_down();
+            if overlay.scroll_offset == before {
+                seen.extend(lines);
+                break;
+            }
+            seen.push(lines[0].clone());
+        }
+
+        assert_eq!(overlay.scroll_offset, overlay.num_rows - overlay.visible_height);
+        assert_eq!(seen, expected);
+        assert!(seen.last().unwrap().ends_with("help"), "{:?}", seen.last());
+
+        overlay.scroll_down();
+        render(&mut overlay, width, height);
+        assert_eq!(overlay.scroll_offset, overlay.num_rows - overlay.visible_height);
     }
 }
