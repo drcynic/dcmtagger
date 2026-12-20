@@ -24,6 +24,9 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit)
+- [ ] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets
+- [ ] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0
+- [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 
 ## Done
 
