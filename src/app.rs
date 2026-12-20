@@ -55,6 +55,7 @@ enum Mode {
 const ZOOM_STEP: f64 = 1.25;
 const PAN_STEP_FRACTION: f64 = 0.1;
 const WINDOW_STEP_FRACTION: f64 = 0.04;
+const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
 
 #[derive(Debug, Default, PartialEq)]
 enum SortOrder {
@@ -595,6 +596,10 @@ impl<'a> App<'a> {
 
     fn adjust_window(&mut self, center_steps: f64, width_steps: f64) {
         let Some(decoded) = &self.decoded_image else { return };
+        if decoded.color.is_color() {
+            self.info(COLOR_WINDOW_INFO);
+            return;
+        }
         let current = self.pending_window.unwrap_or(decoded.window);
         let step = (current.width * WINDOW_STEP_FRACTION).round().max(1.0);
         let window = Window {
@@ -606,7 +611,9 @@ impl<'a> App<'a> {
     }
 
     fn reset_window(&mut self) {
-        if let Some(decoded) = &self.decoded_image {
+        if self.decoded_image.as_ref().is_some_and(|decoded| decoded.color.is_color()) {
+            self.info(COLOR_WINDOW_INFO);
+        } else if let Some(decoded) = &self.decoded_image {
             self.pending_window = Some(decoded.default_window);
             self.user_window = None;
         }
@@ -1068,12 +1075,14 @@ impl<'a> App<'a> {
             title += &format!(" Frame {}/{} ", shown.frame + 1, self.shown_image_frames);
         }
         if let Some(decoded) = &self.decoded_image {
-            title += &format!(
-                " W/L {}/{}  zoom {:.1}x ",
-                format_window_value(decoded.window.center),
-                format_window_value(decoded.window.width),
-                self.image_view.zoom
-            );
+            if !decoded.color.is_color() {
+                title += &format!(
+                    " W/L {}/{} ",
+                    format_window_value(decoded.window.center),
+                    format_window_value(decoded.window.width)
+                );
+            }
+            title += &format!(" zoom {:.1}x ", self.image_view.zoom);
         }
         title
     }
@@ -1115,6 +1124,18 @@ impl<'a> App<'a> {
                 .centered()
                 .wrap(Wrap { trim: true })
                 .render(status_area, buf);
+        } else if let Some(note) = self.decoded_image.as_ref().and_then(|decoded| decoded.note.as_ref())
+            && !inner.is_empty()
+        {
+            // The image placement leaves the last inner row free (see `place_image`).
+            let note_area = Rect {
+                y: inner.bottom() - 1,
+                height: 1,
+                ..inner
+            };
+            Paragraph::new(Span::styled(note.clone(), theme::muted()))
+                .centered()
+                .render(note_area, buf);
         }
     }
 }
@@ -1453,6 +1474,20 @@ mod tests {
     }
 
     #[test]
+    fn image_panel_shows_note_below_the_image() {
+        let mut app = shown_image_app();
+        app.decoded_image.as_mut().unwrap().note = Some("VOI LUT sequence not supported".to_string());
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11));
+        assert!(rows[9].contains("VOI LUT sequence not supported"), "{rows:#?}");
+        let above: String = rows[1..9].concat();
+        assert!(!above.contains("VOI"), "{rows:#?}");
+
+        app.image_status = Some("No pixel data".to_string());
+        let text = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11)).concat();
+        assert!(!text.contains("VOI"), "{text}");
+    }
+
+    #[test]
     fn image_action_clears_when_hidden_or_no_file_selected() {
         let a0 = key("a.dcm", 0);
         assert_eq!(image_action(false, Some(&a0), Some(a0.clone())), ImageAction::Clear);
@@ -1687,6 +1722,39 @@ mod tests {
             VR::UI,
             dicom_core::PrimitiveValue::from(uid),
         ));
+    }
+
+    #[test]
+    fn window_keys_do_nothing_for_color_images() {
+        let window = Window {
+            center: 128.0,
+            width: 256.0,
+        };
+        let mut app = App {
+            show_image: true,
+            mode: Mode::Image,
+            decoded_image: Some(DecodedImage {
+                frame: kitty_image::RawFrame {
+                    width: 1,
+                    height: 1,
+                    values: vec![1.0, 2.0, 3.0],
+                },
+                window,
+                default_window: window,
+                invert: false,
+                color: kitty_image::ColorModel::Rgb,
+                voi_function: kitty_image::VoiFunction::Linear,
+                note: None,
+            }),
+            ..Default::default()
+        };
+        for key in [KeyCode::Char('L'), KeyCode::Char('K'), KeyCode::Char('a')] {
+            press(&mut app, key);
+            assert_eq!(app.pending_window, None);
+            assert_eq!(status_text(&app), COLOR_WINDOW_INFO);
+        }
+        assert!(!app.image_title().contains("W/L"), "{}", app.image_title());
+        assert!(app.image_title().contains("zoom 1.0x"), "{}", app.image_title());
     }
 
     #[test]

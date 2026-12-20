@@ -18,15 +18,19 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale (in progress: dcmtagger-image-color-lut)
-- [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note (in progress: dcmtagger-image-color-lut-2)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 - [ ] Image: if frame 0 fails to decode and the dataset has no window, all frames fail (min/max fallback is always taken from frame 0)
+- [ ] Help/README: mention that W/L keys only work for monochrome images
+- [ ] Image: YBR_FULL and other uncompressed color formats are reported as unsupported; signed RGB/palette data not handled
+- [ ] Image: per-frame VOI LUT (`FrameVOILUTSequence` in functional groups) is not detected
+- [ ] Manual check with real PALETTE COLOR, RGB, LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 
 ## Done
 
+- [x] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note
+- [x] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
 - [x] Show the image for every node that belongs to a file (sort order 1 file and group nodes, sort order 2/3 tag header → first file);
       only the root shows no image (requested 2026-12-20)
 - [x] `App::new` uploads a 100x100 dummy image at startup

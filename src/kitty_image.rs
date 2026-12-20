@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{cursor::MoveTo, execute};
@@ -192,7 +193,8 @@ pub struct RgbImage {
     pub rgb: Vec<u8>,
 }
 
-/// Modality values (after Rescale Slope/Intercept) of one frame.
+/// Modality values (after Rescale Slope/Intercept) of one monochrome frame; for palette color images the stored
+/// pixel values and for RGB images the interleaved samples scaled to 8 bit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawFrame {
     pub width: u32,
@@ -206,6 +208,58 @@ pub struct Window {
     pub width: f64,
 }
 
+/// One channel of a palette color lookup table, already reduced to 8 bit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lut {
+    pub first_mapped: i32,
+    pub entries: Vec<u8>,
+}
+
+impl Lut {
+    /// Stored values below the first mapped value use the first entry, values beyond the table the last one
+    /// (PS3.3 C.7.6.3.1.5).
+    fn lookup(&self, value: f32) -> u8 {
+        let last = self.entries.len() as i64 - 1;
+        let index = (value as i64 - i64::from(self.first_mapped)).clamp(0, last);
+        self.entries[index as usize]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaletteLut {
+    pub red: Lut,
+    pub green: Lut,
+    pub blue: Lut,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColorModel {
+    Monochrome,
+    Palette(Arc<PaletteLut>),
+    Rgb,
+}
+
+impl ColorModel {
+    /// Window/level only applies to monochrome images.
+    pub fn is_color(&self) -> bool {
+        !matches!(self, ColorModel::Monochrome)
+    }
+}
+
+/// VOI LUT Function (0028,1056), PS3.3 C.11.2.1.2 and C.11.2.1.3.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum VoiFunction {
+    #[default]
+    Linear,
+    LinearExact,
+    Sigmoid,
+}
+
+const COLOR_WINDOW: Window = Window {
+    center: 128.0,
+    width: 256.0,
+};
+
 /// A decoded frame together with the presentation state needed to re-window it without decoding again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedImage {
@@ -214,40 +268,89 @@ pub struct DecodedImage {
     /// Window from the dataset or, if missing, from the frame's min/max.
     pub default_window: Window,
     pub invert: bool,
+    pub color: ColorModel,
+    pub voi_function: VoiFunction,
+    /// Dataset features that are ignored, e.g. a VOI LUT Sequence; the image is shown anyway.
+    pub note: Option<String>,
 }
 
 impl DecodedImage {
     /// The min/max fallback window always comes from frame 0 so it stays the same for every frame of a file.
     pub fn from_dataset_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
-        let frame = decode_frame(dataset, frame_index)?;
-        let window = match window_from_dataset(dataset) {
-            Some(window) => window,
-            None if frame_index == 0 => window_from_min_max(&frame),
-            None => window_from_min_max(&decode_frame(dataset, 0)?),
+        let color = color_model(dataset)?;
+        let frame = decode_frame_for(dataset, frame_index, &color)?;
+        if color.is_color() {
+            return Ok(Self {
+                frame,
+                window: COLOR_WINDOW,
+                default_window: COLOR_WINDOW,
+                invert: false,
+                color,
+                voi_function: VoiFunction::Linear,
+                note: None,
+            });
+        }
+
+        let mut notes = Vec::new();
+        if has_items(dataset, tags::MODALITY_LUT_SEQUENCE) {
+            notes.push("Modality LUT sequence not supported, using rescale slope/intercept".to_string());
+        }
+        if has_items(dataset, tags::VOILUT_SEQUENCE) {
+            notes.push("VOI LUT sequence not supported, using W/L".to_string());
+        }
+        let voi_function = match optional_str(dataset, tags::VOILUT_FUNCTION).as_deref() {
+            None | Some("LINEAR") => VoiFunction::Linear,
+            Some("LINEAR_EXACT") => VoiFunction::LinearExact,
+            Some("SIGMOID") => VoiFunction::Sigmoid,
+            Some(other) => {
+                notes.push(format!("VOI LUT function {other} not supported, using LINEAR"));
+                VoiFunction::Linear
+            }
+        };
+
+        let (window, voi_function) = match window_from_dataset(dataset, voi_function) {
+            Some(window) => (window, voi_function),
+            None if frame_index == 0 => (window_from_min_max(&frame), VoiFunction::Linear),
+            None => (window_from_min_max(&decode_frame(dataset, 0)?), VoiFunction::Linear),
         };
         Ok(Self {
             frame,
             window,
             default_window: window,
             invert: is_monochrome1(dataset),
+            color,
+            voi_function,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
         })
     }
 
     /// Decodes another frame of the same dataset and keeps the current and default window.
     pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
         Ok(Self {
-            frame: decode_frame(dataset, frame_index)?,
+            frame: decode_frame_for(dataset, frame_index, &self.color)?,
             window: self.window,
             default_window: self.default_window,
             invert: self.invert,
+            color: self.color.clone(),
+            voi_function: self.voi_function,
+            note: self.note.clone(),
         })
     }
 
     pub fn to_rgb(&self) -> RgbImage {
-        let rgb = apply_window(&self.frame, self.window, self.invert)
-            .into_iter()
-            .flat_map(|g| [g, g, g])
-            .collect();
+        let rgb = match &self.color {
+            ColorModel::Monochrome => apply_window(&self.frame, self.window, self.voi_function, self.invert)
+                .into_iter()
+                .flat_map(|g| [g, g, g])
+                .collect(),
+            ColorModel::Palette(lut) => self
+                .frame
+                .values
+                .iter()
+                .flat_map(|&v| [lut.red.lookup(v), lut.green.lookup(v), lut.blue.lookup(v)])
+                .collect(),
+            ColorModel::Rgb => self.frame.values.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect(),
+        };
         RgbImage {
             width: self.frame.width,
             height: self.frame.height,
@@ -268,6 +371,11 @@ fn optional_float(dataset: &InMemDicomObject, tag: Tag) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn optional_str(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
+    let value = dataset.element(tag).ok()?.to_str().ok()?;
+    Some(value.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// First value of a possibly multi-valued DS element such as Window Center.
 fn first_float(dataset: &InMemDicomObject, tag: Tag) -> Option<f64> {
     let text = dataset.element(tag).ok()?.to_str().ok()?;
@@ -279,15 +387,179 @@ pub fn number_of_frames(dataset: &InMemDicomObject) -> u32 {
 }
 
 fn is_monochrome1(dataset: &InMemDicomObject) -> bool {
+    optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION).as_deref() == Some("MONOCHROME1")
+}
+
+fn has_items(dataset: &InMemDicomObject, tag: Tag) -> bool {
     dataset
-        .element(tags::PHOTOMETRIC_INTERPRETATION)
+        .element(tag)
         .ok()
-        .and_then(|e| e.to_str().ok().map(|s| s.trim() == "MONOCHROME1"))
-        .unwrap_or(false)
+        .and_then(|e| e.items())
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn is_signed(dataset: &InMemDicomObject) -> bool {
+    optional_uint(dataset, tags::PIXEL_REPRESENTATION) == Some(1)
+}
+
+pub fn color_model(dataset: &InMemDicomObject) -> Result<ColorModel, String> {
+    let samples_per_pixel = optional_uint(dataset, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
+    let photometric = optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION);
+    match (samples_per_pixel, photometric.as_deref()) {
+        (1, Some("PALETTE COLOR")) => Ok(ColorModel::Palette(Arc::new(palette_from_dataset(dataset)?))),
+        (1, _) => Ok(ColorModel::Monochrome),
+        (3, Some("RGB")) => Ok(ColorModel::Rgb),
+        (3, other) => Err(format!(
+            "Image not supported: photometric interpretation {}",
+            other.unwrap_or("missing")
+        )),
+        (n, _) => Err(format!("Image not supported: {n} samples per pixel")),
+    }
+}
+
+fn palette_from_dataset(dataset: &InMemDicomObject) -> Result<PaletteLut, String> {
+    let signed = is_signed(dataset);
+    let channel = |descriptor: Tag, data: Tag, segmented: Tag, name: &str| -> Result<Lut, String> {
+        lut_from_dataset(dataset, [descriptor, data, segmented], name, signed)
+    };
+    Ok(PaletteLut {
+        red: channel(
+            tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+            tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            tags::SEGMENTED_RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            "Red",
+        )?,
+        green: channel(
+            tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+            tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            tags::SEGMENTED_GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            "Green",
+        )?,
+        blue: channel(
+            tags::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+            tags::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            tags::SEGMENTED_BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            "Blue",
+        )?,
+    })
+}
+
+/// Reads one palette channel (PS3.3 C.7.6.3.1.5/6): the descriptor holds the number of entries (0 means 65536),
+/// the first mapped stored value (signed like the pixels) and the bits per entry.
+fn lut_from_dataset(
+    dataset: &InMemDicomObject,
+    [descriptor_tag, data_tag, segmented_tag]: [Tag; 3],
+    name: &str,
+    signed: bool,
+) -> Result<Lut, String> {
+    let words = |tag: Tag| dataset.element(tag).ok().and_then(|e| e.value().primitive().map(u16_words));
+    let descriptor = words(descriptor_tag)
+        .filter(|d| d.len() >= 3)
+        .ok_or_else(|| format!("Image not supported: missing {name} Palette Color Lookup Table Descriptor"))?;
+    let Some(data) = dataset.element(data_tag).ok().and_then(|e| e.value().primitive()) else {
+        return Err(if dataset.element(segmented_tag).is_ok() {
+            "Image not supported: segmented palette color LUT".to_string()
+        } else {
+            format!("Image not supported: missing {name} Palette Color Lookup Table Data")
+        });
+    };
+
+    let len = if descriptor[0] == 0 { 65536 } else { usize::from(descriptor[0]) };
+    let first_mapped = if signed {
+        i32::from(descriptor[1] as i16)
+    } else {
+        i32::from(descriptor[1])
+    };
+    let entries: Vec<u8> = match descriptor[2] {
+        16 => u16_words(data).iter().take(len).map(|&w| (w >> 8) as u8).collect(),
+        8 => {
+            let bytes: Vec<u8> = match data {
+                PrimitiveValue::U8(b) => b.to_vec(),
+                other => u16_words(other).iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            // Some writers store one 8-bit entry per 16-bit word instead of packing two per word.
+            if bytes.len() >= 2 * len {
+                bytes.iter().step_by(2).take(len).copied().collect()
+            } else {
+                bytes.into_iter().take(len).collect()
+            }
+        }
+        bits => return Err(format!("Image not supported: palette color LUT with {bits} bits per entry")),
+    };
+    if entries.len() < len {
+        return Err(format!("Image not supported: {name} palette color LUT data too short"));
+    }
+    Ok(Lut { first_mapped, entries })
+}
+
+/// Values as 16-bit words; US/SS descriptors may also arrive as raw little endian bytes (e.g. VR UN).
+fn u16_words(value: &PrimitiveValue) -> Vec<u16> {
+    match value {
+        PrimitiveValue::U16(v) => v.to_vec(),
+        PrimitiveValue::I16(v) => v.iter().map(|&v| v as u16).collect(),
+        PrimitiveValue::U8(b) => b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect(),
+        other => other
+            .to_multi_int::<i64>()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v as u16)
+            .collect(),
+    }
+}
+
+struct StoredFrame {
+    width: u32,
+    height: u32,
+    samples_per_pixel: u32,
+    bits_stored: u32,
+    /// Interleaved samples, sign-extended if PixelRepresentation is 1.
+    values: Vec<i32>,
+}
+
+fn decode_frame_for(dataset: &InMemDicomObject, frame_index: u32, color: &ColorModel) -> Result<RawFrame, String> {
+    if !color.is_color() {
+        return decode_frame(dataset, frame_index);
+    }
+    let stored = decode_stored_frame(dataset, frame_index)?;
+    let values = match color {
+        ColorModel::Rgb => {
+            let max = f64::from((1u32 << stored.bits_stored) - 1);
+            stored
+                .values
+                .iter()
+                .map(|&v| (f64::from(v.max(0)) * 255.0 / max).round() as f32)
+                .collect()
+        }
+        _ => stored.values.iter().map(|&v| v as f32).collect(),
+    };
+    Ok(RawFrame {
+        width: stored.width,
+        height: stored.height,
+        values,
+    })
 }
 
 /// Decodes one frame of uncompressed monochrome pixel data into modality values.
 pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawFrame, String> {
+    let stored = decode_stored_frame(dataset, frame_index)?;
+    if stored.samples_per_pixel != 1 {
+        return Err(format!("Image not supported: {} samples per pixel", stored.samples_per_pixel));
+    }
+    let slope = optional_float(dataset, tags::RESCALE_SLOPE).unwrap_or(1.0);
+    let intercept = optional_float(dataset, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
+    let values = stored
+        .values
+        .into_iter()
+        .map(|v| (f64::from(v) * slope + intercept) as f32)
+        .collect();
+    Ok(RawFrame {
+        width: stored.width,
+        height: stored.height,
+        values,
+    })
+}
+
+fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<StoredFrame, String> {
     let uint_attr = |tag: Tag, name: &str| -> Result<u32, String> {
         optional_uint(dataset, tag).ok_or_else(|| format!("Image not supported: missing {name}"))
     };
@@ -303,7 +575,7 @@ pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawF
     let height = uint_attr(tags::ROWS, "Rows")?;
     let bits_allocated = uint_attr(tags::BITS_ALLOCATED, "BitsAllocated")?;
     let samples_per_pixel = optional_uint(dataset, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
-    if samples_per_pixel != 1 {
+    if samples_per_pixel != 1 && samples_per_pixel != 3 {
         return Err(format!("Image not supported: {samples_per_pixel} samples per pixel"));
     }
     if width == 0 || height == 0 {
@@ -330,12 +602,18 @@ pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawF
         return Err(format!("Image not supported: frame {} of {frames} requested", frame_index + 1));
     }
 
-    let frame_len = width as usize * height as usize;
+    let pixel_count = width as usize * height as usize;
+    let frame_len = pixel_count * samples_per_pixel as usize;
     let start = frame_index as usize * frame_len;
     let end = start + frame_len;
     if available < end {
         return Err(if frame_index == 0 {
-            format!("Image not supported: {available} pixels found, {width}x{height} expected")
+            let samples = if samples_per_pixel == 1 {
+                String::new()
+            } else {
+                format!("x{samples_per_pixel}")
+            };
+            format!("Image not supported: {available} pixels found, {width}x{height}{samples} expected")
         } else {
             format!(
                 "Image not supported: {available} pixels found, {end} needed for frame {}",
@@ -344,7 +622,7 @@ pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawF
         });
     }
 
-    let raw: Vec<u16> = match pixels {
+    let mut raw: Vec<u16> = match pixels {
         PrimitiveValue::U16(v) if bits_allocated == 16 => v[start..end].to_vec(),
         PrimitiveValue::U8(b) if bits_allocated == 16 => b[start * 2..end * 2]
             .as_chunks::<2>()
@@ -363,15 +641,19 @@ pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawF
         _ => return Err("Image not supported: unexpected pixel data type".to_string()),
     };
 
-    let signed = optional_uint(dataset, tags::PIXEL_REPRESENTATION) == Some(1);
-    let slope = optional_float(dataset, tags::RESCALE_SLOPE).unwrap_or(1.0);
-    let intercept = optional_float(dataset, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
-    let values = raw
-        .into_iter()
-        .map(|r| (f64::from(stored_value(r, bits_stored, high_bit, signed)) * slope + intercept) as f32)
-        .collect();
+    if samples_per_pixel == 3 && optional_uint(dataset, tags::PLANAR_CONFIGURATION) == Some(1) {
+        raw = (0..frame_len).map(|i| raw[(i % 3) * pixel_count + i / 3]).collect();
+    }
 
-    Ok(RawFrame { width, height, values })
+    let signed = is_signed(dataset);
+    let values = raw.into_iter().map(|r| stored_value(r, bits_stored, high_bit, signed)).collect();
+    Ok(StoredFrame {
+        width,
+        height,
+        samples_per_pixel,
+        bits_stored,
+        values,
+    })
 }
 
 /// Extracts the stored bits ending at HighBit and sign-extends them (PS3.5 8.1.1).
@@ -385,12 +667,15 @@ fn stored_value(raw: u16, bits_stored: u32, high_bit: u32, signed: bool) -> i32 
     }
 }
 
-/// VOI LUT Sequence, Modality LUT Sequence and VOI LUT Functions other than LINEAR are not supported;
-/// those images fall back to Rescale Slope/Intercept and the linear window.
-pub fn window_from_dataset(dataset: &InMemDicomObject) -> Option<Window> {
+/// LINEAR requires a width of at least 1, LINEAR_EXACT and SIGMOID a positive width (PS3.3 C.11.2.1.2).
+pub fn window_from_dataset(dataset: &InMemDicomObject, function: VoiFunction) -> Option<Window> {
     let center = first_float(dataset, tags::WINDOW_CENTER)?;
     let width = first_float(dataset, tags::WINDOW_WIDTH)?;
-    (width >= 1.0).then_some(Window { center, width })
+    let valid = match function {
+        VoiFunction::Linear => width >= 1.0,
+        VoiFunction::LinearExact | VoiFunction::Sigmoid => width > 0.0,
+    };
+    valid.then_some(Window { center, width })
 }
 
 /// Window that maps the frame's minimum to black and its maximum to white.
@@ -412,24 +697,47 @@ pub fn window_from_min_max(frame: &RawFrame) -> Window {
     }
 }
 
-/// Linear VOI function from PS3.3 C.11.2.1.2.1 mapped to 8-bit gray.
-pub fn apply_window(frame: &RawFrame, window: Window, invert: bool) -> Vec<u8> {
-    let width = window.width.max(1.0);
-    let center = window.center - 0.5;
-    let lower = center - (width - 1.0) / 2.0;
-    let upper = center + (width - 1.0) / 2.0;
+/// VOI functions from PS3.3 C.11.2.1.2.1 (LINEAR), C.11.2.1.3.2 (LINEAR_EXACT) and C.11.2.1.3.1 (SIGMOID)
+/// mapped to 8-bit gray.
+pub fn apply_window(frame: &RawFrame, window: Window, function: VoiFunction, invert: bool) -> Vec<u8> {
+    let map: Box<dyn Fn(f64) -> f64> = match function {
+        VoiFunction::Linear => {
+            let width = window.width.max(1.0);
+            let center = window.center - 0.5;
+            let lower = center - (width - 1.0) / 2.0;
+            let upper = center + (width - 1.0) / 2.0;
+            Box::new(move |x| {
+                if x <= lower {
+                    0.0
+                } else if x > upper {
+                    1.0
+                } else {
+                    (x - center) / (width - 1.0) + 0.5
+                }
+            })
+        }
+        VoiFunction::LinearExact => {
+            let (center, width) = (window.center, window.width.max(f64::EPSILON));
+            Box::new(move |x| {
+                if x <= center - width / 2.0 {
+                    0.0
+                } else if x > center + width / 2.0 {
+                    1.0
+                } else {
+                    (x - center) / width + 0.5
+                }
+            })
+        }
+        VoiFunction::Sigmoid => {
+            let (center, width) = (window.center, window.width.max(f64::EPSILON));
+            Box::new(move |x| 1.0 / (1.0 + (-4.0 * (x - center) / width).exp()))
+        }
+    };
     frame
         .values
         .iter()
         .map(|&v| {
-            let x = f64::from(v);
-            let y = if x <= lower {
-                0.0
-            } else if x > upper {
-                255.0
-            } else {
-                ((x - center) / (width - 1.0) + 0.5) * 255.0
-            };
+            let y = map(f64::from(v)) * 255.0;
             let gray = y.round().clamp(0.0, 255.0) as u8;
             if invert { 255 - gray } else { gray }
         })
@@ -439,7 +747,10 @@ pub fn apply_window(frame: &RawFrame, window: Window, invert: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dicom_core::{DataElement, VR, value::PixelFragmentSequence};
+    use dicom_core::{
+        DataElement, VR,
+        value::{DataSetSequence, PixelFragmentSequence},
+    };
 
     fn dataset(
         rows: Option<u16>,
@@ -569,12 +880,214 @@ mod tests {
 
     #[test]
     fn unsupported_samples_per_pixel() {
-        let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0, 0, 0]));
-        obj.put(DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(3u16)));
+        let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0, 0]));
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, 2);
         assert_eq!(
             rgb_image_from_dataset(&obj),
-            Err("Image not supported: 3 samples per pixel".to_string())
+            Err("Image not supported: 2 samples per pixel".to_string())
         );
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, 3);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: photometric interpretation missing".to_string())
+        );
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "YBR_FULL");
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: photometric interpretation YBR_FULL".to_string())
+        );
+    }
+
+    fn rgb_dataset(rows: u16, columns: u16, planar_configuration: u16, pixels: &[u8]) -> InMemDicomObject {
+        let mut obj = dataset(Some(rows), Some(columns), 8, u8_pixels(pixels));
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, 3);
+        put_us(&mut obj, tags::PLANAR_CONFIGURATION, planar_configuration);
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "RGB");
+        obj
+    }
+
+    #[test]
+    fn rgb_interleaved() {
+        let obj = rgb_dataset(1, 2, 0, &[255, 0, 10, 1, 2, 3]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.color, ColorModel::Rgb);
+        assert_eq!(image.to_rgb().rgb, vec![255, 0, 10, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rgb_planar() {
+        let obj = rgb_dataset(1, 2, 1, &[255, 1, 0, 2, 10, 3]);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![255, 0, 10, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rgb_ignores_window() {
+        let mut obj = rgb_dataset(1, 1, 0, &[200, 100, 50]);
+        put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "10");
+        put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "2");
+        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        image.window = Window { center: 0.0, width: 1.0 };
+        assert_eq!(image.to_rgb().rgb, vec![200, 100, 50]);
+    }
+
+    #[test]
+    fn rgb_multi_frame_and_truncated() {
+        let mut obj = rgb_dataset(1, 1, 0, &[1, 2, 3, 4, 5, 6]);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.with_frame(&obj, 1).unwrap().to_rgb().rgb, vec![4, 5, 6]);
+
+        let obj = rgb_dataset(1, 2, 0, &[1, 2, 3, 4]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: 4 pixels found, 2x1x3 expected".to_string())
+        );
+    }
+
+    fn put_palette(obj: &mut InMemDicomObject, descriptor: [u16; 3], data: [PrimitiveValue; 3]) {
+        put_str(obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "PALETTE COLOR");
+        let descriptors = [
+            tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+            tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+            tags::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
+        ];
+        let data_tags = [
+            tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            tags::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+        ];
+        for ((descriptor_tag, data_tag), data) in descriptors.into_iter().zip(data_tags).zip(data) {
+            obj.put(DataElement::new(descriptor_tag, VR::US, PrimitiveValue::U16(descriptor[..].into())));
+            obj.put(DataElement::new(data_tag, VR::OW, data));
+        }
+    }
+
+    fn words(values: &[u16]) -> PrimitiveValue {
+        PrimitiveValue::U16(values.into())
+    }
+
+    #[test]
+    fn palette_16_bit_entries() {
+        let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[0, 1, 2]));
+        put_palette(
+            &mut obj,
+            [3, 0, 16],
+            [
+                words(&[0x0000, 0xFFFF, 0x8080]),
+                words(&[0x1234, 0x0000, 0x4000]),
+                words(&[0xFF00, 0x00FF, 0x2000]),
+            ],
+        );
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(image.color.is_color());
+        assert_eq!(image.to_rgb().rgb, vec![0x00, 0x12, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x40, 0x20]);
+    }
+
+    #[test]
+    fn palette_8_bit_entries_packed_and_one_per_word() {
+        let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[0, 1, 2]));
+        let packed = || PrimitiveValue::U8(vec![10, 20, 30, 0].into());
+        put_palette(&mut obj, [3, 0, 8], [packed(), packed(), words(&[0x1428, 0x003C])]);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![10, 10, 40, 20, 20, 20, 30, 30, 60]);
+
+        put_palette(&mut obj, [3, 0, 8], [words(&[10, 20, 30]), words(&[1, 2, 3]), words(&[7, 8, 9])]);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![10, 1, 7, 20, 2, 8, 30, 3, 9]);
+    }
+
+    #[test]
+    fn palette_first_mapped_value_and_clamping() {
+        let mut obj = dataset(Some(1), Some(5), 16, u16_pixels(&[0, 100, 101, 102, 4000]));
+        let lut = || words(&[0x0100, 0x0200, 0x0300]);
+        put_palette(&mut obj, [3, 100, 16], [lut(), lut(), lut()]);
+        let gray = |g: u8| [g, g, g];
+        let expected: Vec<u8> = [1, 1, 2, 3, 3].into_iter().flat_map(gray).collect();
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, expected);
+    }
+
+    #[test]
+    fn palette_signed_first_mapped_value() {
+        let mut obj = dataset(Some(1), Some(3), 16, u16_pixels(&[0xFFFE, 0xFFFF, 0x0005]));
+        put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
+        let lut = || words(&[0x0A00, 0x1400]);
+        put_palette(&mut obj, [2, (-1i16) as u16, 16], [lut(), lut(), lut()]);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![10, 10, 10, 10, 10, 10, 20, 20, 20]);
+    }
+
+    #[test]
+    fn palette_with_zero_entries_has_65536_entries() {
+        let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 0xFFFF]));
+        let lut: Vec<u16> = (0..=0xFFFFu16).collect();
+        put_palette(&mut obj, [0, 0, 16], [words(&lut), words(&lut), words(&lut)]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let ColorModel::Palette(palette) = &image.color else {
+            panic!("palette expected")
+        };
+        assert_eq!(palette.red.entries.len(), 65536);
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
+
+        put_palette(&mut obj, [0, 0, 16], [words(&lut[..1000]), words(&lut), words(&lut)]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: Red palette color LUT data too short".to_string())
+        );
+    }
+
+    #[test]
+    fn palette_errors() {
+        let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0]));
+        let lut = || words(&[0, 0]);
+        put_palette(&mut obj, [2, 0, 12], [lut(), lut(), lut()]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: palette color LUT with 12 bits per entry".to_string())
+        );
+
+        put_palette(&mut obj, [2, 0, 16], [lut(), lut(), lut()]);
+        obj.remove_element(tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: missing Green Palette Color Lookup Table Descriptor".to_string())
+        );
+    }
+
+    #[test]
+    fn segmented_palette_is_not_supported() {
+        let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0]));
+        let lut = || words(&[0, 0]);
+        put_palette(&mut obj, [2, 0, 16], [lut(), lut(), lut()]);
+        for (data, segmented) in [
+            (
+                tags::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+                tags::SEGMENTED_RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            ),
+            (
+                tags::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+                tags::SEGMENTED_GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            ),
+            (
+                tags::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+                tags::SEGMENTED_BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            ),
+        ] {
+            obj.remove_element(data);
+            obj.put(DataElement::new(segmented, VR::OW, words(&[0, 2, 0, 0xFFFF])));
+        }
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: segmented palette color LUT".to_string())
+        );
+    }
+
+    #[test]
+    fn palette_is_kept_across_frames() {
+        let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0, 1]));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let lut = || words(&[0x0100, 0x0200]);
+        put_palette(&mut obj, [2, 0, 16], [lut(), lut(), lut()]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let next = image.with_frame(&obj, 1).unwrap();
+        assert_eq!(next.color, image.color);
+        assert_eq!(next.to_rgb().rgb, vec![2, 2, 2]);
     }
     #[test]
     fn bits_stored_masks_garbage_upper_bits() {
@@ -690,7 +1203,7 @@ mod tests {
         put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "40\\400");
         put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "350\\2000");
         assert_eq!(
-            window_from_dataset(&obj),
+            window_from_dataset(&obj, VoiFunction::Linear),
             Some(Window {
                 center: 40.0,
                 width: 350.0
@@ -703,7 +1216,7 @@ mod tests {
             PrimitiveValue::Strs(["-600".to_string(), "40".to_string()].into()),
         ));
         assert_eq!(
-            window_from_dataset(&obj),
+            window_from_dataset(&obj, VoiFunction::Linear),
             Some(Window {
                 center: -600.0,
                 width: 350.0
@@ -714,7 +1227,7 @@ mod tests {
     #[test]
     fn missing_window_falls_back_to_min_max() {
         let obj = dataset(Some(1), Some(3), 16, u16_pixels(&[100, 300, 200]));
-        assert_eq!(window_from_dataset(&obj), None);
+        assert_eq!(window_from_dataset(&obj, VoiFunction::Linear), None);
         let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
         assert_eq!(
             image.window,
@@ -723,7 +1236,10 @@ mod tests {
                 width: 201.0
             }
         );
-        assert_eq!(apply_window(&image.frame, image.window, false), vec![0, 255, 128]);
+        assert_eq!(
+            apply_window(&image.frame, image.window, VoiFunction::Linear, false),
+            vec![0, 255, 128]
+        );
     }
 
     #[test]
@@ -731,7 +1247,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
         put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "15");
         put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "0");
-        assert_eq!(window_from_dataset(&obj), None);
+        assert_eq!(window_from_dataset(&obj, VoiFunction::Linear), None);
         assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![0, 0, 0, 255, 255, 255]);
     }
 
@@ -739,7 +1255,10 @@ mod tests {
     fn min_max_window_of_constant_frame() {
         let window = window_from_min_max(&frame(&[7.0, 7.0]));
         assert_eq!(window, Window { center: 7.5, width: 1.0 });
-        assert_eq!(apply_window(&frame(&[6.0, 7.0, 8.0]), window, false), vec![0, 0, 255]);
+        assert_eq!(
+            apply_window(&frame(&[6.0, 7.0, 8.0]), window, VoiFunction::Linear, false),
+            vec![0, 0, 255]
+        );
     }
 
     #[test]
@@ -749,13 +1268,116 @@ mod tests {
             width: 400.0,
         };
         let values = frame(&[-1000.0, -160.5, -159.5, 39.5, 239.0, 239.5, 3000.0]);
-        assert_eq!(apply_window(&values, window, false), vec![0, 0, 0, 128, 255, 255, 255]);
+        assert_eq!(
+            apply_window(&values, window, VoiFunction::Linear, false),
+            vec![0, 0, 0, 128, 255, 255, 255]
+        );
     }
 
     #[test]
     fn apply_window_with_width_one_is_a_threshold() {
         let window = Window { center: 10.0, width: 1.0 };
-        assert_eq!(apply_window(&frame(&[9.0, 9.5, 9.6, 11.0]), window, false), vec![0, 0, 255, 255]);
+        assert_eq!(
+            apply_window(&frame(&[9.0, 9.5, 9.6, 11.0]), window, VoiFunction::Linear, false),
+            vec![0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn linear_exact_window() {
+        let window = Window { center: 10.0, width: 4.0 };
+        let values = frame(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 12.5]);
+        assert_eq!(
+            apply_window(&values, window, VoiFunction::LinearExact, false),
+            vec![0, 0, 64, 128, 191, 255, 255]
+        );
+        let narrow = Window { center: 10.0, width: 0.5 };
+        assert_eq!(
+            apply_window(&frame(&[9.75, 10.0, 10.25]), narrow, VoiFunction::LinearExact, false),
+            vec![0, 128, 255]
+        );
+    }
+
+    #[test]
+    fn sigmoid_window() {
+        let window = Window { center: 0.0, width: 4.0 };
+        let values = frame(&[-1000.0, -1.0, 0.0, 1.0, 1000.0]);
+        // 255 / (1 + e^-1) = 186.4
+        assert_eq!(
+            apply_window(&values, window, VoiFunction::Sigmoid, false),
+            vec![0, 69, 128, 186, 255]
+        );
+    }
+
+    #[test]
+    fn voi_lut_function_from_dataset() {
+        let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[8, 10, 12]));
+        put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "10");
+        put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "0.5");
+        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().voi_function, VoiFunction::Linear);
+
+        put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "LINEAR_EXACT");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(
+            (image.voi_function, image.window.width, image.note.clone()),
+            (VoiFunction::LinearExact, 0.5, None)
+        );
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 128, 128, 128, 255, 255, 255]);
+        let next = image.with_frame(&obj, 0).unwrap();
+        assert_eq!(next.voi_function, VoiFunction::LinearExact);
+
+        put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "SIGMOID ");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!((image.voi_function, image.note), (VoiFunction::Sigmoid, None));
+
+        put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "CUSTOM");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.voi_function, VoiFunction::Linear);
+        assert_eq!(image.note.as_deref(), Some("VOI LUT function CUSTOM not supported, using LINEAR"));
+    }
+
+    #[test]
+    fn voi_lut_function_without_window_uses_linear_min_max() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
+        put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "SIGMOID");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.voi_function, VoiFunction::Linear);
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
+    }
+
+    fn put_sequence(obj: &mut InMemDicomObject, tag: Tag) {
+        let item = InMemDicomObject::from_element_iter([DataElement::new(
+            tags::LUT_DESCRIPTOR,
+            VR::US,
+            PrimitiveValue::U16([2, 0, 8][..].into()),
+        )]);
+        obj.put(DataElement::new(tag, VR::SQ, DataSetSequence::from(vec![item])));
+    }
+
+    #[test]
+    fn lut_sequences_add_a_note() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
+        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+
+        put_sequence(&mut obj, tags::VOILUT_SEQUENCE);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.note.as_deref(), Some("VOI LUT sequence not supported, using W/L"));
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
+        assert_eq!(image.with_frame(&obj, 0).unwrap().note, image.note);
+
+        put_sequence(&mut obj, tags::MODALITY_LUT_SEQUENCE);
+        assert_eq!(
+            DecodedImage::from_dataset_frame(&obj, 0).unwrap().note.as_deref(),
+            Some("Modality LUT sequence not supported, using rescale slope/intercept; VOI LUT sequence not supported, using W/L")
+        );
+
+        obj.put(DataElement::new(
+            tags::VOILUT_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::<InMemDicomObject>::empty(),
+        ));
+        obj.remove_element(tags::MODALITY_LUT_SEQUENCE);
+        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
     }
 
     #[test]
