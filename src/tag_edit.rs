@@ -76,12 +76,17 @@ impl TagEdit {
             KeyCode::Enter => self.handle_enter(key_event),
             // tui-textarea inserts a newline for these, so they must not bypass the Enter handling.
             KeyCode::Char('\n' | '\r') => self.handle_enter(KeyEvent::new(KeyCode::Enter, key_event.modifiers)),
-            KeyCode::Char('m') if key_event.modifiers == KeyModifiers::CONTROL => {
+            KeyCode::Char('m') if is_ctrl_shortcut(key_event.modifiers) => {
                 self.handle_enter(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             }
             KeyCode::Tab if self.edit_mode != EditMode::Multiline => State::Editing,
-            KeyCode::Char(c) => {
-                if accepts_char(&self.edit_mode, &self.text_area, c) {
+            // tui-textarea pastes its kill buffer on Ctrl+Y, which must pass the same filter as pasted text.
+            KeyCode::Char('y') if is_ctrl_shortcut(key_event.modifiers) && self.edit_mode != EditMode::Multiline => {
+                self.handle_paste(&self.text_area.yank_text());
+                State::Editing
+            }
+            KeyCode::Char(c) if !key_event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                if self.accepts_typed_char(c) {
                     self.text_area.input(Input::from(key_event));
                     self.error_msg = None;
                 }
@@ -123,6 +128,16 @@ impl TagEdit {
         }
         self.text_area.insert_str(text);
         self.error_msg = None;
+    }
+
+    /// Checks `c` against the text that remains once a selection has been replaced by it.
+    fn accepts_typed_char(&self, c: char) -> bool {
+        if !self.text_area.is_selecting() {
+            return accepts_char(&self.edit_mode, &self.text_area, c);
+        }
+        let mut preview = self.text_area.clone();
+        preview.cut();
+        accepts_char(&self.edit_mode, &preview, c)
     }
 
     /// Alt+Enter in multiline mode confirms and plain Enter inserts a newline; in all other modes Enter confirms.
@@ -250,6 +265,11 @@ impl TagEdit {
             EditMode::AttributeTag => "(tag as (gggg,eeee), gggg,eeee or ggggeeee in hex; \\ separates values)".to_string(),
         }
     }
+}
+
+/// Matches how tui-textarea detects Ctrl shortcuts: Shift is ignored, Alt selects a different shortcut.
+fn is_ctrl_shortcut(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT)
 }
 
 /// Returns `true` for VRs whose raw bytes are not meaningful to a human editor.
@@ -895,6 +915,39 @@ mod tests {
         assert_eq!(edit.text_area.lines(), ["-9"]);
     }
 
+    fn select_last_chars(edit: &mut TagEdit, count: usize) {
+        edit.text_area.move_cursor(tui_textarea::CursorMove::End);
+        edit.text_area.start_selection();
+        for _ in 0..count {
+            edit.text_area.move_cursor(tui_textarea::CursorMove::Back);
+        }
+    }
+
+    #[test]
+    fn test_typing_replaces_selection_before_filtering() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "1\\-5");
+        select_last_chars(&mut edit, 2);
+        type_text(&mut edit, "-7");
+        assert_eq!(edit.text_area.lines(), ["1\\-7"]);
+
+        let mut edit = edit_with_text(tags::SELECTOR_FD_VALUE, VR::FD, "");
+        type_text(&mut edit, "1.5");
+        select_last_chars(&mut edit, 2);
+        type_text(&mut edit, ".25");
+        assert_eq!(edit.text_area.lines(), ["1.25"]);
+    }
+
+    #[test]
+    fn test_typing_over_selection_still_filters_remaining_text() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "-12");
+        select_last_chars(&mut edit, 1);
+        type_text(&mut edit, "-");
+        assert_eq!(edit.text_area.lines(), ["-12"]);
+        assert!(edit.text_area.is_selecting());
+    }
+
     #[test]
     fn test_paste_multiple_lines_into_single_line_mode_is_rejected() {
         let mut edit = edit_with_text(tags::STUDY_DESCRIPTION, VR::LO, "ABC");
@@ -964,6 +1017,92 @@ mod tests {
             edit.handle_key_event(key(KeyCode::Tab));
             assert_eq!(edit.text_area.lines(), [""], "{vr}");
         }
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn alt(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn test_ctrl_and_alt_shortcuts_work_in_filtered_modes() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "12\\34");
+        edit.handle_key_event(ctrl('a'));
+        assert_eq!(edit.text_area.cursor(), (0, 0));
+        type_text(&mut edit, "-");
+        edit.handle_key_event(ctrl('e'));
+        assert_eq!(edit.text_area.cursor(), (0, 6));
+        edit.handle_key_event(ctrl('h'));
+        assert_eq!(edit.text_area.lines(), ["-12\\3"]);
+        edit.handle_key_event(ctrl('u'));
+        assert_eq!(edit.text_area.lines(), ["-12\\34"]);
+        edit.handle_key_event(alt('b'));
+        assert_eq!(edit.text_area.cursor(), (0, 4));
+        edit.handle_key_event(ctrl('k'));
+        assert_eq!(edit.text_area.lines(), ["-12\\"]);
+
+        let mut edit = edit_with_text(tags::SELECTOR_AT_VALUE, VR::AT, "");
+        type_text(&mut edit, "0008,0020");
+        edit.handle_key_event(ctrl('w'));
+        assert_eq!(edit.text_area.lines(), ["0008,"]);
+        edit.handle_key_event(ctrl('a'));
+        edit.handle_key_event(ctrl('d'));
+        assert_eq!(edit.text_area.lines(), ["008,"]);
+    }
+
+    #[test]
+    fn test_modifier_chars_are_not_inserted_in_filtered_modes() {
+        let mut edit = edit_with_text(tags::ROWS, VR::US, "");
+        type_text(&mut edit, "12");
+        for event in [
+            ctrl('z'),
+            alt('x'),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+        ] {
+            edit.handle_key_event(event);
+        }
+        assert_eq!(edit.text_area.lines(), ["12"]);
+    }
+
+    #[test]
+    fn test_yank_in_filtered_mode_is_filtered_like_paste() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "-12");
+        edit.handle_key_event(ctrl('a'));
+        edit.handle_key_event(ctrl('k'));
+        assert_eq!(edit.text_area.lines(), [""]);
+        type_text(&mut edit, "5");
+        edit.handle_key_event(ctrl('y'));
+        assert_eq!(edit.text_area.lines(), ["5"]);
+        assert!(edit.error_msg.is_some());
+
+        type_text(&mut edit, "\\");
+        edit.handle_key_event(ctrl('y'));
+        assert_eq!(edit.text_area.lines(), ["5\\-12"]);
+        assert_eq!(edit.error_msg, None);
+    }
+
+    #[test]
+    fn test_ctrl_shift_m_confirms_in_single_line_mode() {
+        let mut edit = edit_with_text(tags::STUDY_DESCRIPTION, VR::LO, "");
+        type_text(&mut edit, "AB");
+        let state = edit.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert_eq!(updated_value(state), "AB");
+    }
+
+    #[test]
+    fn test_yank_in_multiline_mode_keeps_line_breaks() {
+        let mut edit = edit_with_text(tags::IMAGE_COMMENTS, VR::LT, "");
+        edit.handle_paste("a\nb");
+        edit.text_area.select_all();
+        edit.text_area.cut();
+        edit.handle_key_event(ctrl('y'));
+        edit.handle_key_event(ctrl('y'));
+        assert_eq!(edit.text_area.lines(), ["a", "ba", "b"]);
     }
 
     fn write_and_read_back(test_name: &str, elements: Vec<TagElement>) -> dicom_object::DefaultDicomObject {
