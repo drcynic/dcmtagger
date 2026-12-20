@@ -35,6 +35,14 @@ pub fn selection() -> Style {
     Style::default().bg(SURFACE)
 }
 
+pub fn visual_selection() -> Style {
+    Style::default().bg(Color::Rgb(72, 58, 52))
+}
+
+pub fn visual_selection_cursor() -> Style {
+    Style::default().bg(Color::Rgb(104, 82, 70))
+}
+
 pub fn chip<'a>(text: impl Into<String>) -> Span<'a> {
     Span::styled(
         format!(" {} ", text.into()),

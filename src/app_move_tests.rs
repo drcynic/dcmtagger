@@ -359,3 +359,174 @@ fn keep_selection_row_scrolls_the_selection_to_the_row() {
     app.keep_selection_row(0);
     assert_eq!(app.tree_widget.visible_start_id, app.tree_widget.selected_id);
 }
+
+fn press_char(app: &mut App, c: char) {
+    press(app, KeyCode::Char(c));
+}
+
+fn visual_texts(app: &App) -> Vec<String> {
+    let mut texts: Vec<String> = app.visual.nodes.iter().map(|&id| app.tree_widget.nodes[id].text.clone()).collect();
+    texts.sort();
+    texts
+}
+
+fn open_node(app: &mut App, part: &str) {
+    select(app, part);
+    let id = app.tree_widget.selected_id;
+    app.tree_widget.set_open(id, true);
+}
+
+#[test]
+fn v_toggles_the_selected_node() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'v');
+    select(&mut app, "Series 1.1.2");
+    press_char(&mut app, 'v');
+    assert_eq!(visual_texts(&app), ["Series 1.1.1 (2 files)", "Series 1.1.2 (1 file)"]);
+    assert!(status_text(&app).contains("2 selected"), "{}", status_text(&app));
+    press_char(&mut app, 'v');
+    assert_eq!(visual_texts(&app), ["Series 1.1.1 (2 files)"]);
+}
+
+#[test]
+fn v_is_refused_inside_a_file_and_in_tag_order() {
+    let mut app = app();
+    open_node(&mut app, "a1");
+    press_char(&mut app, 'j');
+    press_char(&mut app, 'v');
+    assert!(app.visual.nodes.is_empty());
+    assert!(status_text(&app).contains("not nodes inside a file"), "{}", status_text(&app));
+
+    press_char(&mut app, '2');
+    press_char(&mut app, 'v');
+    assert!(app.visual.nodes.is_empty());
+    assert_eq!(status_text(&app), "moving currently only possible in sort orders '1' and '4'");
+}
+
+#[test]
+fn block_selection_with_j_adds_the_range() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'V');
+    for _ in 0..3 {
+        press_char(&mut app, 'j');
+    }
+    assert!(app.visual.nodes.is_empty(), "only added by the second V");
+    press_char(&mut app, 'V');
+    assert!(app.visual.block_anchor.is_none());
+    assert_eq!(visual_texts(&app), ["Series 1.1.1 (2 files)", "Series 1.1.2 (1 file)", "a1", "a2"]);
+}
+
+#[test]
+fn block_selection_backward_skips_nodes_inside_an_open_file() {
+    let mut app = app();
+    open_node(&mut app, "a2");
+    select(&mut app, "Series 1.1.2");
+    press_char(&mut app, 'V');
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'V');
+    assert_eq!(visual_texts(&app), ["Series 1.1.1 (2 files)", "Series 1.1.2 (1 file)", "a1", "a2"]);
+}
+
+#[test]
+fn x_marks_the_union_of_the_selection_and_p_moves_it() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'v');
+    select(&mut app, "a1");
+    press_char(&mut app, 'v');
+    select(&mut app, "Series 1.1.2");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'x');
+    let mark = app.move_mark.as_ref().unwrap();
+    assert_eq!(mark.files, ["a1", "a2", "b1"]);
+    assert_eq!(mark.label, "3 nodes");
+    assert!(!app.visual.is_active());
+
+    select(&mut app, "Roe^Jane");
+    press_char(&mut app, 'p');
+    press_char(&mut app, 'p');
+    for file in ["a1", "a2", "b1"] {
+        assert_eq!(value(&app, file, tags::PATIENT_ID).as_deref(), Some("2"));
+        assert_eq!(value(&app, file, tags::STUDY_INSTANCE_UID).as_deref(), Some("2.1"));
+    }
+    assert_eq!(value(&app, "b1", tags::SERIES_INSTANCE_UID).as_deref(), Some("1.1.2"));
+    assert_matches_fresh_build(&app, "after moving a selection");
+}
+
+#[test]
+fn x_with_an_active_block_adds_it_first() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.2");
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'x');
+    let mark = app.move_mark.as_ref().unwrap();
+    assert_eq!(mark.files, ["b1"]);
+    assert_eq!(mark.label, "Series 1.1.2 (1 file)");
+    assert!(!app.visual.is_active());
+}
+
+#[test]
+fn esc_clears_block_then_selection_then_mark() {
+    let mut app = app();
+    select(&mut app, "Roe^Jane");
+    press_char(&mut app, 'x');
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'V');
+    press(&mut app, KeyCode::Esc);
+    assert!(app.visual.block_anchor.is_none());
+    assert_eq!(app.visual.nodes.len(), 1);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.visual.nodes.is_empty());
+    assert!(app.move_mark.is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.move_mark.is_none());
+}
+
+#[test]
+fn sort_switch_clears_the_selection() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'V');
+    press_char(&mut app, '1');
+    assert!(!app.visual.is_active());
+    press_char(&mut app, 'v');
+    press_char(&mut app, '4');
+    assert!(!app.visual.is_active());
+}
+
+#[test]
+fn selected_rows_are_highlighted_and_the_title_shows_the_count() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'j');
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'j');
+    assert!(title_text(&mut app).contains(" V · 1 selected "), "{}", title_text(&mut app));
+    assert!(footer_text(&mut app).contains("V add block"), "{}", footer_text(&mut app));
+
+    let area = Rect::new(0, 0, 120, 12);
+    let mut buf = Buffer::empty(area);
+    app.render(area, &mut buf);
+    let row_of = |text: &str| {
+        (0..area.height)
+            .find(|&y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().contains(text))
+            .unwrap()
+    };
+    let bg = |y: u16| buf[(area.width / 3, y)].bg;
+    assert_eq!(bg(row_of("Series 1.1.1")), theme::visual_selection().bg.unwrap());
+    assert_eq!(bg(row_of("▸ a1")), theme::visual_selection().bg.unwrap(), "block anchor");
+    assert_eq!(
+        bg(row_of("▸ a2")),
+        theme::visual_selection_cursor().bg.unwrap(),
+        "cursor in the block"
+    );
+    assert_ne!(bg(row_of("Series 1.1.2")), theme::visual_selection().bg.unwrap());
+
+    press_char(&mut app, 'V');
+    assert!(title_text(&mut app).contains(" 3 selected "), "{}", title_text(&mut app));
+}

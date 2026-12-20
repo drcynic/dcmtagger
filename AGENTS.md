@@ -219,6 +219,10 @@ src/
     and SeriesInstanceUIDs for partly moved series (UID generator passed in, `uid::new_uid` in the app), copies SpecificCharacterSet for
     non-ASCII values if the destination has the default one (refuses other differing charsets) and skips unchanged elements. The first press
     only warns (`move_confirmation_pending`, taken on every key like the quit confirmation), the second executes one `BatchEditCmd`.
+    Visual selection (`App::visual: VisualSelection`, node ids, cleared whenever the active tree is replaced): `v` toggles the selected
+    node, `V` starts/ends a block (anchor id; range = visible rows between anchor and cursor, nodes inside file subtrees skipped). `x` with
+    a selection or block marks the union of `files_below` of the selected nodes and clears the selection. `Esc` clears block → selection →
+    move mark, one per press. The renderer highlights selected rows (`theme::visual_selection`) via `TreeWidgetRenderer::marked`.
 12. Anonymize: `A` → `App::open_anonymize_dialog` (target: `files_under(selected)`, `a` toggles all files). Enter →
     `deid::anonymize_files` (sequential; ~0.5 s for 11k headers in release) builds one `BatchEditCmd` of top-level element changes
     (sequences replaced as whole cleaned elements) plus one `FileChange` per file (file meta with MediaStorageSOPInstanceUID = new

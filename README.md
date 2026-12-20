@@ -139,6 +139,11 @@ shows how many are marked. Then select a node of the target: `p` moves the marke
 as a new study. The first press shows what will happen, the second one moves; any other key cancels. The move is one undo
 step and `w` saves the files as usual.
 
+To move several nodes together, collect them first: `v` adds the selected node to the selection (or removes it), `V`
+starts a block that follows the cursor and `V` again adds all nodes of the block. Selected nodes are highlighted and the
+title shows their count; `x` then marks the files below all of them. Nodes inside a file (groups, elements) cannot be
+selected. Marking, selecting and moving work in sort orders 1 and 4 of a directory.
+
 The Patient module (PS3.3 C.7.1.1) and, for `p`, the General Study and Patient Study modules (C.7.2.1, C.7.2.2) are
 copied from the first file of the target; tags that file lacks are removed from the moved files. With `P` a study keeps
 its StudyInstanceUID only if all its loaded files move, otherwise it gets a new one (`2.25.<uuid>`); a series that moves
@@ -146,10 +151,12 @@ only partly gets a new SeriesInstanceUID. Only loaded files count. SOPInstanceUI
 other sequences (e.g. RequestAttributesSequence), the Clinical Trial modules and private tags are not changed.
 
 ```
-  x                    - Mark files below the selected node for moving (sort orders 1 and 4; again to unmark)
+  v                    - Add the node to the selection or remove it (patients, studies, series, directories, files)
+  V                    - Start a block selection; moving extends it, V again adds the block to the selection
+  x                    - Mark files below the selected nodes, else below the cursor, for moving (again to unmark)
   p                    - Move marked files into the study of the selected node (press twice)
   P                    - Move marked files to the patient of the selected node as a new study (press twice)
-  Esc                  - Clear the move mark
+  Esc                  - Clear the block, else the selection, else the move mark
 ```
 
 ### Anonymize

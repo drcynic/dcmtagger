@@ -246,10 +246,12 @@ Multi-edit:
   Esc                  - Leave and discard changes
 
 Move:
-  x                    - Mark files below the selected node for moving (sort orders 1 and 4; again to unmark)
+  v                    - Add the node to the selection or remove it (patients, studies, series, directories, files)
+  V                    - Start a block selection; moving extends it, V again adds the block to the selection
+  x                    - Mark files below the selected nodes, else below the cursor, for moving (again to unmark)
   p                    - Move marked files into the study of the selected node (press twice)
   P                    - Move marked files to the patient of the selected node as a new study (press twice)
-  Esc                  - Clear the move mark
+  Esc                  - Clear the block, else the selection, else the move mark
 
 Anonymize:
   j/k/↑/↓/Tab          - Move between target, options and fields

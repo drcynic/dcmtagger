@@ -680,6 +680,9 @@ pub struct TreeWidgetRenderer<'a> {
     highlight_style: Style,
     guide_style: Style,
     highlighter: NodeHighlighter,
+    marked: Option<&'a HashSet<Id>>,
+    marked_style: Style,
+    marked_selection_style: Style,
 }
 
 impl<'a> TreeWidgetRenderer<'a> {
@@ -689,6 +692,9 @@ impl<'a> TreeWidgetRenderer<'a> {
             highlight_style: Style::default(),
             guide_style: Style::default(),
             highlighter: |text, _| vec![Span::raw(text.to_string())],
+            marked: None,
+            marked_style: Style::default(),
+            marked_selection_style: Style::default(),
         }
     }
 
@@ -704,6 +710,14 @@ impl<'a> TreeWidgetRenderer<'a> {
 
     pub const fn guide_style(mut self, style: Style) -> Self {
         self.guide_style = style;
+        self
+    }
+
+    /// Rows of `marked` get `style`, or `selection_style` if the cursor is on them.
+    pub const fn marked(mut self, marked: &'a HashSet<Id>, style: Style, selection_style: Style) -> Self {
+        self.marked = Some(marked);
+        self.marked_style = style;
+        self.marked_selection_style = selection_style;
         self
     }
 
@@ -740,8 +754,12 @@ impl<'a> TreeWidgetRenderer<'a> {
         };
 
         let is_selected = node_id == state.selected_id;
-        if is_selected {
-            buf.set_style(area, self.highlight_style);
+        let is_marked = self.marked.is_some_and(|marked| marked.contains(&node_id));
+        match (is_selected, is_marked) {
+            (true, true) => buf.set_style(area, self.marked_selection_style),
+            (true, false) => buf.set_style(area, self.highlight_style),
+            (false, true) => buf.set_style(area, self.marked_style),
+            (false, false) => {}
         }
         let mut spans = vec![Span::styled(format!("{tree}{branch}{fold}"), self.guide_style)];
         spans.extend((self.highlighter)(&node.text, depth));

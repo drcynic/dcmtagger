@@ -254,6 +254,24 @@ struct MoveMark {
 
 const MAX_MOVE_LABEL_CHARS: usize = 40;
 
+/// Nodes collected with `v`/`V` for `x`; node ids, so it is cleared whenever the active tree is replaced.
+#[derive(Debug, Default)]
+struct VisualSelection {
+    nodes: BTreeSet<tree_widget::Id>,
+    block_anchor: Option<tree_widget::Id>,
+}
+
+impl VisualSelection {
+    fn is_active(&self) -> bool {
+        !self.nodes.is_empty() || self.block_anchor.is_some()
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.block_anchor = None;
+    }
+}
+
 /// Identity of a node above the file nodes across rebuilds: in sort order 4 the patient, study or series it stands
 /// for (merged compact nodes count as their lowest level), elsewhere its first file and depth.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -442,6 +460,7 @@ pub struct App<'a> {
     quit_confirmation_pending: bool,
     /// Files marked with `x` to be moved by `p`/`P`.
     move_mark: Option<MoveMark>,
+    visual: VisualSelection,
     /// The first `p`/`P` only asks; the same key right after it moves.
     move_confirmation_pending: Option<MoveKind>,
     show_debug_info: bool,
@@ -559,6 +578,14 @@ impl<'a> App<'a> {
             spans.push(Span::styled(chip, Style::default().fg(theme::VALUE)));
             spans.push(Span::styled("─", theme::accent()));
         }
+        if self.visual.is_active() {
+            let block = if self.visual.block_anchor.is_some() { "V · " } else { "" };
+            spans.push(Span::styled(
+                format!(" {block}{} selected ", self.visual.nodes.len()),
+                Style::default().fg(theme::YELLOW),
+            ));
+            spans.push(Span::styled("─", theme::accent()));
+        }
         if let Some(mark) = &self.move_mark {
             spans.push(Span::styled(
                 format!(" ✂ {} marked ", files_text(mark.files.len())),
@@ -582,6 +609,15 @@ impl<'a> App<'a> {
         let image_hints;
         let browse_hints;
         let hints: &[(&str, &str)] = match self.mode {
+            Mode::Browse if self.visual.is_active() => {
+                let block = if self.visual.block_anchor.is_some() {
+                    ("V", "add block")
+                } else {
+                    ("v", "toggle")
+                };
+                browse_hints = [block, ("esc", "clear")].into_iter().chain(BROWSE_HINTS).collect::<Vec<_>>();
+                &browse_hints
+            }
             Mode::Browse if self.move_mark.is_some() => {
                 browse_hints = [("p", "into study"), ("P", "new study"), ("esc", "unmark")]
                     .into_iter()
@@ -742,7 +778,9 @@ impl<'a> App<'a> {
                 KeyCode::Char('x') => self.mark_for_move(),
                 KeyCode::Char('p') => self.move_marked(MoveKind::IntoStudy, move_confirmed == Some(MoveKind::IntoStudy)),
                 KeyCode::Char('P') => self.move_marked(MoveKind::NewStudy, move_confirmed == Some(MoveKind::NewStudy)),
-                KeyCode::Esc => self.clear_move_mark(),
+                KeyCode::Char('v') => self.toggle_visual_node(),
+                KeyCode::Char('V') => self.toggle_visual_block(),
+                KeyCode::Esc => self.clear_visual_or_move_mark(),
                 KeyCode::Char('I') => self.toggle_images(),
                 KeyCode::Tab => self.enter_image_mode(),
                 KeyCode::Char(',') => self.step_frame(-1),
@@ -884,29 +922,163 @@ impl<'a> App<'a> {
     }
 
     fn selected_label(&self) -> String {
-        let text = self
-            .tree_widget
-            .nodes
-            .get(self.tree_widget.selected_id)
-            .map_or("", |node| node.text.as_str());
+        self.node_label(self.tree_widget.selected_id)
+    }
+
+    fn node_label(&self, id: tree_widget::Id) -> String {
+        let text = self.tree_widget.nodes.get(id).map_or("", |node| node.text.as_str());
         theme::truncate_with_ellipsis(text, MAX_MOVE_LABEL_CHARS)
     }
 
-    /// Marks the files below the selected node for moving; the same files again unmark them.
+    /// File nodes and the nodes above them; nothing inside a file subtree.
+    fn is_visual_selectable(&self, id: tree_widget::Id) -> bool {
+        let tree = &self.tree_widget;
+        tree.nodes.contains_key(id) && tree.file_node_of(id).is_none_or(|file_id| file_id == id)
+    }
+
+    fn toggle_visual_node(&mut self) {
+        if !self.move_allowed() {
+            return;
+        }
+        let id = self.tree_widget.selected_id;
+        if !self.is_visual_selectable(id) {
+            self.warn("only patients, studies, series, directories and files can be selected, not nodes inside a file");
+            return;
+        }
+        let label = self.node_label(id);
+        let action = if self.visual.nodes.remove(&id) {
+            "Removed from"
+        } else {
+            self.visual.nodes.insert(id);
+            "Added to"
+        };
+        self.info(format!(
+            "{action} the selection ({label}): {} selected, x marks them",
+            self.visual.nodes.len()
+        ));
+    }
+
+    fn toggle_visual_block(&mut self) {
+        if !self.move_allowed() {
+            return;
+        }
+        match self.visual.block_anchor.take() {
+            None => {
+                self.visual.block_anchor = Some(self.tree_widget.selected_id);
+                self.info("Block selection: move to extend it, V adds it to the selection, Esc cancels");
+            }
+            Some(anchor) => {
+                let added = self.add_block_to_selection(anchor);
+                self.info(format!(
+                    "Added {added} nodes to the selection: {} selected, x marks them",
+                    self.visual.nodes.len()
+                ));
+            }
+        }
+    }
+
+    /// The visible nodes from the block anchor to the cursor, both included, top to bottom.
+    fn block_range(&mut self, anchor: tree_widget::Id) -> Vec<tree_widget::Id> {
+        let tree = &mut self.tree_widget;
+        let anchor = tree.nearest_visible(anchor);
+        let cursor = tree.nearest_visible(tree.selected_id);
+        let (anchor_index, cursor_index) = (tree.visible_index(anchor), tree.visible_index(cursor));
+        let (mut id, count) = if anchor_index <= cursor_index {
+            (anchor, cursor_index - anchor_index)
+        } else {
+            (cursor, anchor_index - cursor_index)
+        };
+        let mut range = vec![id];
+        for _ in 0..count {
+            let Some(next_id) = tree.next_visible(id) else { break };
+            id = next_id;
+            range.push(id);
+        }
+        range
+    }
+
+    fn add_block_to_selection(&mut self, anchor: tree_widget::Id) -> usize {
+        let range = self.block_range(anchor);
+        let before = self.visual.nodes.len();
+        for id in range {
+            if self.is_visual_selectable(id) {
+                self.visual.nodes.insert(id);
+            }
+        }
+        self.visual.nodes.len() - before
+    }
+
+    /// Visible rows from the scroll start that the renderer highlights as selected (incl. the live block range).
+    fn visual_rows(&mut self, rows: usize) -> HashSet<tree_widget::Id> {
+        let mut marked = HashSet::new();
+        if !self.visual.is_active() {
+            return marked;
+        }
+        let block = self.visual.block_anchor.map(|anchor| {
+            let tree = &mut self.tree_widget;
+            let anchor_index = tree.visible_index(tree.nearest_visible(anchor));
+            let cursor_index = tree.visible_index(tree.selected_id);
+            anchor_index.min(cursor_index)..=anchor_index.max(cursor_index)
+        });
+        let mut id = self.tree_widget.visible_start_id;
+        let start_index = self.tree_widget.visible_index(id);
+        for index in start_index..start_index + rows {
+            let in_block = block.as_ref().is_some_and(|range| range.contains(&index));
+            if (in_block || self.visual.nodes.contains(&id)) && self.is_visual_selectable(id) {
+                marked.insert(id);
+            }
+            let Some(next_id) = self.tree_widget.next_visible(id) else { break };
+            id = next_id;
+        }
+        marked
+    }
+
+    fn clear_visual_or_move_mark(&mut self) {
+        if self.visual.block_anchor.take().is_some() {
+            self.info("Block selection cancelled");
+        } else if !self.visual.nodes.is_empty() {
+            self.visual.nodes.clear();
+            self.info("Selection cleared");
+        } else {
+            self.clear_move_mark();
+        }
+    }
+
+    /// Marks the files below the selected nodes (`v`/`V`), else below the cursor, for moving; the same files again
+    /// unmark them (without a selection).
     fn mark_for_move(&mut self) {
         if !self.move_allowed() {
             return;
         }
-        let files: Vec<String> = self.tree_widget.files_below(self.tree_widget.selected_id).into_iter().collect();
+        let from_selection = self.visual.is_active();
+        if let Some(anchor) = self.visual.block_anchor.take() {
+            self.add_block_to_selection(anchor);
+        }
+        let selection = std::mem::take(&mut self.visual.nodes);
+        let (files, label): (Vec<String>, String) = if from_selection {
+            let tree = &self.tree_widget;
+            let files: BTreeSet<String> = selection.iter().flat_map(|&id| tree.files_below(id)).collect();
+            let label = match selection.first() {
+                Some(&id) if selection.len() == 1 => self.node_label(id),
+                _ => format!("{} nodes", selection.len()),
+            };
+            (files.into_iter().collect(), label)
+        } else {
+            let files = self.tree_widget.files_below(self.tree_widget.selected_id).into_iter().collect();
+            (files, self.selected_label())
+        };
         if files.is_empty() {
-            self.warn("no files below the selected node");
+            self.warn(if from_selection {
+                "no files below the selected nodes"
+            } else {
+                "no files below the selected node"
+            });
             return;
         }
-        if self.move_mark.as_ref().is_some_and(|mark| mark.files == files) {
+        if !from_selection && self.move_mark.as_ref().is_some_and(|mark| mark.files == files) {
             self.clear_move_mark();
             return;
         }
-        let label = self.selected_label();
         self.info(format!(
             "Marked {} for moving ({label}): select the target, p into its study, P as new study",
             files_text(files.len())
@@ -1434,6 +1606,7 @@ impl<'a> App<'a> {
     }
 
     fn replace_tree(&mut self, tree: tree_widget::TreeWidget) {
+        self.visual.clear();
         self.tree_builds += 1;
         self.tree_needs_rebuild = false;
         drop_in_background(std::mem::replace(&mut self.tree_widget, tree));
@@ -1442,6 +1615,7 @@ impl<'a> App<'a> {
     /// Makes the tree of `order` the active one: the cached tree (with the open nodes of a fresh build and the root
     /// selected) if there is one, else a newly built one. The previous tree is cached unless it is outdated.
     fn activate_tree(&mut self, order: SortOrder) {
+        self.visual.clear();
         if order == self.sort_order && !self.tree_needs_rebuild {
             self.tree_widget.reset_view();
             return;
@@ -2593,9 +2767,11 @@ impl<'a> Widget for &mut App<'a> {
             .title_bottom(Line::from(Span::styled(files_label, theme::muted())))
             .title_bottom(Line::from(status).right_aligned());
 
+        let visual_rows = self.visual_rows(usize::from(list_area.height));
         let tree_renderer = tree_widget::TreeWidgetRenderer::new()
             .block(tree_block)
             .selection_style(theme::selection())
+            .marked(&visual_rows, theme::visual_selection(), theme::visual_selection_cursor())
             .guide_style(theme::border())
             .highlighter(theme::node_spans);
         StatefulWidget::render(tree_renderer, list_area, buf, &mut self.tree_widget);
