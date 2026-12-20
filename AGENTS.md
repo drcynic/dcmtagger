@@ -90,7 +90,7 @@ Tracked in `TODO.md`. Work on tasks strictly following the `work-on-task` skill 
 ## Conventions
 
 - Error handling: `anyhow::Result` at boundaries (loading); otherwise report via `handler_text` instead of panicking.
-- New user actions: key in `App::handle_key_event` (matching `Mode`) + method on `App` + entry in `help.rs` **and** `README.md`.
+- New user actions: key in `App::handle_key_event` (matching `Mode`) + method on `App` + entry in `help.rs` **and** `README.md` (same section and line; unit tests in `help.rs` fail on drift).
 - Data-changing actions are implemented as `AppCmd` so undo/redo works.
 - Let chains (`if let ... && let ...`) are already used (edition 2024).
 - Unit tests inline in `#[cfg(test)] mod tests` within the respective module.

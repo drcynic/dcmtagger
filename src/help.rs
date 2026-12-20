@@ -99,26 +99,28 @@ fn help_text<'a>() -> Vec<&'a str> {
 }
 
 const fn raw_help_text() -> &'static str {
-    r#"Navigation:
+    r#"Global:
   q/Esc                - Quit when no modified files exist
   Q                    - Quit discarding modified files
   1                    - Sort tree by filename
   2                    - Sort tree by tags
   3                    - Sort tree by tags, only showing tags with different values
-  i                    - Enter edit mode for selected tag
+  i                    - Edit selected tag (filename sort order only, no binary VRs or sequences)
   w                    - Save modified files
   u                    - Undo last edit
   r                    - Redo last edit
+  I                    - Toggle image display (Kitty graphics protocol)
   /                    - Enter search mode
   ?                    - Show help
 
+Tree view browsing:
   Enter/Space          - Toggle expand/collapse
   j/↓/ctrl+n           - Move down visible tree structure over all hierarchy levels
   k/↑/ctrl+p           - Move up visible tree structure over all hierarchy levels
-  h/←                  - Move to parent or close node
+  h/←                  - Collapse node or move to parent
   l/→                  - Expand node or move to first child
   H/shift+←            - Move to parent
-  L/shift+→            - Move to next child (expand if collapsed)
+  L/shift+→            - Move to first child (expand if collapsed)
   J/shift+↓            - Move to next sibling (same level)
   K/shift+↑            - Move to previous sibling (same level)
   g                    - Move to first element
@@ -135,12 +137,58 @@ const fn raw_help_text() -> &'static str {
   ctrl+f/page-down     - Move page down
   ctrl+b/page-up       - Move page up
 
+  n                    - Search for next occurrence if search text present
+  N                    - Search for previous occurrence if search text present
+
 Search:
-  n                    - Search for next occurence if search text present
-  N                    - Search for prev occurence if search text present
+  any text             - Search incrementally (case-insensitive) while typing
+  Esc                  - Leave and clear search text
+  Enter                - Leave and keep search text
 
 Edit:
-  Esc                 - Leave and discard changes
-  Enter               - Leave and apply changes
+  Esc                  - Leave and discard changes
+  Enter                - Leave and apply changes (inserts a newline for LT/ST/UT)
+  alt+Enter            - Leave and apply changes for LT/ST/UT
+
+Help:
+  j/↓                  - Scroll down
+  k/↑                  - Scroll up
+  ?/q/Esc              - Close help
 "#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const README: &str = include_str!("../README.md");
+
+    fn readme_key_bindings() -> &'static str {
+        let start = README.find("## Key bindings").expect("README.md has no '## Key bindings' section");
+        let rest = &README[start + 2..];
+        rest.find("\n## ").map_or(rest, |end| &rest[..end])
+    }
+
+    #[test]
+    fn help_sections_match_readme() {
+        let help_sections: Vec<&str> = HELP_TEXT.iter().filter_map(|line| line.strip_suffix(':')).collect();
+        let readme_sections: Vec<&str> = readme_key_bindings().lines().filter_map(|line| line.strip_prefix("### ")).collect();
+        assert_eq!(help_sections, readme_sections);
+    }
+
+    #[test]
+    fn help_key_lines_match_readme() {
+        let help_lines: Vec<&str> = HELP_TEXT
+            .iter()
+            .filter(|line| line.contains(" - "))
+            .map(|line| line.trim())
+            .collect();
+        let readme_lines: Vec<&str> = readme_key_bindings()
+            .lines()
+            .filter(|line| line.contains(" - "))
+            .map(str::trim)
+            .collect();
+        assert!(!help_lines.is_empty());
+        assert_eq!(help_lines, readme_lines);
+    }
 }
