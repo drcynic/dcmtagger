@@ -26,11 +26,11 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] Remove `handler_text` (status/debug text) from the image panel; it only shows image-related status (in progress: dcmtagger-image-panel-text)
-- [ ] Only `Q` quits (decided 2026-12-20): `q`/`Esc` no longer quit in browse mode; with unsaved changes the first `Q` warns, a second `Q` (in progress: dcmtagger-quit-keys)
-      discards and quits; update footer hint, help and README
 
 ## Done
 
+- [x] Only `Q` quits (decided 2026-12-20): `q`/`Esc` no longer quit in browse mode; with unsaved changes the first `Q` warns, a second `Q`
+      discards and quits; update footer hint, help and README
 - [x] Render path: `visible.iter().position(...).unwrap()` for `visible_start_id`/`selected_id` panics if the node is not visible or gone
 - [x] Distinct-value/length statistics (`num_values_and_max_length_by_tag`) are computed only at load; after edits/undo the field widths, the `(VR, len)` header and the sort order `3` filter are stale
 - [x] Edit popup: Ctrl shortcuts (Ctrl+A/E/K/Y) are blocked by the input filter in numeric and AT modes

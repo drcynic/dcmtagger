@@ -93,6 +93,7 @@ pub struct App<'a> {
     search_opened_nodes: Vec<tree_widget::Id>,
     pub handler_text: String,
     exit: bool,
+    quit_confirmation_pending: bool,
     show_debug_info: bool,
     show_image: bool,
     /// File whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
@@ -182,7 +183,7 @@ impl<'a> App<'a> {
                 ("w", "save"),
                 ("I", "image"),
                 ("?", "help"),
-                ("q", "quit"),
+                ("Q", "quit"),
             ],
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
@@ -245,13 +246,13 @@ impl<'a> App<'a> {
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent) {
+        let quit_confirmed = std::mem::take(&mut self.quit_confirmation_pending);
         match self.mode {
             Mode::Browse => match key_event.code {
                 KeyCode::Char('1') => self.sort_by_filename(),
                 KeyCode::Char('2') => self.sort_by_tag(0),
                 KeyCode::Char('3') => self.sort_by_tag(1),
-                KeyCode::Char('q') | KeyCode::Esc => self.exit(false),
-                KeyCode::Char('Q') => self.exit(true),
+                KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('w') => self.save_modified_files(),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('/') => {
@@ -454,9 +455,13 @@ impl<'a> App<'a> {
         }
     }
 
-    fn exit(&mut self, force_exit_when_modified: bool) {
-        if !force_exit_when_modified && !self.modified_files.is_empty() {
-            self.handler_text = "Modified files exist. Save before exiting with 'w' or enforce with 'Q'".to_string();
+    fn quit(&mut self, confirmed: bool) {
+        if !confirmed && !self.modified_files.is_empty() {
+            self.handler_text = format!(
+                "{} modified file(s) not saved. Press Q again to discard changes and quit, w to save",
+                self.modified_files.len()
+            );
+            self.quit_confirmation_pending = true;
             return;
         }
         self.exit = true;
@@ -898,10 +903,10 @@ mod tests {
         let mut app = App::default();
         let wide = render_footer_text(&mut app, 200);
         assert!(wide.contains("j/k move"), "{wide}");
-        assert!(wide.contains("? help  q quit"), "{wide}");
+        assert!(wide.contains("? help  Q quit"), "{wide}");
 
         let narrow = render_footer_text(&mut app, 40);
-        assert!(narrow.contains("? help  q quit"), "{narrow}");
+        assert!(narrow.contains("? help  Q quit"), "{narrow}");
         assert!(!narrow.contains("I image"), "{narrow}");
     }
 
@@ -914,7 +919,7 @@ mod tests {
         };
         for width in [30, 60, 200] {
             let footer = render_footer_text(&mut app, width);
-            assert!(footer.contains("? help  q quit"), "{footer}");
+            assert!(footer.contains("? help  Q quit"), "{footer}");
             assert!(footer.trim_end().ends_with('…'), "{footer}");
             assert_eq!(footer.chars().count(), usize::from(width), "{footer}");
         }
@@ -932,7 +937,7 @@ mod tests {
         assert!(wide.ends_with("Saved 2 file(s) "), "{wide}");
 
         let narrow = render_footer_text(&mut app, 50);
-        assert!(narrow.contains("? help  q quit"), "{narrow}");
+        assert!(narrow.contains("? help  Q quit"), "{narrow}");
         assert!(narrow.ends_with("Saved 2 file(s) "), "{narrow}");
         assert!(!narrow.contains("I image"), "{narrow}");
     }
@@ -945,8 +950,53 @@ mod tests {
             ..Default::default()
         };
         let footer = render_footer_text(&mut app, 40);
-        assert!(footer.contains("? help  q quit  ÄÖÜ"), "{footer}");
+        assert!(footer.contains("? help  Q quit  ÄÖÜ"), "{footer}");
         assert!(footer.ends_with("… "), "{footer}");
+    }
+
+    fn app_with_modified_file() -> App<'static> {
+        App {
+            modified_files: BTreeSet::from(["a.dcm".to_string()]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn q_and_esc_do_not_quit_in_browse_mode() {
+        let mut app = App::default();
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.exit);
+        assert!(matches!(app.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn shift_q_quits_without_modified_files() {
+        let mut app = App::default();
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn shift_q_with_modified_files_quits_only_when_pressed_twice() {
+        let mut app = app_with_modified_file();
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(!app.exit);
+        assert_eq!(
+            app.handler_text,
+            "1 modified file(s) not saved. Press Q again to discard changes and quit, w to save"
+        );
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn other_key_resets_quit_confirmation() {
+        let mut app = app_with_modified_file();
+        press(&mut app, KeyCode::Char('Q'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(!app.exit);
     }
 
     #[test]
