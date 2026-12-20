@@ -54,16 +54,40 @@ pub fn key_hints<'a>(hints: &[(&'a str, &'a str)]) -> Vec<Span<'a>> {
         .collect()
 }
 
+const KEY_HINT_SEPARATOR_WIDTH: usize = 2;
+
+/// Visible width of `key_hints` output, without the separator after the last hint.
+pub fn key_hints_width(spans: &[Span]) -> usize {
+    spans
+        .iter()
+        .map(Span::width)
+        .sum::<usize>()
+        .saturating_sub(KEY_HINT_SEPARATOR_WIDTH)
+}
+
 /// Like `key_hints`, but drops whole hints before the last `pinned_tail` ones until the result fits into `max_width`.
+/// The separator after the last hint is not counted.
 pub fn key_hints_fitting<'a>(hints: &[(&'a str, &'a str)], max_width: usize, pinned_tail: usize) -> Vec<Span<'a>> {
-    let hint_width = |(key, desc): &(&str, &str)| key.chars().count() + desc.chars().count() + 3;
+    let hint_width = |(key, desc): &(&str, &str)| key.chars().count() + desc.chars().count() + 1 + KEY_HINT_SEPARATOR_WIDTH;
     let mut kept = hints.to_vec();
-    let mut width: usize = kept.iter().map(hint_width).sum();
+    let mut width: usize = kept.iter().map(hint_width).sum::<usize>().saturating_sub(KEY_HINT_SEPARATOR_WIDTH);
     while width > max_width && kept.len() > pinned_tail {
         let removed = kept.remove(kept.len() - pinned_tail - 1);
         width -= hint_width(&removed);
     }
     key_hints(&kept)
+}
+
+/// Shortens `text` to at most `max_chars` characters, ending with `…` if anything was cut.
+pub fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_chars > 0 {
+        truncated.push('…');
+    }
+    truncated
 }
 
 fn value_spans(value: &str) -> Vec<Span<'static>> {
@@ -137,7 +161,7 @@ mod tests {
     #[test]
     fn key_hints_fitting_drops_hints_before_pinned_tail() {
         let hints = [("a", "one"), ("b", "two"), ("c", "three"), ("q", "quit")];
-        let all: usize = key_hints(&hints).iter().map(Span::width).sum();
+        let all = key_hints_width(&key_hints(&hints));
         assert_eq!(key_hints_fitting(&hints, all, 1), key_hints(&hints));
 
         let spans = key_hints_fitting(&hints, all - 1, 1);
@@ -145,6 +169,24 @@ mod tests {
 
         let spans = key_hints_fitting(&hints, 0, 1);
         assert_eq!(texts(&spans), vec!["q", " quit  "]);
+    }
+
+    #[test]
+    fn key_hints_fitting_ignores_trailing_separator() {
+        let hints = [("a", "one"), ("q", "quit")];
+        let visible = key_hints_width(&key_hints(&hints));
+        assert_eq!(visible, "a one  q quit".len());
+        assert_eq!(key_hints_fitting(&hints, visible, 1), key_hints(&hints));
+        assert_eq!(texts(&key_hints_fitting(&hints, visible - 1, 1)), vec!["q", " quit  "]);
+    }
+
+    #[test]
+    fn truncates_char_safe_with_ellipsis() {
+        assert_eq!(truncate_with_ellipsis("short", 5), "short");
+        assert_eq!(truncate_with_ellipsis("longer", 5), "long…");
+        assert_eq!(truncate_with_ellipsis("äöüßé", 3), "äö…");
+        assert_eq!(truncate_with_ellipsis("abc", 1), "…");
+        assert_eq!(truncate_with_ellipsis("abc", 0), "");
     }
 
     #[test]

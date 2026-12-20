@@ -200,12 +200,36 @@ impl<'a> App<'a> {
         }
 
         const PINNED_TRAILING_HINTS: usize = 2;
-        let hints = theme::key_hints_fitting(hints, usize::from(area.width.saturating_sub(1)), PINNED_TRAILING_HINTS);
+        const LEFT_PADDING: usize = 1;
+        const RIGHT_PADDING: usize = 1;
+        const GAP: usize = 2;
+        let available = usize::from(area.width).saturating_sub(LEFT_PADDING + RIGHT_PADDING);
+        let status = if self.show_debug_info { self.handler_text.as_str() } else { "" };
+        let status_width = status.chars().count();
+
+        let pinned_width = theme::key_hints_width(&theme::key_hints_fitting(hints, 0, PINNED_TRAILING_HINTS));
+        let hints_budget = if status.is_empty() {
+            available
+        } else {
+            available.saturating_sub(status_width + GAP).max(pinned_width)
+        };
+        let hints = theme::key_hints_fitting(hints, hints_budget, PINNED_TRAILING_HINTS);
+        let hints_width = theme::key_hints_width(&hints);
         Line::from([vec![Span::raw(" ")], hints].concat()).render(area, buf);
-        if self.show_debug_info {
-            Line::from(Span::styled(format!("{} ", self.handler_text), Style::default().fg(theme::YELLOW)))
-                .right_aligned()
-                .render(area, buf);
+
+        let status_room = available.saturating_sub(hints_width + GAP);
+        if !status.is_empty() && status_room > 0 {
+            let status_area = Rect {
+                x: area.right() - (status_room + RIGHT_PADDING) as u16,
+                width: status_room as u16,
+                ..area
+            };
+            Line::from(Span::styled(
+                theme::truncate_with_ellipsis(status, status_room),
+                Style::default().fg(theme::YELLOW),
+            ))
+            .right_aligned()
+            .render(status_area, buf);
         }
     }
 
@@ -844,6 +868,50 @@ mod tests {
         let narrow = render_footer_text(&mut app, 40);
         assert!(narrow.contains("? help  q quit"), "{narrow}");
         assert!(!narrow.contains("I image"), "{narrow}");
+    }
+
+    #[test]
+    fn debug_status_does_not_cover_pinned_hints() {
+        let mut app = App {
+            show_debug_info: true,
+            handler_text: "x".repeat(300),
+            ..Default::default()
+        };
+        for width in [30, 60, 200] {
+            let footer = render_footer_text(&mut app, width);
+            assert!(footer.contains("? help  q quit"), "{footer}");
+            assert!(footer.trim_end().ends_with('…'), "{footer}");
+            assert_eq!(footer.chars().count(), usize::from(width), "{footer}");
+        }
+    }
+
+    #[test]
+    fn debug_status_takes_room_from_unpinned_hints_only() {
+        let mut app = App {
+            show_debug_info: true,
+            handler_text: "Saved 2 file(s)".to_string(),
+            ..Default::default()
+        };
+        let wide = render_footer_text(&mut app, 200);
+        assert!(wide.contains("j/k move"), "{wide}");
+        assert!(wide.ends_with("Saved 2 file(s) "), "{wide}");
+
+        let narrow = render_footer_text(&mut app, 50);
+        assert!(narrow.contains("? help  q quit"), "{narrow}");
+        assert!(narrow.ends_with("Saved 2 file(s) "), "{narrow}");
+        assert!(!narrow.contains("I image"), "{narrow}");
+    }
+
+    #[test]
+    fn debug_status_is_truncated_char_safe() {
+        let mut app = App {
+            show_debug_info: true,
+            handler_text: "ÄÖÜ".repeat(100),
+            ..Default::default()
+        };
+        let footer = render_footer_text(&mut app, 40);
+        assert!(footer.contains("? help  q quit  ÄÖÜ"), "{footer}");
+        assert!(footer.ends_with("… "), "{footer}");
     }
 
     #[test]

@@ -27,7 +27,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name) (in progress: dcmtagger-skip-reason)
 - [ ] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal (in progress: dcmtagger-sequence-distinct)
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
-- [ ] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`) (in progress: dcmtagger-footer-overlap)
 - [ ] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference (in progress: dcmtagger-ds-leading-spaces)
 - [ ] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now (in progress: dcmtagger-nested-edit-block)
 - [ ] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree) (in progress: dcmtagger-undo-node-id)
@@ -35,6 +34,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`)
 - [x] Search: a query of only `/` searches for the empty string and jumps to the next node
 - [x] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
 - [x] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
