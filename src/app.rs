@@ -1,13 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Debug;
+use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use std::{io, path::Path};
 
 use clap::Parser;
 use dicom_core::VR;
 use dicom_dictionary_std::tags;
-use dicom_object::InMemDicomObject;
+use dicom_object::{FileDicomObject, InMemDicomObject};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
@@ -38,9 +38,6 @@ pub struct AppParameter {
 
     #[clap(default_value_t = false, long, short, help = "Enable debug mode")]
     pub debug: bool,
-
-    #[clap(default_value_t = false, long, short, help = "Skip reading pixel data during parsing")]
-    pub skip_pixel_data: bool,
 }
 
 #[derive(Debug, Default)]
@@ -79,7 +76,7 @@ impl SortOrder {
 /// Position of a node below the node of its file, valid across trees that contain the same file subtree.
 #[derive(Debug, Clone, PartialEq)]
 struct FileAnchor {
-    filename: String,
+    filename: Arc<str>,
     path: Vec<usize>,
 }
 
@@ -212,6 +209,8 @@ pub struct App<'a> {
     image: KittyImage,
     /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
+    /// Whole dataset (with pixel data) of the file of the shown image, read lazily and kept for frame changes.
+    image_dataset: Option<(String, FileDicomObject<InMemDicomObject>)>,
     image_status: Option<String>,
     shown_window_scope: Option<WindowScope>,
     /// Window set with the W/L keys, kept for reloads within its scope.
@@ -232,22 +231,25 @@ pub struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    pub fn new(param: AppParameter) -> anyhow::Result<Self> {
-        let dicom_data = DicomData::new(Path::new(&param.input_path), param.skip_pixel_data)?;
+    pub fn new(param: AppParameter, dicom_data: DicomData) -> Self {
         let mut text_area = TextArea::new(Vec::new());
         text_area.set_cursor_style(Style::default());
 
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
-        if let Some(&first_child) = tree_widget.nodes.get(tree_widget.root_id).and_then(|root| root.children.first()) {
-            tree_widget.selected_id = first_child;
+        let first_file_or_child = tree_widget
+            .first_file_node()
+            .or_else(|| tree_widget.nodes.get(tree_widget.root_id)?.children.first().copied());
+        if let Some(id) = first_file_or_child {
+            tree_widget.open(tree_widget.nodes[id].parent_id.unwrap_or(tree_widget.root_id));
+            tree_widget.selected_id = id;
         }
         let mut status = StatusLine::default();
         if let Some(message) = dicom_data.skipped_files_message() {
             status.set(StatusLevel::Warning, message);
         }
 
-        Ok(App {
+        App {
             input_path: param.input_path,
             dicom_data,
             tree_widget,
@@ -256,7 +258,7 @@ impl<'a> App<'a> {
             status,
             show_image: true,
             ..Default::default()
-        })
+        }
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -513,7 +515,7 @@ impl<'a> App<'a> {
                         && let Some(dataset) = self.dicom_data.dicom_obj_for_source_mut(source)
                         && let Some(old_element) = dataset.element(source.tag).ok().cloned()
                     {
-                        let filename = source.filename.clone();
+                        let filename = source.filename.to_string();
                         self.execute_cmd(Box::new(TagEditCmd::new(filename, old_element, new_element)));
                     }
                     self.mode = Mode::Browse;
@@ -604,49 +606,21 @@ impl<'a> App<'a> {
         self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
     }
 
-    /// The topmost ancestor-or-self of `node_id` that is the node of file `filename` (the root for a single file).
-    fn file_node_of(&self, tree: &tree_widget::TreeWidget, node_id: tree_widget::Id, filename: &str) -> Option<tree_widget::Id> {
-        if !self.dicom_data.root_is_dir() {
-            return Some(tree.root_id);
-        }
-        tree.ancestors_and_self(node_id).into_iter().rev().find(|&id| {
-            let node = &tree.nodes[id];
-            node.source.is_none() && node.text == filename && id != tree.root_id
-        })
-    }
-
     fn file_anchor(&self, node_id: tree_widget::Id) -> Option<FileAnchor> {
         let tree = &self.tree_widget;
-        let filename = tree.nearest_source(node_id)?.filename.clone();
-        let file_node = self.file_node_of(tree, node_id, &filename)?;
+        let file_node = tree.file_node_of(node_id)?;
+        let filename = tree.nodes[file_node].file.clone()?;
         let path = tree.index_path(file_node, node_id)?;
         Some(FileAnchor { filename, path })
     }
 
-    /// File node by filename: the topmost node without source whose text is the filename of its first element.
-    fn file_nodes(&self) -> HashMap<String, tree_widget::Id> {
+    fn file_nodes(&self) -> HashMap<Arc<str>, tree_widget::Id> {
         let tree = &self.tree_widget;
-        let mut file_nodes: HashMap<String, (usize, tree_widget::Id)> = HashMap::new();
-        for (id, node) in &tree.nodes {
-            if node.source.is_some() || id == tree.root_id || !tree.nearest_source(id).is_some_and(|source| source.filename == node.text) {
-                continue;
-            }
-            let depth = tree.ancestors_and_self(id).len();
-            let entry = file_nodes.entry(node.text.clone()).or_insert((depth, id));
-            if depth < entry.0 {
-                *entry = (depth, id);
-            }
-        }
-        file_nodes.into_iter().map(|(filename, (_, id))| (filename, id)).collect()
+        tree.nodes.iter().filter_map(|(id, node)| Some((node.file.clone()?, id))).collect()
     }
 
-    fn node_for_anchor(&self, file_nodes: &HashMap<String, tree_widget::Id>, anchor: &FileAnchor) -> Option<tree_widget::Id> {
-        let file_node = if self.dicom_data.root_is_dir() {
-            *file_nodes.get(&anchor.filename)?
-        } else {
-            self.tree_widget.root_id
-        };
-        self.tree_widget.node_at_path(file_node, &anchor.path)
+    fn node_for_anchor(&self, file_nodes: &HashMap<Arc<str>, tree_widget::Id>, anchor: &FileAnchor) -> Option<tree_widget::Id> {
+        self.tree_widget.node_at_path(*file_nodes.get(&anchor.filename)?, &anchor.path)
     }
 
     fn tree_state(&self) -> TreeState {
@@ -917,7 +891,7 @@ impl<'a> App<'a> {
         if tree.selected_id == tree.root_id {
             return None;
         }
-        tree.nearest_source(tree.selected_id).map(|source| source.filename.as_str())
+        tree.nearest_source(tree.selected_id).map(|source| &*source.filename)
     }
 
     fn update_image(&mut self, out: &mut impl io::Write) {
@@ -930,22 +904,27 @@ impl<'a> App<'a> {
                     self.image = KittyImage::default();
                 }
                 self.invalidate_image();
+                self.image_dataset = None;
                 self.current_frame = None;
                 self.stop_playback();
             }
             ImageAction::Load(key) => {
+                let header = self.dicom_data.dataset(&key.file);
+                self.shown_image_frames = header.map_or(1, |dataset| kitty_image::number_of_frames(dataset));
+                self.shown_window_scope = header.map(|dataset| window_scope(dataset, &key.file));
+                let loaded = header.is_some().then(|| self.load_image_dataset(&key.file));
                 let previous = self
                     .decoded_image
                     .as_ref()
                     .filter(|_| self.shown_image_file() == Some(key.file.as_str()));
                 let frame_change = previous.is_some();
-                let dataset = self.dicom_data.dicom_obj_and_path_for_filename(&key.file).0;
-                self.shown_image_frames = dataset.map_or(1, |dataset| kitty_image::number_of_frames(dataset));
-                self.shown_window_scope = dataset.map(|dataset| window_scope(dataset, &key.file));
-                let decoded = match (dataset, previous) {
-                    (Some(dataset), Some(previous)) => previous.with_frame(dataset, key.frame),
-                    (Some(dataset), None) => DecodedImage::from_dataset_frame(dataset, key.frame),
-                    (None, _) => Err("File not loaded".to_string()),
+                let dataset = self.image_dataset.as_ref().map(|(_, dataset)| dataset);
+                let decoded = match (loaded, dataset, previous) {
+                    (None, _, _) => Err("File not loaded".to_string()),
+                    (Some(Err(message)), _, _) => Err(message),
+                    (Some(Ok(())), Some(dataset), Some(previous)) => previous.with_frame(dataset, key.frame),
+                    (Some(Ok(())), Some(dataset), None) => DecodedImage::from_dataset_frame(dataset, key.frame),
+                    (Some(Ok(())), None, _) => Err("File not loaded".to_string()),
                 };
                 match decoded {
                     Ok(decoded) if frame_change => {
@@ -972,6 +951,32 @@ impl<'a> App<'a> {
         }
         if let Some(window) = self.pending_window.take() {
             self.set_window(window, out);
+        }
+    }
+
+    /// Makes `image_dataset` the whole dataset of `file`, reading it from disk only if another file is cached.
+    fn load_image_dataset(&mut self, file: &str) -> Result<(), String> {
+        if self.image_dataset.as_ref().is_some_and(|(cached, _)| cached == file) {
+            return Ok(());
+        }
+        self.image_dataset = None;
+        let dataset = self
+            .dicom_data
+            .full_dataset(file)
+            .map_err(|err| format!("Failed to read {file}: {err:#}"))?;
+        self.image_dataset = Some((file.to_string(), dataset));
+        Ok(())
+    }
+
+    /// Applies the header of `file` to the cached image dataset after an edit, keeping its pixel data.
+    pub fn refresh_image_dataset(&mut self, file: &str) {
+        let Some((cached, dataset)) = &mut self.image_dataset else { return };
+        if cached != file {
+            return;
+        }
+        match self.dicom_data.dataset(file) {
+            Some(header) => *dataset = dicom::with_pixel_data_of(header, dataset),
+            None => self.image_dataset = None,
         }
     }
 
@@ -1015,17 +1020,11 @@ impl<'a> App<'a> {
 
         let total = self.modified_files.len();
         let mut failures = Vec::new();
-        self.modified_files.retain(|filename| {
-            let result = match self.dicom_data.dicom_obj_and_path_for_filename(filename) {
-                (Some(dataset), path) => dataset.write_to_file(path).map_err(|e| e.to_string()),
-                (None, _) => Err("file not loaded".to_string()),
-            };
-            match result {
-                Ok(()) => false,
-                Err(e) => {
-                    failures.push(format!("{filename} ({e})"));
-                    true
-                }
+        self.modified_files.retain(|filename| match self.dicom_data.save_file(filename) {
+            Ok(()) => false,
+            Err(e) => {
+                failures.push(format!("{filename} ({e:#})"));
+                true
             }
         });
 
@@ -1491,7 +1490,15 @@ impl<'a> Widget for &mut App<'a> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    fn new_app(input_path: &str) -> App<'static> {
+        let param = AppParameter {
+            input_path: input_path.to_string(),
+            debug: false,
+        };
+        App::new(param, DicomData::load(Path::new(input_path), None).unwrap())
+    }
 
     const TEST_FILES: [&str; 2] = ["test.dcm", "test2.dcm"];
 
@@ -1513,7 +1520,7 @@ mod tests {
 
     fn app_with_all_files_modified(dir: &Path) -> App<'static> {
         App {
-            dicom_data: DicomData::new(dir, false).unwrap(),
+            dicom_data: DicomData::load(dir, None).unwrap(),
             modified_files: TEST_FILES.iter().map(|f| f.to_string()).collect(),
             ..Default::default()
         }
@@ -1828,7 +1835,7 @@ mod tests {
     }
 
     fn image_app() -> App<'static> {
-        let dicom_data = DicomData::new(Path::new("testdata"), false).unwrap();
+        let dicom_data = DicomData::load(Path::new("testdata"), None).unwrap();
         let tree_widget = dicom_data.tree_sorted_by_filename();
         App {
             dicom_data,
@@ -1842,7 +1849,7 @@ mod tests {
         app.tree_widget
             .nodes
             .iter()
-            .filter(|(_, node)| node.source.as_ref().is_some_and(|s| s.filename == filename))
+            .filter(|(_, node)| node.source.as_ref().is_some_and(|s| &*s.filename == filename))
             .map(|(id, _)| id)
             .collect()
     }
@@ -1892,7 +1899,7 @@ mod tests {
             .element(source.tag)
             .unwrap()
             .clone();
-        let filename = source.filename.clone();
+        let filename = source.filename.to_string();
 
         app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
         assert_eq!(app.shown_image_file(), None);
@@ -1939,8 +1946,8 @@ mod tests {
         assert!(!select_and_update(&mut app, node_id).is_empty());
 
         let decoded = app.decoded_image.as_ref().expect("test.dcm should decode");
-        let dataset = app.dicom_data.dicom_obj_and_path_for_filename("test.dcm").0.unwrap();
-        assert_eq!(decoded, &DecodedImage::from_dataset_frame(dataset, 0).unwrap());
+        let dataset = app.dicom_data.full_dataset("test.dcm").unwrap();
+        assert_eq!(decoded, &DecodedImage::from_dataset_frame(&dataset, 0).unwrap());
 
         app.invalidate_image();
         assert_eq!(app.decoded_image, None);
@@ -1998,7 +2005,7 @@ mod tests {
     fn set_series(app: &mut App, filename: &str, uid: &str) {
         let source = TagSource {
             tag: tags::SERIES_INSTANCE_UID,
-            filename: filename.to_string(),
+            filename: filename.into(),
         };
         let dataset = app.dicom_data.dicom_obj_for_source_mut(&source).unwrap();
         dataset.put(dicom_core::DataElement::new(
@@ -2130,12 +2137,7 @@ mod tests {
 
     #[test]
     fn new_app_shows_images_without_uploading_before_first_render() {
-        let app = App::new(AppParameter {
-            input_path: "testdata".to_string(),
-            debug: false,
-            skip_pixel_data: false,
-        })
-        .unwrap();
+        let app = new_app("testdata");
         assert!(app.show_image);
         assert!(!app.has_uploaded_image());
         assert_eq!(app.shown_image, None);
@@ -2143,21 +2145,11 @@ mod tests {
 
     #[test]
     fn new_app_selects_the_first_file_so_its_image_is_shown() {
-        let app = App::new(AppParameter {
-            input_path: "testdata".to_string(),
-            debug: false,
-            skip_pixel_data: false,
-        })
-        .unwrap();
+        let app = new_app("testdata");
         assert_eq!(app.tree_widget.nodes[app.tree_widget.selected_id].text, "test.dcm");
         assert_eq!(app.selected_file(), Some("test.dcm"));
 
-        let app = App::new(AppParameter {
-            input_path: "testdata/test2.dcm".to_string(),
-            debug: false,
-            skip_pixel_data: false,
-        })
-        .unwrap();
+        let app = new_app("testdata/test2.dcm");
         assert_ne!(app.tree_widget.selected_id, app.tree_widget.root_id);
         assert_eq!(app.selected_file(), Some("test2.dcm"));
     }
@@ -2344,7 +2336,7 @@ mod tests {
     fn remove_series(app: &mut App, filename: &str) {
         let source = TagSource {
             tag: tags::SERIES_INSTANCE_UID,
-            filename: filename.to_string(),
+            filename: filename.into(),
         };
         app.dicom_data
             .dicom_obj_for_source_mut(&source)
@@ -2361,7 +2353,7 @@ mod tests {
             .element(source.tag)
             .unwrap()
             .clone();
-        let filename = source.filename.clone();
+        let filename = source.filename.to_string();
         app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
     }
 
@@ -2483,7 +2475,7 @@ mod tests {
         let first_file = tree.nodes[first_child].source.as_ref().unwrap().filename.clone();
 
         select_and_update(&mut app, header);
-        assert_eq!(app.shown_image_file(), Some(first_file.as_str()));
+        assert_eq!(app.shown_image_file(), Some(&*first_file));
 
         let root_id = app.tree_widget.root_id;
         select_and_update(&mut app, root_id);
@@ -2506,12 +2498,7 @@ mod tests {
 
     #[test]
     fn no_image_is_uploaded_or_placed_before_one_is_shown() {
-        let mut app = App::new(AppParameter {
-            input_path: "testdata".to_string(),
-            debug: false,
-            skip_pixel_data: false,
-        })
-        .unwrap();
+        let mut app = new_app("testdata");
         assert!(!app.has_uploaded_image());
         app.tree_widget.selected_id = app.tree_widget.root_id;
 
@@ -2549,7 +2536,7 @@ mod tests {
     }
 
     fn search_app() -> App<'static> {
-        let dicom_data = DicomData::new(Path::new("testdata"), true).unwrap();
+        let dicom_data = DicomData::load(Path::new("testdata"), None).unwrap();
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
         App {
@@ -2799,7 +2786,7 @@ mod tests {
         let path = dir.join("nested.dcm");
         file.write_to_file(&path).unwrap();
 
-        let dicom_data = DicomData::new(&path, false).unwrap();
+        let dicom_data = DicomData::load(&path, None).unwrap();
         let _ = fs::remove_dir_all(&dir);
         let tree_widget = dicom_data.tree_sorted_by_filename();
         App {
@@ -2860,7 +2847,7 @@ mod tests {
             .find(|(_, node)| {
                 node.source
                     .as_ref()
-                    .is_some_and(|s| s.tag == dicom_dictionary_std::tags::PATIENT_NAME && s.filename == filename)
+                    .is_some_and(|s| s.tag == dicom_dictionary_std::tags::PATIENT_NAME && &*s.filename == filename)
             })
             .map(|(id, _)| id)
             .unwrap()
@@ -2877,7 +2864,7 @@ mod tests {
             .unwrap()
             .clone();
         let new_element = crate::dicom::TagElement::new(source.tag, VR::PN, dicom_core::PrimitiveValue::from("Edited^Name"));
-        let cmd = TagEditCmd::new(source.filename.clone(), old_element, new_element);
+        let cmd = TagEditCmd::new(source.filename.to_string(), old_element, new_element);
         app.execute_cmd(Box::new(cmd));
     }
 
@@ -2984,7 +2971,7 @@ mod tests {
     fn set_element(app: &mut App, filename: &str, tag: dicom_core::Tag, vr: VR, value: &str) {
         let source = TagSource {
             tag,
-            filename: filename.to_string(),
+            filename: filename.into(),
         };
         let dataset = app.dicom_data.dicom_obj_for_source_mut(&source).unwrap();
         dataset.put(dicom_core::DataElement::new(tag, vr, dicom_core::PrimitiveValue::from(value)));
@@ -2995,7 +2982,7 @@ mod tests {
             .nodes
             .iter()
             .find(|(id, node)| {
-                node.source.as_ref().is_some_and(|s| s.tag == tag && s.filename == filename)
+                node.source.as_ref().is_some_and(|s| s.tag == tag && &*s.filename == filename)
                     && !app.tree_widget.has_ancestor_with_source(*id)
             })
             .map(|(id, _)| id)
@@ -3005,7 +2992,7 @@ mod tests {
     fn edit_element(app: &mut App, filename: &str, tag: dicom_core::Tag, vr: VR, value: &str) {
         let source = TagSource {
             tag,
-            filename: filename.to_string(),
+            filename: filename.into(),
         };
         let old_element = app.dicom_data.dicom_obj_for_source(&source).unwrap().element(tag).unwrap().clone();
         let new_element = crate::dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::from(value));
@@ -3014,7 +3001,7 @@ mod tests {
 
     fn selected_source(app: &App) -> Option<(dicom_core::Tag, String)> {
         let node = app.tree_widget.nodes.get(app.tree_widget.selected_id)?;
-        node.source.as_ref().map(|s| (s.tag, s.filename.clone()))
+        node.source.as_ref().map(|s| (s.tag, s.filename.to_string()))
     }
 
     /// Both test files in one patient, study and series.
@@ -3022,8 +3009,7 @@ mod tests {
         let mut app = search_app();
         let patient_id = app
             .dicom_data
-            .dicom_obj_and_path_for_filename("test.dcm")
-            .0
+            .dataset("test.dcm")
             .unwrap()
             .element(tags::PATIENT_ID)
             .unwrap()
@@ -3172,7 +3158,7 @@ mod tests {
         for header in [patient, study, series] {
             app.invalidate_image();
             select_and_update(&mut app, header);
-            assert_eq!(app.shown_image_file(), Some(first_file.as_str()));
+            assert_eq!(app.shown_image_file(), Some(&*first_file));
         }
         select_and_update(&mut app, root_id);
         assert_eq!(app.shown_image_file(), None);
@@ -3324,7 +3310,16 @@ mod tests {
 
     /// `multi.dcm` has 3 frames of 1x2 pixels without a window; `single.dcm` has one frame; the pixel data of
     /// `broken.dcm` ends after its second of 3 frames.
-    fn frames_app() -> App<'static> {
+    /// Removes the directory when dropped; the image of a file is read from disk when it is shown.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn frames_app() -> (App<'static>, TempDir) {
         static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("dcmtagger-frames-{}-{n}", std::process::id()));
@@ -3333,15 +3328,15 @@ mod tests {
         write_frames_file(&dir, "multi.dcm", 3, &[0, 100, 50, 200, 10, 20]);
         write_frames_file(&dir, "single.dcm", 1, &[0, 100]);
         write_frames_file(&dir, "broken.dcm", 3, &[0, 100, 50, 200]);
-        let dicom_data = DicomData::new(&dir, false).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
         let tree_widget = dicom_data.tree_sorted_by_filename();
-        App {
+        let app = App {
             dicom_data,
             tree_widget,
             show_image: true,
             ..Default::default()
-        }
+        };
+        (app, TempDir(dir))
     }
 
     fn select_file_and_update(app: &mut App, filename: &str) {
@@ -3370,7 +3365,7 @@ mod tests {
 
     #[test]
     fn frame_keys_are_clamped_to_available_frames() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         assert_eq!(shown_frame(&app), Some(0));
 
@@ -3390,7 +3385,7 @@ mod tests {
 
     #[test]
     fn home_and_end_jump_to_first_and_last_frame_in_image_mode() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         app.enter_image_mode();
         assert!(matches!(app.mode, Mode::Image));
@@ -3405,7 +3400,7 @@ mod tests {
 
     #[test]
     fn frame_change_reloads_and_keeps_window_and_zoom() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         let default_window = app.decoded_image.as_ref().unwrap().default_window;
         app.enter_image_mode();
@@ -3428,7 +3423,7 @@ mod tests {
 
     #[test]
     fn failed_frame_keeps_window_and_zoom_for_the_next_frame() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "broken.dcm");
         app.enter_image_mode();
         press(&mut app, KeyCode::Char('+'));
@@ -3478,7 +3473,7 @@ mod tests {
 
     #[test]
     fn min_max_window_stays_stable_across_frames() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         let window = app.decoded_image.as_ref().unwrap().window;
 
@@ -3492,7 +3487,7 @@ mod tests {
 
     #[test]
     fn switching_file_resets_frame() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         press_and_update(&mut app, KeyCode::Char('.'));
         press_and_update(&mut app, KeyCode::Char('.'));
@@ -3509,7 +3504,7 @@ mod tests {
 
     #[test]
     fn showing_no_file_resets_frame_and_view() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         app.image_view.zoom = 2.0;
         press_and_update(&mut app, KeyCode::Char('.'));
@@ -3535,7 +3530,7 @@ mod tests {
 
     #[test]
     fn title_shows_frame_only_for_multi_frame_images() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         press_and_update(&mut app, KeyCode::Char('.'));
         assert!(app.image_title().contains("Frame 2/3"), "{}", app.image_title());
@@ -3546,7 +3541,7 @@ mod tests {
 
     #[test]
     fn frame_keys_do_nothing_for_single_frame_images() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "single.dcm");
 
         assert!(press_and_update(&mut app, KeyCode::Char('.')).is_empty());
@@ -3592,13 +3587,13 @@ mod tests {
         assert_eq!((tick.frames, tick.last_frame), (0, start));
     }
 
-    fn playing_frames_app() -> App<'static> {
-        let mut app = frames_app();
+    fn playing_frames_app() -> (App<'static>, TempDir) {
+        let (mut app, dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         app.enter_image_mode();
         press(&mut app, KeyCode::Char(' '));
         assert!(app.playback.is_some());
-        app
+        (app, dir)
     }
 
     fn advance_one_frame(app: &mut App) {
@@ -3610,7 +3605,7 @@ mod tests {
 
     #[test]
     fn space_toggles_playback_only_in_image_mode_for_multi_frame_images() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.playback, None);
@@ -3621,7 +3616,7 @@ mod tests {
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.playback, None);
 
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "single.dcm");
         app.enter_image_mode();
         press(&mut app, KeyCode::Char(' '));
@@ -3634,7 +3629,7 @@ mod tests {
 
     #[test]
     fn playback_advances_and_loops_to_the_first_frame() {
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         for expected in [1, 2, 0, 1] {
             advance_one_frame(&mut app);
             assert_eq!(shown_frame(&app), Some(expected));
@@ -3649,7 +3644,7 @@ mod tests {
 
     #[test]
     fn poll_timeout_follows_the_next_frame_while_playing() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         let now = Instant::now();
         assert_eq!(app.poll_timeout(now), IDLE_POLL_TIMEOUT);
 
@@ -3665,7 +3660,7 @@ mod tests {
 
     #[test]
     fn frame_keys_change_the_rate_while_playing_and_step_while_stopped() {
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         assert_eq!(app.cine_rate.fps(), 10);
         press_and_update(&mut app, KeyCode::Char('.'));
         assert_eq!(app.cine_rate.fps(), 15);
@@ -3696,7 +3691,7 @@ mod tests {
     #[test]
     fn playback_stops_when_leaving_image_mode() {
         for key in [KeyCode::Tab, KeyCode::Esc] {
-            let mut app = playing_frames_app();
+            let (mut app, _dir) = playing_frames_app();
             press(&mut app, key);
             assert!(matches!(app.mode, Mode::Browse));
             assert_eq!(app.playback, None);
@@ -3705,11 +3700,11 @@ mod tests {
 
     #[test]
     fn playback_stops_when_images_are_toggled_off_or_help_opens() {
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         press(&mut app, KeyCode::Char('I'));
         assert_eq!(app.playback, None);
 
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         press(&mut app, KeyCode::Char('?'));
         assert_eq!(app.playback, None);
         press(&mut app, KeyCode::Esc);
@@ -3719,13 +3714,13 @@ mod tests {
 
     #[test]
     fn playback_stops_when_the_shown_file_changes() {
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         advance_one_frame(&mut app);
         select_file_and_update(&mut app, "broken.dcm");
         assert_eq!(app.playback, None);
         assert_eq!(shown_frame(&app), Some(0));
 
-        let mut app = playing_frames_app();
+        let (mut app, _dir) = playing_frames_app();
         app.mode = Mode::Browse;
         app.advance_playback(Instant::now() + Duration::from_secs(1));
         assert_eq!(app.playback, None);
@@ -3734,7 +3729,7 @@ mod tests {
 
     #[test]
     fn title_and_footer_show_playback() {
-        let mut app = frames_app();
+        let (mut app, _dir) = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
         app.enter_image_mode();
         assert!(!app.image_title().contains('▶'), "{}", app.image_title());
@@ -3745,5 +3740,89 @@ mod tests {
         assert!(app.image_title().contains(" Frame 1/3  ▶ 10 fps "), "{}", app.image_title());
         press(&mut app, KeyCode::Char('.'));
         assert!(app.image_title().contains("▶ 15 fps"), "{}", app.image_title());
+    }
+
+    /// `a/test.dcm`, `a/sub/test2.dcm` and `z/test.dcm`; the first file in directory order is `a/sub/test2.dcm`.
+    fn nested_app(name: &str) -> (App<'static>, TempDir) {
+        let dir = temp_copy_of_testdata(&format!("nested-{name}"));
+        fs::create_dir_all(dir.join("a/sub")).unwrap();
+        fs::create_dir_all(dir.join("z")).unwrap();
+        fs::copy(dir.join("test.dcm"), dir.join("z/test.dcm")).unwrap();
+        fs::rename(dir.join("test.dcm"), dir.join("a/test.dcm")).unwrap();
+        fs::rename(dir.join("test2.dcm"), dir.join("a/sub/test2.dcm")).unwrap();
+        let app = new_app(dir.to_str().unwrap());
+        (app, TempDir(dir))
+    }
+
+    #[test]
+    fn new_app_selects_the_first_nested_file_with_its_ancestors_open() {
+        let (app, _dir) = nested_app("first");
+        let tree = &app.tree_widget;
+        assert_eq!(tree.nodes[tree.selected_id].text, "test2.dcm");
+        assert_eq!(app.selected_file(), Some("a/sub/test2.dcm"));
+        let ancestors = tree.ancestors_and_self(tree.selected_id);
+        assert!(ancestors[1..].iter().all(|id| tree.is_open(id)));
+        let texts = |ids: &[tree_widget::Id]| ids.iter().map(|&id| tree.nodes[id].text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&tree.nodes[tree.root_id].children), ["a/ (2 files)", "z/ (1 file)"]);
+        let z = tree.nodes[tree.root_id].children[1];
+        assert!(!tree.is_open(&z));
+    }
+
+    #[test]
+    fn selection_in_nested_file_is_kept_switching_between_directory_and_study_order() {
+        let (mut app, _dir) = nested_app("anchor");
+        let node_id = element_node(&app, "z/test.dcm", tags::MANUFACTURER);
+        app.tree_widget.selected_id = node_id;
+        let expected = Some((tags::MANUFACTURER, "z/test.dcm".to_string()));
+
+        for key in ['4', '1', '4', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(selected_source(&app), expected, "after {key}");
+            let selected = app.tree_widget.selected_id;
+            assert_eq!(app.tree_widget.nearest_visible(selected), selected, "after {key}");
+        }
+    }
+
+    #[test]
+    fn nested_file_image_is_read_lazily_and_kept_across_edits() {
+        let (mut app, dir) = nested_app("image");
+        let file_node = app.tree_widget.selected_id;
+        select_and_update(&mut app, file_node);
+        assert!(app.decoded_image.is_some(), "{:?}", app.image_status);
+        assert_eq!(app.image_dataset.as_ref().map(|(file, _)| file.as_str()), Some("a/sub/test2.dcm"));
+
+        fs::remove_file(dir.0.join("a/sub/test2.dcm")).unwrap();
+        edit_element(&mut app, "a/sub/test2.dcm", tags::PATIENT_NAME, VR::PN, "Edited^Name");
+        select_and_update(&mut app, file_node);
+        assert!(
+            app.decoded_image.is_some(),
+            "image is rebuilt from the cache: {:?}",
+            app.image_status
+        );
+        let cached = &app.image_dataset.as_ref().unwrap().1;
+        assert_eq!(dicom::trimmed_string(cached, tags::PATIENT_NAME).as_deref(), Some("Edited^Name"));
+
+        let other_file = element_node(&app, "z/test.dcm", tags::MANUFACTURER);
+        select_and_update(&mut app, other_file);
+        select_and_update(&mut app, file_node);
+        assert_eq!(app.decoded_image, None);
+        let status = app.image_status.clone().unwrap_or_default();
+        assert!(status.starts_with("Failed to read a/sub/test2.dcm"), "{status}");
+    }
+
+    #[test]
+    fn save_writes_nested_files() {
+        let (mut app, dir) = nested_app("save");
+        edit_element(&mut app, "a/sub/test2.dcm", tags::PATIENT_NAME, VR::PN, "Saved^Name");
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(status_text(&app), "Saved 1 file(s)");
+        assert!(app.modified_files.is_empty());
+        let saved = dicom_object::open_file(dir.0.join("a/sub/test2.dcm")).unwrap();
+        assert_eq!(dicom::trimmed_string(&saved, tags::PATIENT_NAME).as_deref(), Some("Saved^Name"));
+        assert!(saved.element(tags::PIXEL_DATA).is_ok());
+
+        app.undo_cmd();
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(status_text(&app), "Saved 1 file(s)");
     }
 }

@@ -1,8 +1,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::{fmt, fs, io};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+use std::{fmt, fs, thread};
 
 use anyhow::{Context, Result, bail};
 use dicom_core::header::Header;
@@ -14,19 +18,40 @@ use crate::tree_widget;
 
 pub type TagElement = dicom_core::DataElement<InMemDicomObject, Vec<u8>>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TagSource {
     pub tag: Tag,
-    pub filename: String,
+    /// File key, see `DicomData::datasets_by_filename`.
+    pub filename: Arc<str>,
 }
+
+pub type ProgressFn<'a> = &'a (dyn Fn(usize, usize) + Sync);
 
 #[derive(Debug, Default)]
 pub struct DicomData {
     root_path: PathBuf,
     root_is_dir: bool,
+    /// Headers (all elements before PixelData) keyed by the path relative to `root_path` with `/` separators; the bare
+    /// file name for a single-file input.
     datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
+    /// Modification time and size of each file at load (or last save), to detect changes on disk before saving.
+    file_stamps: HashMap<String, FileStamp>,
     num_values_and_max_length_by_tag: HashMap<Tag, TagStats>,
     skipped_files: Vec<SkippedFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let metadata = fs::metadata(path)?;
+    Ok(FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,41 +81,171 @@ struct SkippedFile {
 
 const MAX_LISTED_SKIPPED_FILES: usize = 3;
 
+#[derive(Debug, Default)]
+struct DirWalk {
+    /// File key and path, sorted per directory.
+    files: Vec<(String, PathBuf)>,
+    skipped: Vec<SkippedFile>,
+}
+
+fn is_hidden(name: &OsString) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
+}
+
+/// Collects the files below `root` without following symlinked directories; hidden entries and DICOMDIR are ignored.
+fn walk_dir(root: &Path) -> Result<DirWalk> {
+    let mut walk = DirWalk::default();
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        let entries = match fs::read_dir(&dir).and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>()) {
+            Ok(entries) => entries,
+            Err(err) if prefix.is_empty() => return Err(err).with_context(|| format!("failed to read directory {}", dir.display())),
+            Err(_) => {
+                walk.skipped.push(SkippedFile {
+                    name: format!("{prefix}/"),
+                    reason: SkipReason::Unreadable,
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<_> = entries.into_iter().map(|entry| (entry.file_name(), entry)).collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subdirs = Vec::new();
+        for (name, entry) in entries {
+            if is_hidden(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = name.to_str() else {
+                walk.skipped.push(SkippedFile {
+                    name: format!("{prefix}{}", name.to_string_lossy()),
+                    reason: SkipReason::NonUtf8Name,
+                });
+                continue;
+            };
+            let key = format!("{prefix}{name}");
+            let Ok(file_type) = entry.file_type() else {
+                walk.skipped.push(SkippedFile {
+                    name: key,
+                    reason: SkipReason::Unreadable,
+                });
+                continue;
+            };
+            if file_type.is_dir() {
+                subdirs.push((path, format!("{key}/")));
+            } else if name.eq_ignore_ascii_case("DICOMDIR") {
+                continue;
+            } else if file_type.is_file() || (file_type.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_file())) {
+                walk.files.push((key, path));
+            } else if file_type.is_symlink() && fs::metadata(&path).is_err() {
+                walk.skipped.push(SkippedFile {
+                    name: key,
+                    reason: SkipReason::Unreadable,
+                });
+            }
+        }
+        pending.extend(subdirs.into_iter().rev());
+    }
+    Ok(walk)
+}
+
+type Dataset = FileDicomObject<InMemDicomObject>;
+
+/// Reads the headers of `paths` on all available cores; results are in the order of `paths`.
+fn read_headers(paths: &[&Path], progress: Option<ProgressFn>) -> Vec<Result<(Dataset, FileStamp)>> {
+    let total = paths.len();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let num_threads = thread::available_parallelism().map_or(1, |n| n.get()).min(total).max(1);
+    let mut results: Vec<Option<Result<(Dataset, FileStamp)>>> = (0..total).map(|_| None).collect();
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..num_threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut read = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else { break };
+                        read.push((index, read_header_and_stamp(path)));
+                        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(progress) = progress {
+                            progress(done, total);
+                        }
+                    }
+                    read
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (index, result) in worker.join().expect("header reader thread panicked") {
+                results[index] = Some(result);
+            }
+        }
+    });
+    results.into_iter().map(|result| result.expect("every file is read once")).collect()
+}
+
+fn read_header_and_stamp(path: &Path) -> Result<(Dataset, FileStamp)> {
+    let stamp = file_stamp(path)?;
+    Ok((read_header(path)?, stamp))
+}
+
+fn read_header(path: &Path) -> Result<Dataset> {
+    Ok(dicom_object::OpenFileOptions::new().read_until(tags::PIXEL_DATA).open_file(path)?)
+}
+
+/// `header` with PixelData and all following elements of `full`, the whole file it was read from.
+pub fn with_pixel_data_of(header: &Dataset, full: &Dataset) -> Dataset {
+    let mut merged = header.clone();
+    for elem in full.iter().filter(|elem| elem.header().tag >= tags::PIXEL_DATA) {
+        merged.put(elem.clone());
+    }
+    merged
+}
+
 impl DicomData {
-    pub fn new(path: &Path, skip_pixel_data: bool) -> Result<Self> {
+    /// Loads the headers of a single file or of all files below a directory (recursively); `progress` is called with
+    /// the number of read and total files.
+    pub fn load(path: &Path, progress: Option<ProgressFn>) -> Result<Self> {
         let mut datasets_by_filename = BTreeMap::new();
+        let mut file_stamps = HashMap::new();
         let mut skipped_files = Vec::new();
         let root_is_dir = path.is_dir();
 
         if root_is_dir {
-            let mut dir_entries = fs::read_dir(path)
-                .and_then(|entries| entries.map(|res| res.map(|e| e.path())).collect::<Result<Vec<_>, io::Error>>())
-                .with_context(|| format!("failed to read directory {}", path.display()))?;
-            dir_entries.sort();
-
-            for entry_path in &dir_entries {
-                if entry_path.is_dir() {
-                    continue;
-                }
-
-                match read_dataset(entry_path, skip_pixel_data) {
-                    Ok((filename, dataset)) => {
-                        datasets_by_filename.insert(filename, dataset);
+            let walk = walk_dir(path)?;
+            skipped_files = walk.skipped;
+            let paths: Vec<&Path> = walk.files.iter().map(|(_, path)| path.as_path()).collect();
+            for ((key, path), result) in walk.files.iter().zip(read_headers(&paths, progress)) {
+                match result {
+                    Ok((dataset, stamp)) => {
+                        file_stamps.insert(key.clone(), stamp);
+                        datasets_by_filename.insert(key.clone(), dataset);
                     }
                     Err(_) => skipped_files.push(SkippedFile {
-                        name: display_filename(entry_path),
-                        reason: skip_reason(entry_path),
+                        name: key.clone(),
+                        reason: skip_reason(path),
                     }),
                 }
             }
+            skipped_files.sort_by(|a, b| a.name.cmp(&b.name));
 
             if datasets_by_filename.is_empty() {
                 bail!("no valid DICOM file found in directory {}", path.display());
             }
         } else {
-            let (filename, dataset) =
-                read_dataset(path, skip_pixel_data).with_context(|| format!("failed to read DICOM file {}", path.display()))?;
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("file name of {} is not valid UTF-8", path.display()))
+                .and_then(|filename| Ok((filename.to_string(), read_header_and_stamp(path)?)))
+                .with_context(|| format!("failed to read DICOM file {}", path.display()))?;
+            let (filename, (dataset, stamp)) = filename;
+            file_stamps.insert(filename.clone(), stamp);
             datasets_by_filename.insert(filename, dataset);
+            if let Some(progress) = progress {
+                progress(1, 1);
+            }
         }
 
         let num_values_and_max_length_by_tag = num_distinct_values_and_max_length_by_tag(&datasets_by_filename);
@@ -99,6 +254,7 @@ impl DicomData {
             root_path: PathBuf::from(path),
             root_is_dir,
             datasets_by_filename,
+            file_stamps,
             num_values_and_max_length_by_tag,
             skipped_files,
         })
@@ -133,34 +289,77 @@ impl DicomData {
         self.datasets_by_filename.len()
     }
 
-    pub fn dicom_obj_and_path_for_filename(&self, filename: &str) -> (Option<&FileDicomObject<InMemDicomObject>>, PathBuf) {
-        let path = if self.root_is_dir {
-            self.root_path.join(filename)
+    /// Header of the file `key`.
+    pub fn dataset(&self, key: &str) -> Option<&FileDicomObject<InMemDicomObject>> {
+        self.datasets_by_filename.get(key)
+    }
+
+    pub fn file_path(&self, key: &str) -> PathBuf {
+        if self.root_is_dir {
+            self.root_path.join(key)
         } else {
             self.root_path.clone()
-        };
-        (self.datasets_by_filename.get(filename), path)
+        }
+    }
+
+    /// The whole file `key` read from disk, with the (possibly edited) header in memory taking precedence.
+    pub fn full_dataset(&self, key: &str) -> Result<FileDicomObject<InMemDicomObject>> {
+        let header = self.dataset(key).context("file not loaded")?;
+        let path = fs::canonicalize(self.file_path(key))?;
+        let full = dicom_object::open_file(&path)?;
+        Ok(with_pixel_data_of(header, &full))
+    }
+
+    /// Writes the file `key` (header from memory, the rest from disk) atomically over its original, refusing if the
+    /// file changed on disk since it was loaded or last saved.
+    pub fn save_file(&mut self, key: &str) -> Result<()> {
+        if !self.datasets_by_filename.contains_key(key) {
+            bail!("file not loaded");
+        }
+        let path = fs::canonicalize(self.file_path(key))?;
+        if self.file_stamps.get(key) != Some(&file_stamp(&path)?) {
+            bail!("changed on disk since loading");
+        }
+        let dataset = self.full_dataset(key)?;
+        let file_name = path.file_name().context("no file name")?.to_string_lossy();
+        let temp_path = path.with_file_name(format!(".{file_name}.dcmtagger-tmp"));
+        let written = dataset
+            .write_to_file(&temp_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(fs::set_permissions(&temp_path, fs::metadata(&path)?.permissions())?))
+            .and_then(|()| Ok(fs::rename(&temp_path, &path)?));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        written?;
+        self.file_stamps.insert(key.to_string(), file_stamp(&path)?);
+        Ok(())
     }
 
     pub fn dicom_obj_for_source(&self, source: &TagSource) -> Option<&FileDicomObject<InMemDicomObject>> {
-        self.datasets_by_filename.get(&source.filename)
+        self.datasets_by_filename.get(&*source.filename)
     }
 
     pub fn dicom_obj_for_source_mut(&mut self, source: &TagSource) -> Option<&mut FileDicomObject<InMemDicomObject>> {
-        self.datasets_by_filename.get_mut(&source.filename)
+        self.datasets_by_filename.get_mut(&*source.filename)
     }
 
+    /// Directory tree (directories first, chains of single subdirectories merged) with the file subtrees below; for a
+    /// single file the root is its file node.
     pub fn tree_sorted_by_filename(&self) -> tree_widget::TreeWidget {
         let mut tree_widget = tree_widget::TreeWidget::new(self.root_path.display().to_string());
+        let root_id = tree_widget.root_id;
 
         if self.root_is_dir {
-            for (filename, dataset) in &self.datasets_by_filename {
-                let parent_id = tree_widget.add_child(filename, tree_widget.root_id, None);
-                read_data_into_tree(&mut tree_widget, filename, dataset, parent_id);
+            let mut root = DirNode::default();
+            for (key, dataset) in &self.datasets_by_filename {
+                root.insert(key, dataset);
             }
+            add_dir_children(&mut tree_widget, root_id, &root);
         } else if let Some((filename, dataset)) = self.datasets_by_filename.first_key_value() {
-            let parent_id = tree_widget.root_id;
-            read_data_into_tree(&mut tree_widget, filename, dataset, parent_id);
+            let file: Arc<str> = Arc::from(filename.as_str());
+            tree_widget.nodes[root_id].file = Some(file.clone());
+            read_data_into_tree(&mut tree_widget, &file, dataset, root_id);
         }
 
         tree_widget
@@ -243,6 +442,7 @@ impl DicomData {
         let mut tag_nodes_id_by_tag: BTreeMap<Tag, slotmap::DefaultKey> = BTreeMap::new();
 
         for (filename, dataset) in &self.datasets_by_filename {
+            let file: Arc<str> = Arc::from(filename.as_str());
             for elem in dataset.iter() {
                 let tag = elem.header().tag;
                 let Some(&(num_values, max_length)) = self.num_values_and_max_length_by_tag.get(&tag) else {
@@ -262,7 +462,7 @@ impl DicomData {
                 let element_text = tag_sorted_element_text(elem, filename, max_length);
                 let source = Some(TagSource {
                     tag,
-                    filename: filename.to_string(),
+                    filename: file.clone(),
                 });
                 tree_widget.add_child(&element_text, *tag_node_id, source);
             }
@@ -337,8 +537,6 @@ fn join_present(parts: impl IntoIterator<Item = Option<String>>) -> Option<Strin
 fn count_text(count: usize, singular: &str, plural: &str) -> String {
     format!("({count} {})", if count == 1 { singular } else { plural })
 }
-
-type Dataset = FileDicomObject<InMemDicomObject>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PatientKey {
@@ -556,8 +754,7 @@ fn add_series_nodes(
     let text = format!("{text} {}", count_text(series.files.len(), "file", "files"));
     let series_id = add_hierarchy_node(tree_widget, parent_id, &text);
     for &(filename, dataset) in &series.files {
-        let file_id = tree_widget.add_child(filename, series_id, None);
-        read_data_into_tree(tree_widget, filename, dataset, file_id);
+        add_file_node(tree_widget, series_id, filename, filename, dataset);
     }
 }
 
@@ -569,28 +766,8 @@ fn is_multi_frame(dataset: &FileDicomObject<InMemDicomObject>) -> bool {
         .is_some_and(|frames| frames > 1)
 }
 
-fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, FileDicomObject<InMemDicomObject>)> {
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .with_context(|| format!("file name of {} is not valid UTF-8", path.display()))?
-        .to_string();
-    let dataset = if skip_pixel_data {
-        dicom_object::OpenFileOptions::new()
-            .read_until(dicom_dictionary_std::tags::PIXEL_DATA)
-            .open_file(path)?
-    } else {
-        dicom_object::open_file(path)?
-    };
-
-    Ok((filename, dataset))
-}
-
-/// Determines why `read_dataset` failed for a file inside a directory.
+/// Determines why `read_header` failed for a file inside a directory.
 fn skip_reason(path: &Path) -> SkipReason {
-    if path.file_name().and_then(|n| n.to_str()).is_none() {
-        return SkipReason::NonUtf8Name;
-    }
     let mut header = Vec::with_capacity(DICOM_HEADER_LEN);
     let read_result = fs::File::open(path).and_then(|file| file.take(DICOM_HEADER_LEN as u64).read_to_end(&mut header));
     match read_result {
@@ -605,14 +782,61 @@ const DICOM_PREAMBLE_LEN: usize = 128;
 const DICOM_MAGIC: &[u8; 4] = b"DICM";
 const DICOM_HEADER_LEN: usize = DICOM_PREAMBLE_LEN + DICOM_MAGIC.len();
 
-fn display_filename(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+#[derive(Default)]
+struct DirNode<'a> {
+    dirs: BTreeMap<&'a str, DirNode<'a>>,
+    /// Base name, key and dataset.
+    files: Vec<(&'a str, &'a str, &'a Dataset)>,
+    num_files: usize,
+}
+
+impl<'a> DirNode<'a> {
+    fn insert(&mut self, key: &'a str, dataset: &'a Dataset) {
+        let mut dir = self;
+        let mut components = key.split('/').peekable();
+        while let Some(component) = components.next() {
+            dir.num_files += 1;
+            if components.peek().is_none() {
+                dir.files.push((component, key, dataset));
+            } else {
+                dir = dir.dirs.entry(component).or_default();
+            }
+        }
+    }
+}
+
+fn add_dir_children(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, dir: &DirNode) {
+    for (&name, mut subdir) in &dir.dirs {
+        let mut path = name.to_string();
+        while subdir.files.is_empty()
+            && subdir.dirs.len() == 1
+            && let Some((&name, only_child)) = subdir.dirs.first_key_value()
+        {
+            path.push('/');
+            path.push_str(name);
+            subdir = only_child;
+        }
+        let text = format!("{path}/ {}", count_text(subdir.num_files, "file", "files"));
+        let dir_id = tree_widget.add_child(&text, parent_id, None);
+        add_dir_children(tree_widget, dir_id, subdir);
+    }
+    let mut files = dir.files.clone();
+    files.sort_by_key(|&(name, _, _)| name);
+    for (name, key, dataset) in files {
+        add_file_node(tree_widget, parent_id, name, key, dataset);
+    }
+}
+
+fn add_file_node(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, text: &str, key: &str, dataset: &Dataset) {
+    let file: Arc<str> = Arc::from(key);
+    let file_id = tree_widget.add_child(text, parent_id, None);
+    tree_widget.nodes[file_id].file = Some(file.clone());
+    read_data_into_tree(tree_widget, &file, dataset, file_id);
 }
 
 fn read_data_into_tree(
     tree_widget: &mut tree_widget::TreeWidget,
-    filename: &str,
+    filename: &Arc<str>,
     dataset: &FileDicomObject<InMemDicomObject>,
     parent_id: slotmap::DefaultKey,
 ) {
@@ -677,18 +901,18 @@ pub fn element_text(elem: &dicom_core::DataElement<InMemDicomObject>, tag: Tag) 
     )
 }
 
-fn text_and_source(filename: &str, elem: &dicom_core::DataElement<InMemDicomObject>, tag: Tag) -> (String, Option<TagSource>) {
+fn text_and_source(filename: &Arc<str>, elem: &dicom_core::DataElement<InMemDicomObject>, tag: Tag) -> (String, Option<TagSource>) {
     let element_text = element_text(elem, tag);
     let source = Some(TagSource {
         tag,
-        filename: filename.to_string(),
+        filename: filename.clone(),
     });
     (element_text, source)
 }
 
 fn read_seq(
     tree_widget: &mut tree_widget::TreeWidget,
-    filename: &str,
+    filename: &Arc<str>,
     seq: &dicom_core::value::DataSetSequence<InMemDicomObject>,
     parent_id: slotmap::DefaultKey,
 ) {
@@ -928,8 +1152,8 @@ fn max_defined_length(lengths: &HashSet<u32>) -> Option<u32> {
 mod tests {
     use super::*;
     use dicom_core::{DataElement, PrimitiveValue, VR};
+    use std::io::Write;
     use std::path::Path;
-    use std::time::Instant;
 
     fn text_element(value: &str) -> TagElement {
         DataElement::new(dicom_dictionary_std::tags::PATIENT_NAME, VR::PN, PrimitiveValue::from(value))
@@ -1050,11 +1274,11 @@ mod tests {
         assert_real_test_dcm();
         let dir = temp_test_dir("skip");
         fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
-        fs::write(dir.join(".DS_Store"), b"junk").unwrap();
         fs::write(dir.join("notes.txt"), b"not a dicom file").unwrap();
+        fs::write(dir.join("readme.md"), b"not a dicom file").unwrap();
         fs::create_dir(dir.join("subdir")).unwrap();
 
-        let dicom_data = DicomData::new(&dir, false).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
         let tree = dicom_data.tree_sorted_by_filename();
         fs::remove_dir_all(&dir).unwrap();
 
@@ -1062,11 +1286,11 @@ mod tests {
         assert_eq!(dicom_data.num_files(), 1);
         assert_eq!(
             skipped_names_and_reasons(&dicom_data),
-            vec![(".DS_Store", SkipReason::NotDicom), ("notes.txt", SkipReason::NotDicom)]
+            vec![("notes.txt", SkipReason::NotDicom), ("readme.md", SkipReason::NotDicom)]
         );
         assert_eq!(
             dicom_data.skipped_files_message().as_deref(),
-            Some("Skipped 2 files (not DICOM): .DS_Store, notes.txt")
+            Some("Skipped 2 files (not DICOM): notes.txt, readme.md")
         );
     }
 
@@ -1091,7 +1315,7 @@ mod tests {
         fs::write(dir.join("c.dcm"), &bytes[..DICOM_HEADER_LEN]).unwrap();
         fs::write(dir.join("empty.dcm"), b"").unwrap();
 
-        let dicom_data = DicomData::new(&dir, false).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(dicom_data.num_files(), 1);
@@ -1126,7 +1350,7 @@ mod tests {
         }
         fs::write(dir.join("notes.txt"), b"not a dicom file").unwrap();
 
-        let dicom_data = DicomData::new(&dir, true).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(dicom_data.num_files(), 1);
@@ -1143,7 +1367,7 @@ mod tests {
     #[test]
     fn test_new_without_invalid_files_has_no_skip_message() {
         assert_real_test_dcm();
-        let dicom_data = DicomData::new(Path::new(TEST_DCM), false).unwrap();
+        let dicom_data = DicomData::load(Path::new(TEST_DCM), None).unwrap();
         assert_eq!(dicom_data.num_files(), 1);
         assert_eq!(dicom_data.skipped_files_message(), None);
     }
@@ -1153,7 +1377,7 @@ mod tests {
         let dir = temp_test_dir("empty");
         fs::write(dir.join(".DS_Store"), b"junk").unwrap();
 
-        let result = DicomData::new(&dir, false);
+        let result = DicomData::load(&dir, None);
         fs::remove_dir_all(&dir).unwrap();
 
         let err = result.unwrap_err().to_string();
@@ -1166,7 +1390,7 @@ mod tests {
         let file = dir.join(".DS_Store");
         fs::write(&file, b"junk").unwrap();
 
-        let result = DicomData::new(&file, true);
+        let result = DicomData::load(&file, None);
         fs::remove_dir_all(&dir).unwrap();
 
         let err = result.unwrap_err().to_string();
@@ -1198,7 +1422,7 @@ mod tests {
             return;
         }
 
-        let dicom_data = DicomData::new(&dir, true).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(dicom_data.num_files(), 1);
@@ -1226,7 +1450,7 @@ mod tests {
             return;
         };
 
-        let result = DicomData::new(&file, true);
+        let result = DicomData::load(&file, None);
         fs::remove_dir_all(&dir).unwrap();
 
         let err = format!("{:#}", result.unwrap_err());
@@ -1235,7 +1459,7 @@ mod tests {
 
     #[test]
     fn test_new_fails_on_missing_path() {
-        assert!(DicomData::new(Path::new("does/not/exist.dcm"), false).is_err());
+        assert!(DicomData::load(Path::new("does/not/exist.dcm"), None).is_err());
     }
 
     #[test]
@@ -1285,13 +1509,13 @@ mod tests {
         let dir = temp_test_dir("dir-save");
         fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
 
-        let dicom_data = DicomData::new(&dir, false).unwrap();
-        let (dataset, path) = dicom_data.dicom_obj_and_path_for_filename("a.dcm");
-        let write_result = dataset.unwrap().write_to_file(&path);
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+        let path = dicom_data.file_path("a.dcm");
+        let write_result = dicom_data.save_file("a.dcm");
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(path, dir.join("a.dcm"));
-        assert!(write_result.is_ok());
+        assert!(write_result.is_ok(), "{write_result:?}");
     }
 
     #[test]
@@ -1302,10 +1526,10 @@ mod tests {
         let _ = fs::remove_dir_all(&renamed);
         fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
 
-        let dicom_data = DicomData::new(&dir, false).unwrap();
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
         fs::rename(&dir, &renamed).unwrap();
-        let (dataset, path) = dicom_data.dicom_obj_and_path_for_filename("a.dcm");
-        let write_result = dataset.unwrap().write_to_file(&path);
+        let path = dicom_data.file_path("a.dcm");
+        let write_result = dicom_data.save_file("a.dcm");
         let tree = dicom_data.tree_sorted_by_filename();
         let file_at_dir_path = dir.exists();
         let _ = fs::remove_file(&dir);
@@ -1324,12 +1548,11 @@ mod tests {
         let file = dir.join("a.dcm");
         fs::copy(TEST_DCM, &file).unwrap();
 
-        let dicom_data = DicomData::new(&file, false).unwrap();
+        let dicom_data = DicomData::load(&file, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
-        let (dataset, path) = dicom_data.dicom_obj_and_path_for_filename("a.dcm");
 
-        assert!(dataset.is_some());
-        assert_eq!(path, file);
+        assert!(dicom_data.dataset("a.dcm").is_some());
+        assert_eq!(dicom_data.file_path("a.dcm"), file);
     }
 
     fn in_mem_dataset(elements: Vec<TagElement>) -> FileDicomObject<InMemDicomObject> {
@@ -1355,7 +1578,7 @@ mod tests {
             root_is_dir: false,
             num_values_and_max_length_by_tag: num_distinct_values_and_max_length_by_tag(&datasets_by_filename),
             datasets_by_filename,
-            skipped_files: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1384,18 +1607,17 @@ mod tests {
     }
 
     /// Hierarchy node texts indented by depth, down to the file nodes.
-    fn outline(dicom_data: &DicomData, tree: &tree_widget::TreeWidget) -> Vec<String> {
-        fn walk(dicom_data: &DicomData, tree: &tree_widget::TreeWidget, id: tree_widget::Id, depth: usize, out: &mut Vec<String>) {
+    fn outline(tree: &tree_widget::TreeWidget) -> Vec<String> {
+        fn walk(tree: &tree_widget::TreeWidget, id: tree_widget::Id, depth: usize, out: &mut Vec<String>) {
             for &child in &tree.nodes[id].children {
-                let text = &tree.nodes[child].text;
-                out.push(format!("{}{text}", "  ".repeat(depth)));
-                if !dicom_data.datasets_by_filename.contains_key(text) {
-                    walk(dicom_data, tree, child, depth + 1, out);
+                out.push(format!("{}{}", "  ".repeat(depth), tree.nodes[child].text));
+                if tree.nodes[child].file.is_none() {
+                    walk(tree, child, depth + 1, out);
                 }
             }
         }
         let mut out = Vec::new();
-        walk(dicom_data, tree, tree.root_id, 0, &mut out);
+        walk(tree, tree.root_id, 0, &mut out);
         out
     }
 
@@ -1447,7 +1669,7 @@ mod tests {
         let dicom_data = sample_study_data();
         let tree = dicom_data.tree_sorted_by_study(false);
         assert_eq!(
-            outline(&dicom_data, &tree),
+            outline(&tree),
             [
                 "Patient Adams^Ann (ID 2) (1 study)",
                 "  Study Head (1 series)",
@@ -1472,7 +1694,7 @@ mod tests {
         let dicom_data = sample_study_data();
         let tree = dicom_data.tree_sorted_by_study(true);
         assert_eq!(
-            outline(&dicom_data, &tree),
+            outline(&tree),
             [
                 "Study Head · Series 5 CT Brain · Adams^Ann (ID 2) (1 file)",
                 "  e.dcm",
@@ -1509,7 +1731,7 @@ mod tests {
         ]);
         let tree = dicom_data.tree_sorted_by_study(true);
         assert_eq!(
-            outline(&dicom_data, &tree),
+            outline(&tree),
             [
                 "Study CT Thorax · Doe^John (2 series)",
                 "  Series 1 (1 file)",
@@ -1531,10 +1753,7 @@ mod tests {
         ];
         let dicom_data = dir_data_from(vec![("a.dcm", study_dataset(&common)), ("b.dcm", study_dataset(&common))]);
         let tree = dicom_data.tree_sorted_by_study(true);
-        assert_eq!(
-            outline(&dicom_data, &tree),
-            ["Study 1.1 · Series CT · Doe^John (2 files)", "  a.dcm", "  b.dcm"]
-        );
+        assert_eq!(outline(&tree), ["Study 1.1 · Series CT · Doe^John (2 files)", "  a.dcm", "  b.dcm"]);
     }
 
     #[test]
@@ -1545,7 +1764,7 @@ mod tests {
             let is_file_or_below = tree
                 .ancestors_and_self(id)
                 .iter()
-                .any(|&ancestor| dicom_data.datasets_by_filename.contains_key(&tree.nodes[ancestor].text));
+                .any(|&ancestor| tree.nodes[ancestor].file.is_some());
             assert_eq!(tree.is_open(&id), !is_file_or_below, "{}", node.text);
         }
     }
@@ -1568,7 +1787,7 @@ mod tests {
         ]);
         let tree = dicom_data.tree_sorted_by_study(true);
         assert_eq!(
-            outline(&dicom_data, &tree)[1..],
+            outline(&tree)[1..],
             ["  f.dcm", "  c.dcm", "  e.dcm", "  b.dcm", "  a.dcm", "  d.dcm"]
         );
     }
@@ -1589,7 +1808,7 @@ mod tests {
         ]);
         let tree = dicom_data.tree_sorted_by_study(false);
         assert_eq!(
-            outline(&dicom_data, &tree),
+            outline(&tree),
             [
                 "Patient Zed (1 study)",
                 "  Unknown study (1 series)",
@@ -1614,13 +1833,8 @@ mod tests {
             ]
         );
         let tree = dicom_data.tree_sorted_by_study(true);
-        assert_eq!(
-            outline(&dicom_data, &tree).last().map(String::as_str),
-            Some("  a.dcm"),
-            "{:?}",
-            outline(&dicom_data, &tree)
-        );
-        assert!(outline(&dicom_data, &tree).contains(&"Unknown study · Unknown series · Unknown patient (1 file)".to_string()));
+        assert_eq!(outline(&tree).last().map(String::as_str), Some("  a.dcm"), "{:?}", outline(&tree));
+        assert!(outline(&tree).contains(&"Unknown study · Unknown series · Unknown patient (1 file)".to_string()));
     }
 
     #[test]
@@ -1666,7 +1880,7 @@ mod tests {
             let mut subtrees: Vec<_> = tree
                 .nodes
                 .iter()
-                .filter(|(_, node)| dicom_data.datasets_by_filename.contains_key(&node.text))
+                .filter(|(_, node)| node.file.is_some())
                 .map(|(id, _)| subtree_texts(tree, id))
                 .collect();
             subtrees.sort();
@@ -1921,7 +2135,7 @@ mod tests {
         for (value, expected) in [("Smith^Jonathan", (2, Some(14))), ("Doe^John", (1, None))] {
             let source = TagSource {
                 tag,
-                filename: "a.dcm".to_string(),
+                filename: "a.dcm".into(),
             };
             dicom_data
                 .dicom_obj_for_source_mut(&source)
@@ -2077,37 +2291,436 @@ mod tests {
         assert_eq!(num_distinct_values(tag, elements), 3);
     }
 
-    #[test]
-    fn test_tree_sorted_by_tag_timing() {
-        let test_path = Path::new("spine-phantom");
+    fn copy_test_dcm(dir: &Path, key: &str) -> PathBuf {
+        let path = dir.join(key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(TEST_DCM, &path).unwrap();
+        path
+    }
 
-        // Skip test if path doesn't exist
-        if !test_path.exists() {
-            println!("Test path '{}' does not exist, skipping test", test_path.display());
+    fn keys(dicom_data: &DicomData) -> Vec<&str> {
+        dicom_data.datasets_by_filename.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn test_load_reads_nested_directories_with_relative_path_keys() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("nested");
+        for key in ["b.dcm", "sub/a.dcm", "sub/deeper/c.dcm", "other/a.dcm"] {
+            copy_test_dcm(&dir, key);
+        }
+        fs::create_dir_all(dir.join("empty/also-empty")).unwrap();
+        fs::write(dir.join("sub/notes.txt"), b"not a dicom file").unwrap();
+        fs::create_dir_all(dir.join("only-junk")).unwrap();
+        fs::write(dir.join("only-junk/x.txt"), b"junk").unwrap();
+
+        let progress_calls = std::sync::Mutex::new(Vec::new());
+        let progress = |done: usize, total: usize| progress_calls.lock().unwrap().push((done, total));
+        let dicom_data = DicomData::load(&dir, Some(&progress)).unwrap();
+        let tree = dicom_data.tree_sorted_by_filename();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(keys(&dicom_data), ["b.dcm", "other/a.dcm", "sub/a.dcm", "sub/deeper/c.dcm"]);
+        assert_eq!(dicom_data.file_path("sub/deeper/c.dcm"), dir.join("sub/deeper/c.dcm"));
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            [("only-junk/x.txt", SkipReason::NotDicom), ("sub/notes.txt", SkipReason::NotDicom)]
+        );
+        let mut calls = progress_calls.into_inner().unwrap();
+        calls.sort();
+        assert_eq!(calls, (1..=6).map(|done| (done, 6)).collect::<Vec<_>>());
+        assert_eq!(
+            root_child_texts(&tree),
+            ["other/ (1 file)", "sub/ (2 files)", "b.dcm"],
+            "empty directories and directories without DICOM files have no node"
+        );
+    }
+
+    #[test]
+    fn test_load_ignores_hidden_entries_and_dicomdir_silently() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("hidden");
+        copy_test_dcm(&dir, "a.dcm");
+        copy_test_dcm(&dir, ".hidden.dcm");
+        copy_test_dcm(&dir, ".git/b.dcm");
+        copy_test_dcm(&dir, "sub/.c.dcm");
+        fs::write(dir.join(".DS_Store"), b"junk").unwrap();
+        fs::write(dir.join("DICOMDIR"), b"junk").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/DicomDir"), b"junk").unwrap();
+
+        let dicom_data = DicomData::load(&dir, None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(keys(&dicom_data), ["a.dcm"]);
+        assert_eq!(dicom_data.skipped_files_message(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_follows_symlinked_files_but_not_directories() {
+        use std::os::unix::fs::symlink;
+        assert_real_test_dcm();
+        let dir = temp_test_dir("symlinks");
+        let real = copy_test_dcm(&dir, "real/a.dcm");
+        symlink(dir.join("real"), dir.join("linked-dir")).unwrap();
+        symlink(&dir, dir.join("real/loop")).unwrap();
+        symlink(&real, dir.join("linked.dcm")).unwrap();
+        symlink(dir.join("missing.dcm"), dir.join("broken.dcm")).unwrap();
+
+        let dicom_data = DicomData::load(&dir, None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(keys(&dicom_data), ["linked.dcm", "real/a.dcm"]);
+        assert_eq!(skipped_names_and_reasons(&dicom_data), [("broken.dcm", SkipReason::Unreadable)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_writes_through_a_symlinked_file() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("symlink-save");
+        let real = copy_test_dcm(&dir, "real/a.dcm");
+        std::os::unix::fs::symlink(&real, dir.join("linked.dcm")).unwrap();
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+        dicom_data.datasets_by_filename.remove("real/a.dcm");
+        set_patient_name(&mut dicom_data, "linked.dcm", "Linked^Name");
+
+        let result = dicom_data.save_file("linked.dcm");
+        let link_is_symlink = fs::symlink_metadata(dir.join("linked.dcm")).unwrap().file_type().is_symlink();
+        let saved_name = patient_name_on_disk(&real);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(link_is_symlink);
+        assert_eq!(saved_name, "Linked^Name");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_reports_directory_with_non_utf8_name_once() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_real_test_dcm();
+        let dir = temp_test_dir("non-utf8-subdir");
+        copy_test_dcm(&dir, "a.dcm");
+        let bad_dir = dir.join("sub").join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        if let Err(err) = fs::create_dir_all(&bad_dir) {
+            eprintln!("skipping test: file system rejects non-UTF-8 file names ({err})");
+            fs::remove_dir_all(&dir).unwrap();
             return;
         }
+        fs::copy(TEST_DCM, bad_dir.join("x.dcm")).unwrap();
+        fs::copy(TEST_DCM, bad_dir.join("y.dcm")).unwrap();
 
-        println!("Loading DICOM data from: {}", test_path.display());
+        let dicom_data = DicomData::load(&dir, None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
 
-        // Measure DicomData creation time
-        let load_start = Instant::now();
-        let dicom_data = match DicomData::new(test_path, true) {
-            Ok(data) => data,
-            Err(e) => {
-                println!("Failed to load DICOM data: {}", e);
-                return;
+        assert_eq!(keys(&dicom_data), ["a.dcm"]);
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            [("sub/bad\u{FFFD}", SkipReason::NonUtf8Name)]
+        );
+    }
+
+    #[test]
+    fn test_load_accepts_trailing_slash_and_dot_paths() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("trailing");
+        copy_test_dcm(&dir, "sub/a.dcm");
+        let with_slash = PathBuf::from(format!("{}/", dir.display()));
+        let with_dot = dir.join(".");
+
+        let loaded = [&with_slash, &with_dot].map(|path| DicomData::load(path, None).unwrap());
+        let canonical_paths = loaded
+            .each_ref()
+            .map(|dicom_data| fs::canonicalize(dicom_data.file_path("sub/a.dcm")).unwrap());
+        let expected = fs::canonicalize(dir.join("sub/a.dcm")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        for (dicom_data, path) in loaded.iter().zip(canonical_paths) {
+            assert_eq!(keys(dicom_data), ["sub/a.dcm"]);
+            assert_eq!(path, expected);
+        }
+    }
+
+    #[test]
+    fn test_tree_sorted_by_filename_shows_directories_first_with_merged_chains() {
+        let dataset = || in_mem_dataset(vec![text_element("Doe^John")]);
+        let dicom_data = dir_data_from(
+            [
+                "z.dcm",
+                "a/y.dcm",
+                "a/x.dcm",
+                "a-b/k.dcm",
+                "b/c/d/f.dcm",
+                "b/c/d/e.dcm",
+                "m/n/g.dcm",
+                "m/h.dcm",
+            ]
+            .into_iter()
+            .map(|key| (key, dataset()))
+            .collect(),
+        );
+        let tree = dicom_data.tree_sorted_by_filename();
+        assert_eq!(
+            outline(&tree),
+            [
+                "a/ (2 files)",
+                "  x.dcm",
+                "  y.dcm",
+                "a-b/ (1 file)",
+                "  k.dcm",
+                "b/c/d/ (2 files)",
+                "  e.dcm",
+                "  f.dcm",
+                "m/ (2 files)",
+                "  n/ (1 file)",
+                "    g.dcm",
+                "  h.dcm",
+                "z.dcm",
+            ]
+        );
+        assert_eq!(
+            outline_file_keys(&tree),
+            [
+                "a/x.dcm",
+                "a/y.dcm",
+                "a-b/k.dcm",
+                "b/c/d/e.dcm",
+                "b/c/d/f.dcm",
+                "m/n/g.dcm",
+                "m/h.dcm",
+                "z.dcm"
+            ]
+        );
+    }
+
+    /// File keys of the file nodes in tree order.
+    fn outline_file_keys(tree: &tree_widget::TreeWidget) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut stack = vec![tree.root_id];
+        while let Some(id) = stack.pop() {
+            match &tree.nodes[id].file {
+                Some(file) => keys.push(file.to_string()),
+                None => stack.extend(tree.nodes[id].children.iter().rev()),
             }
+        }
+        keys
+    }
+
+    #[test]
+    fn test_tree_sorted_by_filename_flat_directory_and_single_file_are_unchanged() {
+        let dataset = || in_mem_dataset(vec![text_element("Doe^John")]);
+        let flat = dir_data_from(vec![("b.dcm", dataset()), ("a.dcm", dataset())]);
+        let tree = flat.tree_sorted_by_filename();
+        assert_eq!(root_child_texts(&tree), ["a.dcm", "b.dcm"]);
+        assert_eq!(outline_file_keys(&tree), ["a.dcm", "b.dcm"]);
+
+        let single = dicom_data_from("dir/a.dcm", vec![("a.dcm", dataset())]);
+        let tree = single.tree_sorted_by_filename();
+        assert_eq!(tree.nodes[tree.root_id].file.as_deref(), Some("a.dcm"));
+        assert!(is_filename_tree(&tree));
+    }
+
+    #[test]
+    fn test_tag_and_study_orders_label_files_by_relative_path() {
+        let patient = |name: &str| study_dataset(&[(tags::PATIENT_ID, "1"), (tags::PATIENT_NAME, name)]);
+        let dicom_data = dir_data_from(vec![("s1/a.dcm", patient("Doe^John")), ("s2/a.dcm", patient("Doe^Jane"))]);
+
+        let tree = dicom_data.tree_sorted_by_tag(1);
+        let texts: Vec<&str> = tree.nodes.values().map(|node| node.text.as_str()).collect();
+        assert!(texts.contains(&"Doe^John[8] - s1/a.dcm"), "{texts:?}");
+        assert!(texts.contains(&"Doe^Jane[8] - s2/a.dcm"), "{texts:?}");
+
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&tree),
+            [
+                "Unknown study · Unknown series · Doe^John (ID 1) (2 files)",
+                "  s1/a.dcm",
+                "  s2/a.dcm"
+            ]
+        );
+        assert_eq!(outline_file_keys(&tree), ["s1/a.dcm", "s2/a.dcm"]);
+    }
+
+    #[test]
+    fn test_dir_node_text_is_not_colored_as_a_tag_group() {
+        let spans = crate::theme::node_spans("0010/ (2 files)", 2);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style, crate::theme::node_spans("x.dcm", 2)[0].style);
+    }
+
+    fn patient_name_on_disk(path: &Path) -> String {
+        trimmed_string(&dicom_object::open_file(path).unwrap(), tags::PATIENT_NAME).unwrap_or_default()
+    }
+
+    fn set_patient_name(dicom_data: &mut DicomData, key: &str, name: &str) {
+        let source = TagSource {
+            tag: tags::PATIENT_NAME,
+            filename: key.into(),
         };
-        let load_duration = load_start.elapsed();
-        println!("DicomData::new() execution time: {:?}", load_duration);
-        println!("Loaded {} datasets", dicom_data.datasets_by_filename.len());
+        dicom_data
+            .dicom_obj_for_source_mut(&source)
+            .unwrap()
+            .put_element(text_element(name));
+    }
 
-        // Measure tree_sorted_by_tag execution time
-        let tree_start = Instant::now();
-        let _tree = dicom_data.tree_sorted_by_tag(0);
-        let tree_duration = tree_start.elapsed();
-        println!("tree_sorted_by_tag() execution time: {:?}", tree_duration);
+    #[test]
+    fn test_load_reads_headers_only_and_full_dataset_adds_pixel_data() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("headers-only");
+        copy_test_dcm(&dir, "sub/a.dcm");
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+        set_patient_name(&mut dicom_data, "sub/a.dcm", "Edited^Name");
 
-        println!("Total execution time: {:?}", load_duration + tree_duration);
+        let header_has_pixel_data = dicom_data.dataset("sub/a.dcm").unwrap().element(tags::PIXEL_DATA).is_ok();
+        let full = dicom_data.full_dataset("sub/a.dcm");
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(!header_has_pixel_data);
+        let full = full.unwrap();
+        let original = dicom_object::open_file(TEST_DCM).unwrap();
+        assert_eq!(
+            full.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap(),
+            original.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap()
+        );
+        assert_eq!(trimmed_string(&full, tags::PATIENT_NAME).as_deref(), Some("Edited^Name"));
+        assert!(dicom_data.full_dataset("missing.dcm").is_err());
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn test_save_file_keeps_pixel_data_and_trailing_elements() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("save-full");
+        let path = dir.join("sub/a.dcm");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = dicom_object::open_file(TEST_DCM).unwrap();
+        original.put(dicom_core::DataElement::new(
+            tags::DATA_SET_TRAILING_PADDING,
+            VR::OB,
+            PrimitiveValue::from(vec![0_u8; 4]),
+        ));
+        original.write_to_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+        set_patient_name(&mut dicom_data, "sub/a.dcm", "Saved^Name");
+
+        let result = dicom_data.save_file("sub/a.dcm");
+        let saved = dicom_object::open_file(&path).unwrap();
+        let dir_entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        #[cfg(unix)]
+        let saved_mode = mode(&path);
+        set_patient_name(&mut dicom_data, "sub/a.dcm", "Second^Save");
+        let second_result = dicom_data.save_file("sub/a.dcm");
+        let second_name = patient_name_on_disk(&path);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(trimmed_string(&saved, tags::PATIENT_NAME).as_deref(), Some("Saved^Name"));
+        assert_eq!(
+            saved.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap(),
+            original.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap()
+        );
+        assert!(saved.element(tags::DATA_SET_TRAILING_PADDING).is_ok());
+        assert_eq!(dir_entries, ["a.dcm"], "no temporary file left");
+        #[cfg(unix)]
+        assert_eq!(saved_mode, 0o640);
+        assert!(second_result.is_ok(), "saving again after a save: {second_result:?}");
+        assert_eq!(second_name, "Second^Save");
+    }
+
+    #[test]
+    fn test_save_file_refuses_when_file_changed_or_vanished_on_disk() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("save-changed");
+        let changed = copy_test_dcm(&dir, "sub/changed.dcm");
+        let deleted = copy_test_dcm(&dir, "sub/deleted.dcm");
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+        set_patient_name(&mut dicom_data, "sub/changed.dcm", "Not^Saved");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&changed)
+            .unwrap()
+            .write_all(b"xx")
+            .unwrap();
+        fs::remove_file(&deleted).unwrap();
+
+        let changed_result = dicom_data.save_file("sub/changed.dcm");
+        let deleted_result = dicom_data.save_file("sub/deleted.dcm");
+        let changed_bytes = fs::read(&changed).unwrap();
+        let deleted_exists = deleted.exists();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let err = format!("{:#}", changed_result.unwrap_err());
+        assert!(err.contains("changed on disk since loading"), "{err}");
+        assert_eq!(changed_bytes.len() as u64, fs::metadata(TEST_DCM).unwrap().len() + 2);
+        assert!(deleted_result.is_err());
+        assert!(!deleted_exists);
+    }
+}
+
+#[cfg(test)]
+mod load_timing {
+    use super::*;
+    use std::time::Instant;
+
+    const BENCH_DIR_ENV: &str = "DCMTAGGER_BENCH_DIR";
+
+    fn tree_stats(tree: &tree_widget::TreeWidget) -> String {
+        let text_bytes: usize = tree.nodes.values().map(|node| node.text.capacity()).sum();
+        let child_bytes: usize = tree
+            .nodes
+            .values()
+            .map(|node| node.children.capacity() * size_of::<tree_widget::Id>())
+            .sum();
+        let estimate = tree.nodes.len() * size_of::<tree_widget::TreeNode>() + text_bytes + child_bytes;
+        format!("{} nodes, ~{} MiB", tree.nodes.len(), estimate >> 20)
+    }
+
+    /// Prints load and tree build times for a (large) directory, e.g.
+    /// `DCMTAGGER_BENCH_DIR=/path/to/data cargo test --release load_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a directory in DCMTAGGER_BENCH_DIR"]
+    fn directory_load_timing() {
+        let Some(path) = std::env::var_os(BENCH_DIR_ENV).map(PathBuf::from).filter(|p| p.exists()) else {
+            println!("{BENCH_DIR_ENV} not set or missing, skipping");
+            return;
+        };
+        let start = Instant::now();
+        let dicom_data = DicomData::load(&path, None).unwrap();
+        println!(
+            "load: {:?} for {} files ({} skipped), {} threads",
+            start.elapsed(),
+            dicom_data.num_files(),
+            dicom_data.skipped_files.len(),
+            thread::available_parallelism().map_or(1, |n| n.get())
+        );
+        let builds: [(&str, &dyn Fn() -> tree_widget::TreeWidget); 5] = [
+            ("1 directory", &|| dicom_data.tree_sorted_by_filename()),
+            ("2 tag", &|| dicom_data.tree_sorted_by_tag(0)),
+            ("3 tag diffs", &|| dicom_data.tree_sorted_by_tag(1)),
+            ("4 study compact", &|| dicom_data.tree_sorted_by_study(true)),
+            ("4 study all levels", &|| dicom_data.tree_sorted_by_study(false)),
+        ];
+        for (name, build) in builds {
+            let start = Instant::now();
+            let tree = build();
+            let elapsed = start.elapsed();
+            println!("order {name}: {elapsed:?}, {}", tree_stats(&tree));
+        }
     }
 }

@@ -10,20 +10,49 @@ mod tree_widget;
 
 use app::{App, AppParameter};
 use clap::Parser;
+use dicom::DicomData;
 use ratatui::crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
 };
-use std::io;
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 fn main() -> anyhow::Result<()> {
     let args = AppParameter::parse();
+    let dicom_data = load_with_progress(Path::new(&args.input_path))?;
     let mut terminal = ratatui::init();
     enable_bracketed_paste();
-    let app_result = App::new(args).and_then(|mut app| Ok(app.run(&mut terminal)?));
+    let app_result = App::new(args, dicom_data).run(&mut terminal);
     disable_bracketed_paste();
     ratatui::restore();
-    app_result.map_err(|e| e.context("app error"))
+    app_result.map_err(|e| anyhow::Error::from(e).context("app error"))
+}
+
+/// Loads `path`, printing the progress to stderr if it is a terminal.
+fn load_with_progress(path: &Path) -> anyhow::Result<DicomData> {
+    if !io::stderr().is_terminal() {
+        return DicomData::load(path, None);
+    }
+    let last_print: Mutex<Option<Instant>> = Mutex::new(None);
+    let progress = |done: usize, total: usize| {
+        let Ok(mut last_print) = last_print.lock() else { return };
+        if last_print.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL) {
+            *last_print = Some(Instant::now());
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\rLoading {done}/{total} files…");
+            let _ = stderr.flush();
+        }
+    };
+    let result = DicomData::load(path, Some(&progress));
+    if last_print.lock().is_ok_and(|last| last.is_some()) {
+        eprint!("\r\x1b[2K");
+    }
+    result
 }
 
 fn enable_bracketed_paste() {

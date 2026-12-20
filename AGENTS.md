@@ -31,13 +31,15 @@ CI (`.github/workflows/ci.yml`) checks fmt, clippy (`--release`, `-D warnings`),
 
 ```sh
 cargo build
-cargo run -- <file.dcm | directory> [-d|--debug] [-s|--skip-pixel-data]
+cargo run -- <file.dcm | directory> [-d|--debug]
 cargo test
 ```
 
 - The app is an interactive TUI (ratatui/crossterm) and cannot meaningfully run headless. Do not launch it as an agent; verify behavior through tests.
 - Test data: `testdata/test.dcm`, `testdata/test2.dcm` (Git LFS, see `.gitattributes`; CI checks out with `lfs: true`), used by the app tests. `local_testdata/` is gitignored.
 - `kitty_image::frame_timing::per_frame_timing` is `#[ignore]`d; it prints decode/RGB/upload timings for the multi-frame file in `DCMTAGGER_BENCH_FILE` (`cargo test --release frame_timing -- --ignored --nocapture`).
+- `dicom::load_timing::directory_load_timing` is `#[ignore]`d; it prints the load time, the build times of sort orders 1–4 and node counts
+  (with a rough tree memory estimate) for the directory in `DCMTAGGER_BENCH_DIR` (`cargo test --release load_timing -- --ignored --nocapture`).
 
 ## Formatting
 
@@ -51,10 +53,10 @@ cargo test
 
 ```
 src/
-├── main.rs          Entry point: parse CLI, ratatui::init, bracketed paste (also disabled from the panic hook), App::run, restore
+├── main.rs          Entry point: parse CLI, load data (progress on stderr), ratatui::init, bracketed paste (also disabled from the panic hook), App::run, restore
 ├── app.rs           App state, modes, key handling, rendering (tree, image panel, footer), undo/redo, image/cine state
 ├── app_cmd.rs       Command pattern: trait AppCmd, TagEditCmd, MacroCmd (prepared, unused)
-├── dicom.rs         DicomData: loading files/directories, skipped files, tree building, value formatting, per-tag stats
+├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
@@ -70,27 +72,39 @@ src/
 - `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`) | `TagWithDiffs` (`3`, only tags with differing values) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`).
-- `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`,
-  `num_values_and_max_length_by_tag` (distinct values / max length per tag), `skipped_files` (with reason).
+- `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`
+  (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `num_values_and_max_length_by_tag`
+  (distinct values / max length per tag), `skipped_files` (with reason).
+- File key: the path relative to `root_path` with `/` separators (`lung-ct/IM0001`; the bare file name for a flat directory or a single-file
+  input). Used by `datasets_by_filename`, `TagSource.filename`, `TagEditCmd.filename`, `ImageKey.file` and `modified_files`; the file path is
+  `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
-- `TagSource { tag, filename }`: links a tree node to its top-level element in a dataset (no path into sequences).
+- `TagSource { tag, filename: Arc<str> }`: links a tree node to its top-level element in a dataset (no path into sequences).
 - `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, `open_nodes: HashSet<Id>`.
-  `TreeNode { text, children, parent_id, source }`.
+  `TreeNode { text, children, parent_id, source, file }`; `file: Option<Arc<str>>` marks the node a file subtree starts at (the root for a
+  single file). File nodes are identified only by this marker, never by their text.
 - Image state in `App`: `show_image` (on by default), `shown_image`/`current_frame: Option<ImageKey { file, frame }>`, `shown_image_frames`,
-  `decoded_image: Option<DecodedImage>` (cached for re-windowing), `image_status` (error text shown in the panel), `user_window` with its
+  `image_dataset` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
+  `image_status` (error text shown in the panel), `user_window` with its
   `WindowScope` (series or file), `image_view: ImageView` (zoom/pan), `playback: Option<Playback>` and `cine_rate: CineRate`.
 
 ### Data Flow
 
-1. `DicomData::new(path, skip_pixel_data)` reads a single file or all files of a directory (non-recursive, sorted); unreadable/non-DICOM
-   files are skipped and reported as a warning.
+1. `main` calls `DicomData::load(path, progress)` before `ratatui::init` (`Loading n/N files…` on stderr if it is a terminal) and passes the
+   result to `App::new(param, dicom_data)`. A directory is walked recursively (`walk_dir`: entries sorted per directory, symlinked directories
+   not followed, symlinked files loaded; hidden entries and `DICOMDIR` ignored silently; non-UTF-8 names reported once without descending),
+   then the headers are read in parallel (`std::thread::scope`, `read_until(PIXEL_DATA)`). Unreadable/non-DICOM files are skipped and
+   reported (relative path) as a warning.
 2. `tree_sorted_by_filename()` / `tree_sorted_by_tag(min_diff)` / `tree_sorted_by_study(compact)` each build a **new** `TreeWidget` (node texts
-   are preformatted strings). Filename order: file → group (`{:04x}`) → elements, sequences recursively as child nodes. Tag order: group → tag
-   header → one element node per file (falls back to filename order for a single single-frame file). Study order: patient (PatientID, else
+   are preformatted strings). Filename order: directory tree (directories first, then files, each sorted by
+   name; dir text `name/ (N files)` with N counted recursively; chains of directories with exactly one subdirectory and no files merged into
+   one node like `a/b/c/ (200 files)`; directories start closed) → file (base name) → group (`{:04x}`) → elements, sequences recursively as
+   child nodes; flat directories have the files directly below the root, a single file is the root itself. Tag order: group → tag
+   header → one element node per file labeled with its key (falls back to filename order for a single single-frame file). Study order: patient (PatientID, else
    PatientName) → study (StudyInstanceUID) → series (SeriesInstanceUID) → file subtree exactly as in filename order; missing values go to
    "Unknown …" buckets sorted last; files by InstanceNumber. Compact layout merges a patient with one study into the study node and a study with
    one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
-   At startup the first file node is selected. Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
+   At startup the first file node is selected and its ancestors are opened. Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
    inside file subtrees (`FileAnchor`: filename + child index path below the file node); other switches select the root.
 3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
@@ -98,7 +112,10 @@ src/
    `TagEditCmd::apply` writes the element (`put_element`), calls `DicomData::recompute_stats_for(tag)` and `App::refresh_nodes_for(source)`
    (updates node texts in place, also in tag order; in study order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping
    selection and open nodes), marks the file as modified; the image is reloaded.
-5. `w` saves all modified files to their original path; files that fail stay marked as modified.
+5. `w` saves all modified files via `DicomData::save_file(key)`: canonicalizes the path (writes through symlinks), refuses with
+   "changed on disk since loading" if mtime or size differ from `file_stamps`, builds the file with `full_dataset` (header from memory,
+   PixelData and following elements from disk), writes `.<name>.dcmtagger-tmp` next to it, copies the permissions and renames it over the
+   original. Files that fail stay marked as modified.
 6. Quit only with `Q`; with unsaved changes the first `Q` warns, a second `Q` in a row discards and quits.
 7. Status: `App::debug`/`info`/`warn`/`error` set `StatusLine`; the footer shows the latest non-debug message, debug messages
    (key/navigation traces) only with `-d/--debug`. Cleared on the next key press in browse/image mode.
@@ -106,6 +123,9 @@ src/
 
 ### Image Display (`kitty_image.rs`, `App::update_image` / `place_image`)
 
+- Pixel data is not kept in memory: `App::load_image_dataset` reads the whole file (`DicomData::full_dataset`) when another file's image is
+  shown and keeps it in `image_dataset` for frame steps and cine; read errors are shown in the image panel. After an edit, undo or redo of
+  that file `App::refresh_image_dataset` merges the edited header with the cached pixel data (no disk read).
 - Every node that belongs to a file shows that file's image (tag header and patient/study/series nodes → first file); the root shows none. `I` toggles the panel.
 - Pipeline: `decode_frame` (uncompressed native pixel data only; BitsStored/HighBit, signed pixels, frame offset) → modality transform
   (rescale slope/intercept, modality LUT) → VOI (window/level from the dataset with VOI LUT function, VOI LUT; min/max fallback) → 8-bit RGB.

@@ -6,11 +6,12 @@
 dcmtagger [OPTIONS] <INPUT_PATH>
 ```
 
-`<INPUT_PATH>` is a DICOM file or a directory; all files of a directory are loaded (non-recursive).
+`<INPUT_PATH>` is a DICOM file or a directory; a directory is loaded recursively (symlinked directories are not followed).
+Hidden files and directories (name starting with `.`) and `DICOMDIR` files are ignored; other files that are not DICOM are skipped
+and reported. Only the headers are kept in memory; the pixel data of a file is read when its image is shown or it is saved.
 
 ```
   -d, --debug            Enable debug mode (also shows debug messages in the footer)
-  -s, --skip-pixel-data  Skip reading pixel data during parsing
   -h, --help             Print help
   -V, --version          Print version
 ```
@@ -21,7 +22,7 @@ dcmtagger [OPTIONS] <INPUT_PATH>
 
 ```
   Q                    - Quit (press twice to discard unsaved changes)
-  1                    - Sort tree by filename
+  1                    - Sort tree by directory and filename
   2                    - Sort tree by tags
   3                    - Sort tree by tags, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels

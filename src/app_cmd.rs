@@ -54,11 +54,12 @@ impl TagEditCmd {
         let tag = element.header().tag;
         let source = crate::dicom::TagSource {
             tag,
-            filename: self.filename.clone(),
+            filename: self.filename.as_str().into(),
         };
         if let Some(dataset) = app.dicom_data.dicom_obj_for_source_mut(&source) {
             dataset.put_element(element);
         }
+        app.refresh_image_dataset(&self.filename);
         app.dicom_data.recompute_stats_for(tag);
         app.refresh_nodes_for(&source);
         app.modified_files.insert(self.filename.clone());

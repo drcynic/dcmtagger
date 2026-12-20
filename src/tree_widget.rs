@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::dicom::TagSource;
 use ratatui::{
@@ -18,6 +19,8 @@ pub struct TreeNode {
     pub children: Vec<Id>,
     pub parent_id: Option<Id>,
     pub source: Option<TagSource>,
+    /// Key of the file whose subtree starts at this node (the root for a single-file input).
+    pub file: Option<Arc<str>>,
 }
 
 impl TreeNode {
@@ -27,6 +30,7 @@ impl TreeNode {
             children: Vec::new(),
             parent_id: None,
             source,
+            file: None,
         }
     }
 }
@@ -61,6 +65,26 @@ impl TreeWidget {
             parent.children.push(child_id);
         }
         child_id
+    }
+
+    /// The first file node below the root in tree order, not descending into file subtrees.
+    pub fn first_file_node(&self) -> Option<Id> {
+        let mut stack: Vec<Id> = self.nodes.get(self.root_id)?.children.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let node = self.nodes.get(id)?;
+            if node.file.is_some() {
+                return Some(id);
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        None
+    }
+
+    /// The ancestor-or-self of `node_id` that is the node of a file.
+    pub fn file_node_of(&self, node_id: Id) -> Option<Id> {
+        self.ancestors_and_self(node_id)
+            .into_iter()
+            .find(|&id| self.nodes[id].file.is_some())
     }
 
     pub fn has_ancestor_with_source(&self, node_id: Id) -> bool {
@@ -755,7 +779,7 @@ mod tests {
         let source = |tag| {
             Some(TagSource {
                 tag,
-                filename: "a.dcm".to_string(),
+                filename: "a.dcm".into(),
             })
         };
         let mut tree = TreeWidget::new("root".to_string());
@@ -775,7 +799,7 @@ mod tests {
         let source = |tag, filename: &str| {
             Some(TagSource {
                 tag,
-                filename: filename.to_string(),
+                filename: filename.into(),
             })
         };
         let mut tree = TreeWidget::new("root".to_string());
@@ -787,7 +811,7 @@ mod tests {
         tree.add_child("nested", item_id, source(dicom_core::Tag(0x0008, 0x1150), "nested.dcm"));
         tree.add_child("b.dcm", tree.root_id, None);
 
-        let filename = |id| tree.nearest_source(id).map(|s| s.filename.as_str());
+        let filename = |id| tree.nearest_source(id).map(|s| &*s.filename);
         assert_eq!(filename(seq_id), Some("a.dcm"));
         assert_eq!(filename(item_id), Some("a.dcm"));
         assert_eq!(filename(group_id), Some("a.dcm"));
