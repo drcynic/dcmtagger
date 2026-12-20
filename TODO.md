@@ -20,11 +20,14 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
-- [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
+- [ ] Cine playback in image mode (requested 2026-12-20): `Space` play/stop, while playing `,`/`.` slower/faster; test data (in progress: dcmtagger-cine)
+      `/Users/cynic/dev/atlas/dicom-data/ciartic-data/enhanced-ct` (local only)
 
 ## Done
+
+- [x] Manual check with a real multi-frame file (confirmed working by the user with enhanced CT data)
 
 - [x] Select the first file node at startup so an image is visible right away (requested 2026-12-20)
 - [x] Do not render the image while the help overlay is shown (it overlaps the help text) (requested 2026-12-20)
