@@ -11,7 +11,7 @@ Author: Daniel Szymanski. Status: proof of concept, active development on `main`
 ## Commits
 
 - No `Co-Authored-By: Claude …` or any other AI attribution line in commit messages or PR descriptions.
-- Push only `main` after a finished task (see `work-on-task`); never push task branches, never force-push.
+- Push only `main`, in batches (see `work-on-task`, step 4) to keep CI runs low; never push task branches, never force-push.
 
 ## Quality Rules (mandatory)
 
@@ -86,7 +86,7 @@ src/
 
 ## Open Tasks / Known Issues
 
-Tracked in `TODO.md`. Work on tasks strictly following the `work-on-task` skill (claim on `main`, one worktree per task, plan approval for larger tasks, squash merge into `main`, then push `main`). Add newly found issues there.
+Tracked in `TODO.md`. Work on tasks strictly following the `work-on-task` skill (claim on `main`, one worktree per task, plan approval for larger tasks, squash merge into `main`, push `main` in batches). Add newly found issues there.
 
 ## Conventions
 

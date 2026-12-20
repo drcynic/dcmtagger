@@ -1,6 +1,6 @@
 ---
 name: work-on-task
-description: Workflow for picking up and finishing a task from dcmtagger's TODO.md - claim it on main, work in a dedicated git worktree, get plan approval for larger tasks, then squash-merge into main and push. Use whenever starting work on a TODO.md entry.
+description: Workflow for picking up and finishing a task from dcmtagger's TODO.md - claim it on main, work in a dedicated git worktree, get plan approval for larger tasks, then squash-merge into main; push main in batches. Use whenever starting work on a TODO.md entry.
 ---
 
 # Work on a Task
@@ -60,11 +60,15 @@ Small fixes can start directly.
    # move the item to "## Done" in TODO.md (check it off, remove the "in progress" marker)
    git add -A && git commit -m "<Concise English summary of the task>"
    ```
-4. Push `main`:
+4. Do not push after every task. Push `main` in batches to keep GitHub Actions usage low (CI runs on every push):
+   - when a round of parallel tasks is merged and no merge of another running task is imminent,
+   - before handing back to the user for a longer pause or at the end of a session,
+   - or when the user asks for it.
    ```sh
    git push origin main
    ```
    If the push is rejected because `origin/main` moved, `git pull --rebase origin main`, re-run the quality checks, then push again.
+   Claim commits are not pushed on their own; they go out with the next batch.
 5. Clean up:
    ```sh
    git worktree remove ../dcmtagger-<short>
@@ -74,7 +78,7 @@ Small fixes can start directly.
 
 ## Rules
 
-- Push only `main`, only after a finished squash merge. Never push task branches, never force-push.
+- Push only `main`, in batches (see step 4), never after every single commit. Never push task branches, never force-push.
 - Commit messages in English, without `Co-Authored-By` or any other AI attribution.
 - Never edit `TODO.md` on a task branch; all `TODO.md` changes are committed on `main`.
 - If a task is abandoned, remove the `(in progress: …)` marker on `main`, and delete the worktree and branch only after telling the user.
