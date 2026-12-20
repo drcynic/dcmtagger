@@ -29,6 +29,9 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
 - [ ] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`) (in progress: dcmtagger-footer-overlap)
 - [ ] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference (in progress: dcmtagger-ds-leading-spaces)
+- [ ] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now (in progress: dcmtagger-nested-edit-block)
+- [ ] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree) (in progress: dcmtagger-undo-node-id)
+- [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node
 
 ## Done
 
