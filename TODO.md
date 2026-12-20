@@ -20,6 +20,9 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each); (in progress: dcmtagger-thumb-grid)
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
+- [ ] Merge `i` and `m` into `i`: on an element the edit popup gets a scope choice (this file / series / study / subtree;
+      wider scopes switch to the multi-edit form keeping the typed value); on nodes representing several files or tags `i`
+      opens the multi-edit; `m` removed (user tests before pushing) (in progress: dcmtagger-merge-edit-keys)
 
 ## Done
 
