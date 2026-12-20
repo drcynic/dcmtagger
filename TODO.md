@@ -27,7 +27,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
       without TLS / mutual TLS; larger task, needs a plan
 - [ ] VOI LUT: some writers declare 16-bit entries but use only 12 bits (too dark per standard); optional max-entry heuristic like other viewers
-- [ ] Image: with a per-frame group without a valid window, changing frames keeps the previous window while opening the frame directly uses min/max
+- [ ] Image: with a per-frame group without a valid window, changing frames keeps the previous window while opening the frame directly uses min/max (in progress: dcmtagger-frame-window-consistency)
 
 ## Done
 
