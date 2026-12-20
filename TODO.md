@@ -28,13 +28,13 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text
 - [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
 - [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
-- [ ] Help overlay scrolls only to `len - 3`, independent of the popup height (in progress: dcmtagger-help-scroll)
 - [ ] Browse footer hints do not mention how to quit (`q`/`Esc`)
 - [ ] Search mode is left silently when the search text is deleted completely
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 
 ## Done
 
+- [x] Help overlay scrolls only to `len - 3`, independent of the popup height
 - [x] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving
       writes to `<dir>/unknown`
 - [x] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded

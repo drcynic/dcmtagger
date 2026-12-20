@@ -15,15 +15,19 @@ static HELP_TEXT: LazyLock<Vec<&str>> = LazyLock::new(help_text);
 #[derive(Debug, Default, PartialEq)]
 pub struct HelpOverlay {
     scroll_offset: usize,
+    visible_height: usize,
 }
 
 impl HelpOverlay {
     pub fn new() -> Self {
-        Self { scroll_offset: 0 }
+        Self::default()
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        render_help_overlay(area, buf, self.scroll_offset);
+        let popup_area = popup_area(area);
+        self.visible_height = popup_area.height.saturating_sub(2) as usize;
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
+        render_help_overlay(popup_area, buf, self.scroll_offset);
     }
 
     pub fn scroll_up(&mut self) {
@@ -33,30 +37,31 @@ impl HelpOverlay {
     }
 
     pub fn scroll_down(&mut self) {
-        let max_scroll = num_help_text_lines().saturating_sub(3);
-        if self.scroll_offset < max_scroll {
+        if self.scroll_offset < self.max_scroll_offset() {
             self.scroll_offset += 1;
         }
     }
+
+    fn max_scroll_offset(&self) -> usize {
+        num_help_text_lines().saturating_sub(self.visible_height)
+    }
 }
 
-fn render_help_overlay(area: Rect, buf: &mut Buffer, scroll_offset: usize) {
-    // Calculate centered popup area (roughly 60% width, 70% height)
+fn popup_area(area: Rect) -> Rect {
     let popup_width = (area.width as f32 * 0.6) as u16;
     let popup_height = (area.height as f32 * 0.7) as u16;
-    let popup_x = (area.width.saturating_sub(popup_width)) / 2;
-    let popup_y = (area.height.saturating_sub(popup_height)) / 2;
-
-    let popup_area = Rect {
-        x: area.x + popup_x,
-        y: area.y + popup_y,
+    Rect {
+        x: area.x + area.width.saturating_sub(popup_width) / 2,
+        y: area.y + area.height.saturating_sub(popup_height) / 2,
         width: popup_width,
         height: popup_height,
-    };
+    }
+}
 
+fn render_help_overlay(popup_area: Rect, buf: &mut Buffer, scroll_offset: usize) {
     Clear.render(popup_area, buf);
 
-    let visible_height = popup_height.saturating_sub(2) as usize;
+    let visible_height = popup_area.height.saturating_sub(2) as usize;
     let help_text = HELP_TEXT
         .iter()
         .skip(scroll_offset)
@@ -167,6 +172,81 @@ mod tests {
         let start = README.find("## Key bindings").expect("README.md has no '## Key bindings' section");
         let rest = &README[start + 2..];
         rest.find("\n## ").map_or(rest, |end| &rest[..end])
+    }
+
+    fn render(overlay: &mut HelpOverlay, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        overlay.render(area, &mut buf);
+        buf
+    }
+
+    fn scroll_to_end(overlay: &mut HelpOverlay) {
+        for _ in 0..num_help_text_lines() * 2 {
+            overlay.scroll_down();
+        }
+    }
+
+    fn popup_content_lines(buf: &Buffer) -> Vec<String> {
+        let popup = popup_area(buf.area);
+        (popup.top() + 1..popup.bottom() - 1)
+            .map(|y| {
+                (popup.left() + 2..popup.right() - 2)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scroll_stops_when_last_line_reaches_bottom_edge() {
+        let mut overlay = HelpOverlay::new();
+        render(&mut overlay, 200, 30);
+        let visible_height = overlay.visible_height;
+        assert_eq!(visible_height, 19);
+
+        scroll_to_end(&mut overlay);
+        assert_eq!(overlay.scroll_offset, num_help_text_lines() - visible_height);
+
+        let buf = render(&mut overlay, 200, 30);
+        let lines = popup_content_lines(&buf);
+        let last = lines.last().unwrap();
+        assert!(last.trim_start().starts_with("?/q/Esc") && last.ends_with("Close help"), "{last:?}");
+    }
+
+    #[test]
+    fn no_scrolling_when_everything_fits() {
+        let mut overlay = HelpOverlay::new();
+        render(&mut overlay, 200, 200);
+        assert!(overlay.visible_height >= num_help_text_lines());
+
+        scroll_to_end(&mut overlay);
+        assert_eq!(overlay.scroll_offset, 0);
+    }
+
+    #[test]
+    fn scroll_offset_is_clamped_when_popup_grows() {
+        let mut overlay = HelpOverlay::new();
+        render(&mut overlay, 200, 30);
+        scroll_to_end(&mut overlay);
+
+        render(&mut overlay, 200, 60);
+        assert_eq!(overlay.scroll_offset, num_help_text_lines() - overlay.visible_height);
+
+        render(&mut overlay, 200, 200);
+        assert_eq!(overlay.scroll_offset, 0);
+    }
+
+    #[test]
+    fn scroll_up_stops_at_top() {
+        let mut overlay = HelpOverlay::new();
+        render(&mut overlay, 200, 30);
+        overlay.scroll_down();
+        overlay.scroll_up();
+        overlay.scroll_up();
+        assert_eq!(overlay.scroll_offset, 0);
     }
 
     #[test]
