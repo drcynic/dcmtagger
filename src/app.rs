@@ -807,7 +807,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('V') => self.toggle_visual_block(),
                 KeyCode::Esc => self.clear_visual_or_move_mark(),
                 KeyCode::Char('I') => self.toggle_images(),
-                KeyCode::Char('O') => self.toggle_overlays(),
+                KeyCode::Char('o') => self.toggle_overlays(),
                 KeyCode::Tab => self.enter_image_mode(),
                 KeyCode::Char(',') => self.step_frame(-1),
                 KeyCode::Char('.') => self.step_frame(1),
@@ -822,7 +822,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('I') => self.toggle_images(),
-                KeyCode::Char('o') | KeyCode::Char('O') => self.toggle_overlays(),
+                KeyCode::Char('o') => self.toggle_overlays(),
                 KeyCode::Left | KeyCode::Char('h') => self.pan_image(-1.0, 0.0),
                 KeyCode::Right | KeyCode::Char('l') => self.pan_image(1.0, 0.0),
                 KeyCode::Up | KeyCode::Char('k') => self.pan_image(0.0, -1.0),
@@ -3917,10 +3917,10 @@ mod tests {
     #[test]
     fn overlay_key_toggles_overlays_and_reuploads() {
         let mut app = shown_image_app();
-        press(&mut app, KeyCode::Char('O'));
+        press(&mut app, KeyCode::Char('o'));
         assert!(app.hide_overlays && !app.reupload_image, "nothing to re-upload without overlays");
         assert_eq!(update(&mut app), "");
-        press(&mut app, KeyCode::Char('O'));
+        press(&mut app, KeyCode::Char('o'));
         assert!(!app.hide_overlays);
 
         app.decoded_image.as_mut().unwrap().overlays = vec![kitty_image::OverlayLayer {
@@ -3932,7 +3932,7 @@ mod tests {
         let visible = app.decoded_image.as_ref().unwrap().to_rgb_with(true);
 
         press(&mut app, KeyCode::Tab);
-        press(&mut app, KeyCode::Char('O'));
+        press(&mut app, KeyCode::Char('o'));
         assert!(app.hide_overlays && matches!(app.mode, Mode::Image));
         assert_eq!(status_text(&app), "Overlays toggled to: false");
         assert!(!update(&mut app).is_empty(), "the image is uploaded again");
@@ -3943,14 +3943,14 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_o_toggles_overlays_in_image_mode() {
+    fn uppercase_o_does_not_toggle_overlays() {
         let mut app = shown_image_app();
+        press(&mut app, KeyCode::Char('O'));
+        assert!(!app.hide_overlays);
         press(&mut app, KeyCode::Tab);
         assert!(matches!(app.mode, Mode::Image));
-        press(&mut app, KeyCode::Char('o'));
-        assert!(app.hide_overlays && matches!(app.mode, Mode::Image));
-        press(&mut app, KeyCode::Char('o'));
-        assert!(!app.hide_overlays);
+        press(&mut app, KeyCode::Char('O'));
+        assert!(!app.hide_overlays && matches!(app.mode, Mode::Image));
     }
 
     #[test]

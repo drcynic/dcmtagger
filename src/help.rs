@@ -190,7 +190,7 @@ const fn raw_help_text() -> &'static str {
   u                    - Undo last edit
   r                    - Redo last edit
   I                    - Toggle image display (Kitty graphics protocol)
-  O                    - Toggle DICOM overlays (60xx) on the image
+  o                    - Toggle DICOM overlays (60xx) on the image
   /                    - Enter search mode
   ?                    - Show help
 
@@ -271,7 +271,7 @@ Image:
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
-  o/O                  - Toggle DICOM overlays (60xx)
+  o                    - Toggle DICOM overlays (60xx)
   Space                - Play/stop a multi-frame image (loops)
   ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame

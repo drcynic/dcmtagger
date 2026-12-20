@@ -289,7 +289,7 @@ src/
   (`DecodedImage::overlays`, image pixel indices, clipped at OverlayOrigin); `to_rgb_with(overlays)` paints them over the windowed
   RGB (color per group), so re-windowing and cine downscaling keep them. Multi-frame overlays follow ImageFrameOrigin /
   NumberOfFramesInOverlay; without both, a single overlay frame applies to every image frame. Embedded overlays (retired, bit
-  outside the stored bits) only for native monochrome data. Invalid planes are skipped with a `note`. `O` toggles them
+  outside the stored bits) only for native monochrome data. Invalid planes are skipped with a `note`. `o` toggles them
   (`App::hide_overlays`, re-upload via `reupload_image`); the panel title shows "overlay" / "overlay off".
 - Enhanced multi-frame: rescale and VOI attributes are looked up top level → shared → per-frame functional groups.
 - Upload: RGB via Kitty graphics protocol in 4096-byte chunks (`KittyImage::upload`), built in the reused `UploadBuffers` and written with a
