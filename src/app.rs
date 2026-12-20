@@ -5,6 +5,8 @@ use std::{io, path::Path};
 
 use clap::Parser;
 use dicom_core::VR;
+use dicom_dictionary_std::tags;
+use dicom_object::InMemDicomObject;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
@@ -20,7 +22,7 @@ use crate::app_cmd::{AppCmd, TagEditCmd};
 use crate::dicom::{DicomData, TagSource};
 use crate::help::HelpOverlay;
 
-use crate::kitty_image::{DecodedImage, KittyImage, Window};
+use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Placement, Window};
 use crate::tag_edit::{self, TagEdit};
 use crate::theme;
 use crate::tree_widget;
@@ -46,7 +48,12 @@ enum Mode {
     Help(HelpOverlay),
     Search,
     Edit(Box<TagEdit>),
+    Image,
 }
+
+const ZOOM_STEP: f64 = 1.25;
+const PAN_STEP_FRACTION: f64 = 0.1;
+const WINDOW_STEP_FRACTION: f64 = 0.04;
 
 #[derive(Debug, Default, PartialEq)]
 enum SortOrder {
@@ -67,6 +74,20 @@ enum ImageAction {
     Keep,
     Load(String),
     Clear,
+}
+
+fn series_instance_uid(dataset: &InMemDicomObject) -> Option<String> {
+    let uid = dataset.element(tags::SERIES_INSTANCE_UID).ok()?.to_str().ok()?;
+    let uid = uid.trim_end_matches(['\0', ' ']);
+    (!uid.is_empty()).then(|| uid.to_string())
+}
+
+fn format_window_value(value: f64) -> String {
+    if (value - value.round()).abs() < 0.005 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2}").trim_end_matches('0').to_string()
+    }
 }
 
 fn image_action(show_image: bool, shown_file: Option<&str>, selected_file: Option<&str>) -> ImageAction {
@@ -102,6 +123,16 @@ pub struct App<'a> {
     /// Decoded frame of `shown_image_file`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
     image_status: Option<String>,
+    shown_image_series: Option<String>,
+    /// Window set with the W/L keys, kept for further files of the same series.
+    user_window: Option<(Option<String>, Window)>,
+    /// Window change from a key press, applied (re-windowed and uploaded) by the next `update_image`.
+    pending_window: Option<Window>,
+    image_view: ImageView,
+    /// Cell area of the last image placement, used to clamp the pan.
+    image_area: Rect,
+    cell_ratio: Option<f64>,
+    help_returns_to_image: bool,
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
@@ -190,6 +221,18 @@ impl<'a> App<'a> {
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
+            Mode::Image => &[
+                ("h/j/k/l", "pan"),
+                ("+/-", "zoom"),
+                ("z", "reset zoom"),
+                ("H/L", "width"),
+                ("J/K", "level"),
+                ("a", "auto W/L"),
+                ("tab/esc", "back"),
+                ("I", "image"),
+                ("?", "help"),
+                ("Q", "quit"),
+            ],
         };
         if matches!(self.mode, Mode::Search) {
             let hints = Line::from(theme::key_hints(hints));
@@ -306,6 +349,26 @@ impl<'a> App<'a> {
                 KeyCode::Char('u') => self.undo_cmd(),
                 KeyCode::Char('r') => self.redo_cmd(),
                 KeyCode::Char('I') => self.toggle_images(),
+                KeyCode::Tab => self.enter_image_mode(),
+                _ => {}
+            },
+            Mode::Image => match key_event.code {
+                KeyCode::Tab | KeyCode::Esc => self.mode = Mode::Browse,
+                KeyCode::Char('Q') => self.quit(quit_confirmed),
+                KeyCode::Char('?') => self.show_help(),
+                KeyCode::Char('I') => self.toggle_images(),
+                KeyCode::Left | KeyCode::Char('h') => self.pan_image(-1.0, 0.0),
+                KeyCode::Right | KeyCode::Char('l') => self.pan_image(1.0, 0.0),
+                KeyCode::Up | KeyCode::Char('k') => self.pan_image(0.0, -1.0),
+                KeyCode::Down | KeyCode::Char('j') => self.pan_image(0.0, 1.0),
+                KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_image(ZOOM_STEP),
+                KeyCode::Char('-') => self.zoom_image(1.0 / ZOOM_STEP),
+                KeyCode::Char('z') => self.reset_image_view(),
+                KeyCode::Char('H') => self.adjust_window(0.0, -1.0),
+                KeyCode::Char('L') => self.adjust_window(0.0, 1.0),
+                KeyCode::Char('J') => self.adjust_window(-1.0, 0.0),
+                KeyCode::Char('K') => self.adjust_window(1.0, 0.0),
+                KeyCode::Char('a') => self.reset_window(),
                 _ => {}
             },
             Mode::Search => match key_event.code {
@@ -353,7 +416,7 @@ impl<'a> App<'a> {
                 self.apply_search_text_edit(modified);
             }
             Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
-            Mode::Browse | Mode::Help(_) => {}
+            Mode::Browse | Mode::Help(_) | Mode::Image => {}
         }
     }
 
@@ -419,12 +482,82 @@ impl<'a> App<'a> {
     fn toggle_images(&mut self) {
         self.show_image = !self.show_image;
         self.handler_text = format!("Images toggled to: {}", self.show_image);
+        if !self.show_image && matches!(self.mode, Mode::Image) {
+            self.mode = Mode::Browse;
+        }
     }
 
     fn invalidate_image(&mut self) {
         self.shown_image_file = None;
         self.decoded_image = None;
         self.image_status = None;
+        self.pending_window = None;
+    }
+
+    fn enter_image_mode(&mut self) {
+        if self.show_image && self.decoded_image.is_some() {
+            self.mode = Mode::Image;
+            self.handler_text = "image mode".to_string();
+        } else {
+            self.handler_text = "Tab -> no image shown (toggle with I)".to_string();
+        }
+    }
+
+    fn current_placement(&self) -> Option<Placement> {
+        let cell_ratio = self.cell_ratio.unwrap_or(kitty_image::DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+        let (width, height) = (self.image.width(), self.image.height());
+        kitty_image::compute_placement(
+            width,
+            height,
+            self.image_area.width,
+            self.image_area.height,
+            cell_ratio,
+            self.image_view,
+        )
+    }
+
+    fn clamp_pan(&mut self) {
+        if let Some(placement) = self.current_placement() {
+            self.image_view.pan_x = placement.pan_x;
+            self.image_view.pan_y = placement.pan_y;
+        }
+    }
+
+    fn pan_image(&mut self, dx: f64, dy: f64) {
+        let (shown_w, shown_h) = self
+            .current_placement()
+            .map_or((self.image.width(), self.image.height()), |p| (p.w, p.h));
+        self.image_view.pan_x += dx * (f64::from(shown_w) * PAN_STEP_FRACTION).max(1.0);
+        self.image_view.pan_y += dy * (f64::from(shown_h) * PAN_STEP_FRACTION).max(1.0);
+        self.clamp_pan();
+    }
+
+    fn zoom_image(&mut self, factor: f64) {
+        self.image_view.zoom = (self.image_view.zoom * factor).clamp(1.0, MAX_ZOOM);
+        self.clamp_pan();
+    }
+
+    fn reset_image_view(&mut self) {
+        self.image_view = ImageView::default();
+    }
+
+    fn adjust_window(&mut self, center_steps: f64, width_steps: f64) {
+        let Some(decoded) = &self.decoded_image else { return };
+        let current = self.pending_window.unwrap_or(decoded.window);
+        let step = (current.width * WINDOW_STEP_FRACTION).round().max(1.0);
+        let window = Window {
+            center: current.center + center_steps * step,
+            width: (current.width + width_steps * step).max(1.0),
+        };
+        self.pending_window = Some(window);
+        self.user_window = Some((self.shown_image_series.clone(), window));
+    }
+
+    fn reset_window(&mut self) {
+        if let Some(decoded) = &self.decoded_image {
+            self.pending_window = Some(decoded.default_window);
+            self.user_window = None;
+        }
     }
 
     fn selected_file(&self) -> Option<&str> {
@@ -441,11 +574,17 @@ impl<'a> App<'a> {
             }
             ImageAction::Load(filename) => {
                 let decoded = match self.dicom_data.dicom_obj_and_path_for_filename(&filename).0 {
-                    Some(dataset) => DecodedImage::from_dataset(dataset),
+                    Some(dataset) => DecodedImage::from_dataset(dataset).map(|decoded| (decoded, series_instance_uid(dataset))),
                     None => Err("File not loaded".to_string()),
                 };
                 match decoded {
-                    Ok(decoded) => {
+                    Ok((mut decoded, series)) => {
+                        match &self.user_window {
+                            Some((user_series, window)) if series.is_some() && *user_series == series => decoded.window = *window,
+                            _ => self.user_window = None,
+                        }
+                        self.shown_image_series = series;
+                        self.image_view = ImageView::default();
                         self.decoded_image = Some(decoded);
                         self.image_status = None;
                         self.upload_decoded_image(out);
@@ -458,9 +597,11 @@ impl<'a> App<'a> {
                 self.shown_image_file = Some(filename);
             }
         }
+        if let Some(window) = self.pending_window.take() {
+            self.set_window(window, out);
+        }
     }
 
-    #[allow(dead_code)] // called by the image mode W/L keys (TODO step 1b)
     fn set_window(&mut self, window: Window, out: &mut impl io::Write) {
         if let Some(decoded) = &mut self.decoded_image {
             decoded.window = window;
@@ -520,11 +661,16 @@ impl<'a> App<'a> {
     }
 
     fn show_help(&mut self) {
+        self.help_returns_to_image = matches!(self.mode, Mode::Image);
         self.mode = Mode::Help(HelpOverlay::new());
     }
 
     fn hide_help(&mut self) {
-        self.mode = Mode::Browse;
+        self.mode = if std::mem::take(&mut self.help_returns_to_image) {
+            Mode::Image
+        } else {
+            Mode::Browse
+        };
     }
 
     fn setup_input_edit(&mut self, start_text: &str) {
@@ -797,11 +943,43 @@ impl<'a> App<'a> {
         self.handler_text = "No matching node found".to_string();
     }
 
+    fn image_title(&self) -> String {
+        match &self.decoded_image {
+            Some(decoded) => format!(
+                " Image  W/L {}/{}  zoom {:.1}x ",
+                format_window_value(decoded.window.center),
+                format_window_value(decoded.window.width),
+                self.image_view.zoom
+            ),
+            None => " Image ".to_string(),
+        }
+    }
+
+    fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
+        if self.show_image && self.shown_image_file.is_some() && self.image_status.is_none() {
+            self.image_area = Rect {
+                x: image_area.x + 1,
+                y: image_area.y + 1,
+                width: image_area.width.saturating_sub(3),
+                height: image_area.height.saturating_sub(3),
+            };
+            let cell_ratio = self.cell_ratio.unwrap_or(kitty_image::DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+            let _ = self.image.place(out, self.image_area, cell_ratio, self.image_view);
+        } else {
+            let _ = self.image.hide(out);
+        }
+    }
+
     fn render_image_panel(&self, area: Rect, buf: &mut Buffer) {
+        let (border_style, title_style) = if matches!(self.mode, Mode::Image) {
+            (theme::accent(), theme::accent())
+        } else {
+            (theme::border(), theme::muted())
+        };
         let image_block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::border())
-            .title(Span::styled(" Image ", theme::muted()));
+            .border_style(border_style)
+            .title(Span::styled(self.image_title(), title_style));
         let inner = image_block.inner(area);
         image_block.render(area, buf);
 
@@ -820,6 +998,7 @@ impl<'a> App<'a> {
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.cell_ratio = Some(kitty_image::cell_ratio(crossterm::terminal::window_size().ok()));
         self.update_image(&mut io::stdout());
 
         buf.set_style(area, theme::base());
@@ -876,17 +1055,7 @@ impl<'a> Widget for &mut App<'a> {
             _ => {}
         }
 
-        if self.show_image && self.shown_image_file.is_some() && self.image_status.is_none() {
-            let image_rect = Rect {
-                x: image_area.x + 1,
-                y: image_area.y + 1,
-                width: image_area.width.saturating_sub(3),
-                height: image_area.height.saturating_sub(3),
-            };
-            let _ = self.image.place(&mut io::stdout(), image_rect);
-        } else {
-            let _ = self.image.hide(&mut io::stdout());
-        }
+        self.place_image(&mut io::stdout(), image_area);
     }
 }
 
@@ -1286,6 +1455,252 @@ mod tests {
         app.set_window(Window { center: 0.0, width: 1.0 }, &mut out);
         assert!(out.is_empty());
         assert_eq!(app.decoded_image, None);
+    }
+
+    fn shown_image_app() -> App<'static> {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        select_and_update(&mut app, node_id);
+        assert!(app.decoded_image.is_some(), "test.dcm should decode");
+        app
+    }
+
+    fn update(app: &mut App) -> String {
+        let mut out = Vec::new();
+        app.update_image(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn window(app: &App) -> Window {
+        app.decoded_image.as_ref().unwrap().window
+    }
+
+    fn set_series(app: &mut App, filename: &str, uid: &str) {
+        let source = TagSource {
+            tag: tags::SERIES_INSTANCE_UID,
+            filename: filename.to_string(),
+        };
+        let dataset = app.dicom_data.dicom_obj_for_source_mut(&source).unwrap();
+        dataset.put(dicom_core::DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            dicom_core::PrimitiveValue::from(uid),
+        ));
+    }
+
+    #[test]
+    fn tab_enters_image_mode_only_when_an_image_is_shown() {
+        let mut app = App::default();
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Browse));
+
+        let mut app = image_app();
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.handler_text, "Tab -> no image shown (toggle with I)");
+
+        let mut app = shown_image_app();
+        app.show_image = false;
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Browse));
+
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Image));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Browse));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn image_mode_keeps_help_toggle_and_quit() {
+        let mut app = shown_image_app();
+        let selected_id = app.tree_widget.selected_id;
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.tree_widget.selected_id, selected_id);
+
+        press(&mut app, KeyCode::Char('?'));
+        assert!(matches!(app.mode, Mode::Help(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Image));
+
+        press(&mut app, KeyCode::Char('I'));
+        assert!(!app.show_image);
+        assert!(matches!(app.mode, Mode::Browse));
+
+        press(&mut app, KeyCode::Char('I'));
+        update(&mut app);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn window_keys_rewindow_and_upload_the_cached_frame() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        let frame = app.decoded_image.as_ref().unwrap().frame.clone();
+
+        for (key, center_steps, width_steps) in [('L', 0.0, 1.0), ('H', 0.0, -1.0), ('K', 1.0, 0.0), ('J', -1.0, 0.0)] {
+            let before = window(&app);
+            let step = (before.width * WINDOW_STEP_FRACTION).round().max(1.0);
+            let expected = Window {
+                center: before.center + center_steps * step,
+                width: before.width + width_steps * step,
+            };
+            press(&mut app, KeyCode::Char(key));
+            let out = update(&mut app);
+            assert!(out.contains("a=t"), "{key}: no upload");
+            assert_eq!(window(&app), expected, "{key}");
+            assert_eq!(app.decoded_image.as_ref().unwrap().frame, frame);
+            assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+        }
+    }
+
+    #[test]
+    fn window_width_stays_at_least_one() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        for _ in 0..200 {
+            press(&mut app, KeyCode::Char('H'));
+        }
+        update(&mut app);
+        assert_eq!(window(&app).width, 1.0);
+    }
+
+    #[test]
+    fn zoom_and_pan_keys_only_replace_the_placement() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        let mut out = Vec::new();
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        let full = String::from_utf8(out).unwrap();
+        assert!(full.contains("a=p"), "{full:?}");
+
+        press(&mut app, KeyCode::Char('+'));
+        press(&mut app, KeyCode::Char('='));
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.image_view.zoom, ZOOM_STEP * ZOOM_STEP);
+        assert!(app.image_view.pan_x > 0.0, "{:?}", app.image_view);
+        assert!(update(&mut app).is_empty());
+
+        let mut out = Vec::new();
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        let zoomed = String::from_utf8(out).unwrap();
+        assert!(zoomed.contains("a=p") && !zoomed.contains("a=t"), "{zoomed:?}");
+        assert_ne!(zoomed, full);
+
+        press(&mut app, KeyCode::Char('-'));
+        press(&mut app, KeyCode::Char('-'));
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.image_view, ImageView::default());
+
+        press(&mut app, KeyCode::Char('+'));
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.image_view, ImageView::default());
+    }
+
+    #[test]
+    fn pan_is_clamped_to_the_image() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        app.place_image(&mut Vec::new(), Rect::new(40, 0, 40, 40));
+        press(&mut app, KeyCode::Char('+'));
+        for _ in 0..100 {
+            press(&mut app, KeyCode::Char('h'));
+        }
+        let pan_x = app.image_view.pan_x;
+        assert!(pan_x < 0.0);
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.image_view.pan_x > pan_x);
+    }
+
+    #[test]
+    fn a_resets_the_window() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        let initial = window(&app);
+        press(&mut app, KeyCode::Char('L'));
+        press(&mut app, KeyCode::Char('K'));
+        update(&mut app);
+        assert_ne!(window(&app), initial);
+
+        press(&mut app, KeyCode::Char('a'));
+        assert!(update(&mut app).contains("a=t"));
+        assert_eq!(window(&app), initial);
+        assert_eq!(app.user_window, None);
+    }
+
+    #[test]
+    fn user_window_is_kept_within_the_series_only() {
+        let mut app = image_app();
+        set_series(&mut app, "test.dcm", "1.2.3");
+        set_series(&mut app, "test2.dcm", "1.2.3");
+        let first = tag_nodes_of(&app, "test.dcm")[0];
+        let second = tag_nodes_of(&app, "test2.dcm")[0];
+        select_and_update(&mut app, second);
+        let second_default = window(&app);
+        select_and_update(&mut app, first);
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('L'));
+        press(&mut app, KeyCode::Char('+'));
+        update(&mut app);
+        let adjusted = window(&app);
+        press(&mut app, KeyCode::Tab);
+
+        select_and_update(&mut app, second);
+        assert_eq!(window(&app), adjusted);
+        assert_eq!(app.image_view, ImageView::default());
+
+        set_series(&mut app, "test.dcm", "4.5.6");
+        select_and_update(&mut app, first);
+        assert_eq!(window(&app), app.decoded_image.as_ref().unwrap().default_window);
+        assert_eq!(app.user_window, None);
+
+        select_and_update(&mut app, second);
+        assert_eq!(window(&app), second_default);
+    }
+
+    #[test]
+    fn footer_shows_image_hints_in_image_mode() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.contains("h/j/k/l pan"), "{footer}");
+        assert!(footer.contains("H/L width") && footer.contains("J/K level"), "{footer}");
+        assert!(footer.contains("? help  Q quit"), "{footer}");
+        assert!(!footer.contains("i edit"), "{footer}");
+
+        let narrow = render_footer_text(&mut app, 30);
+        assert!(narrow.contains("? help  Q quit"), "{narrow}");
+    }
+
+    #[test]
+    fn image_title_shows_window_and_zoom() {
+        let mut app = shown_image_app();
+        app.set_window(
+            Window {
+                center: 40.0,
+                width: 400.5,
+            },
+            &mut Vec::new(),
+        );
+        app.image_view.zoom = 2.0;
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 60, 10));
+        assert!(rows[0].contains("Image  W/L 40/400.5  zoom 2.0x"), "{rows:#?}");
+
+        let app = App {
+            show_image: true,
+            ..Default::default()
+        };
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 60, 10));
+        assert!(rows[0].contains(" Image ") && !rows[0].contains("W/L"), "{rows:#?}");
     }
 
     #[test]

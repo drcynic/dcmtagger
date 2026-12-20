@@ -214,6 +214,8 @@ Tree view browsing:
   n                    - Search for next occurrence if search text present
   N                    - Search for previous occurrence if search text present
 
+  Tab                  - Enter image mode (when an image is shown)
+
 Search:
   any text             - Search incrementally (case-insensitive) while typing
   Esc                  - Leave and clear search text
@@ -224,6 +226,16 @@ Edit:
   Esc                  - Leave and discard changes
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT)
   alt+Enter            - Leave and apply changes for LT/ST/UT
+
+Image:
+  h/←/l/→              - Pan left/right (when zoomed in)
+  k/↑/j/↓              - Pan up/down (when zoomed in)
+  +/=/-                - Zoom in (+/=) or out (-), at most down to fit
+  z                    - Reset zoom and pan
+  H/L                  - Decrease/increase window width
+  J/K                  - Decrease/increase window level (center)
+  a                    - Reset window to the dataset window (or min/max)
+  Tab/Esc              - Leave image mode
 
 Help:
   j/↓                  - Scroll down

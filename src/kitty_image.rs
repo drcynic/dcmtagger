@@ -62,44 +62,26 @@ impl KittyImage {
         out.flush()
     }
 
-    pub fn place(&self, out: &mut impl Write, area: Rect) -> io::Result<()> {
-        if area.width == 0 || area.height == 0 {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Re-sending a placement with the same image and placement id replaces the previous one, so zoom and pan
+    /// only need a new source rectangle and no re-upload.
+    pub fn place(&self, out: &mut impl Write, area: Rect, cell_ratio: f64, view: ImageView) -> io::Result<()> {
+        let Some(p) = compute_placement(self.width, self.height, area.width, area.height, cell_ratio, view) else {
             return Ok(());
-        }
-
-        let image_ratio = self.width as f64 / self.height as f64;
-
-        // Account for the fact that terminal cells are taller
-        // than they are wide.
-        //
-        // WezTerm's actual cell ratio is preferable to a hardcoded
-        // value; this is a reasonable default.
-        const CELL_WIDTH_OVER_HEIGHT: f64 = 0.5;
-
-        let available_ratio = area.width as f64 * CELL_WIDTH_OVER_HEIGHT / area.height as f64;
-
-        let (x, y, columns, rows) = if image_ratio > available_ratio {
-            // Width is the limiting dimension.
-            let columns = area.width;
-            let rows = (columns as f64 * CELL_WIDTH_OVER_HEIGHT / image_ratio).round().max(1.0) as u16;
-            let y = area.y + area.height.saturating_sub(rows) / 2;
-
-            (area.x, y, columns, rows)
-        } else {
-            // Height is the limiting dimension.
-            let rows = area.height;
-            let columns = (rows as f64 * image_ratio / CELL_WIDTH_OVER_HEIGHT).round().max(1.0) as u16;
-            let x = area.x + area.width.saturating_sub(columns) / 2;
-
-            (x, area.y, columns, rows)
         };
 
-        execute!(out, MoveTo(x, y))?;
-
+        execute!(out, MoveTo(area.x + p.col, area.y + p.row))?;
         write!(
             out,
-            "\x1b_Ga=p,i={},p={},c={},r={},C=1,q=2\x1b\\",
-            IMAGE_ID, PLACEMENT_ID, columns, rows,
+            "\x1b_Ga=p,i={IMAGE_ID},p={PLACEMENT_ID},x={},y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
+            p.x, p.y, p.w, p.h, p.c, p.r,
         )?;
 
         out.flush()
@@ -115,6 +97,102 @@ impl KittyImage {
 
         out.flush()
     }
+}
+
+/// Terminal cells are taller than wide; used when the terminal does not report its pixel size.
+pub const DEFAULT_CELL_WIDTH_OVER_HEIGHT: f64 = 0.5;
+pub const MAX_ZOOM: f64 = 32.0;
+
+/// Width over height of one terminal cell, from the reported window pixel size if available.
+pub fn cell_ratio(size: Option<crossterm::terminal::WindowSize>) -> f64 {
+    size.filter(|s| s.width > 0 && s.height > 0 && s.columns > 0 && s.rows > 0)
+        .map(|s| (f64::from(s.width) / f64::from(s.columns)) / (f64::from(s.height) / f64::from(s.rows)))
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        .unwrap_or(DEFAULT_CELL_WIDTH_OVER_HEIGHT)
+}
+
+/// Zoom 1 fits the whole image into the area; `pan_x`/`pan_y` move the center of the shown part away from the
+/// image center, in image pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageView {
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+impl Default for ImageView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+/// Source rectangle `x, y, w, h` in image pixels shown in `c` x `r` cells at cell offset `col, row` of the area;
+/// `pan_x`/`pan_y` are the pan values after clamping to the image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub col: u16,
+    pub row: u16,
+    pub c: u16,
+    pub r: u16,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+pub fn compute_placement(img_w: u32, img_h: u32, area_cols: u16, area_rows: u16, cell_ratio: f64, view: ImageView) -> Option<Placement> {
+    if img_w == 0 || img_h == 0 || area_cols == 0 || area_rows == 0 || cell_ratio.is_nan() || cell_ratio <= 0.0 {
+        return None;
+    }
+    let (cols, rows) = (f64::from(area_cols), f64::from(area_rows));
+    let image_ratio = f64::from(img_w) / f64::from(img_h);
+    let (fit_cols, fit_rows) = if image_ratio > cols * cell_ratio / rows {
+        (cols, cols * cell_ratio / image_ratio)
+    } else {
+        (rows * image_ratio / cell_ratio, rows)
+    };
+
+    let zoom = if view.zoom.is_finite() {
+        view.zoom.clamp(1.0, MAX_ZOOM)
+    } else {
+        1.0
+    };
+    let (x, w, c, pan_x) = visible_span(img_w, fit_cols * zoom, cols, view.pan_x);
+    let (y, h, r, pan_y) = visible_span(img_h, fit_rows * zoom, rows, view.pan_y);
+
+    Some(Placement {
+        x,
+        y,
+        w,
+        h,
+        col: (area_cols - c) / 2,
+        row: (area_rows - r) / 2,
+        c,
+        r,
+        pan_x,
+        pan_y,
+    })
+}
+
+/// Part of one image axis that is visible when the image is scaled to `scaled_cells` and the area has `area_cells`:
+/// returns source offset, source length, shown cells and the clamped pan.
+fn visible_span(img_len: u32, scaled_cells: f64, area_cells: f64, pan: f64) -> (u32, u32, u16, f64) {
+    let img = f64::from(img_len);
+    if scaled_cells <= area_cells {
+        let cells = scaled_cells.round().clamp(1.0, area_cells) as u16;
+        return (0, img_len, cells, 0.0);
+    }
+    let len = (img * area_cells / scaled_cells).round().clamp(1.0, img);
+    let max_pan = (img - len) / 2.0;
+    let pan = if pan.is_finite() { pan.clamp(-max_pan, max_pan) } else { 0.0 };
+    let offset = (img / 2.0 + pan - len / 2.0).round().clamp(0.0, img - len);
+    (offset as u32, len as u32, area_cells as u16, pan)
 }
 
 #[derive(Debug, PartialEq)]
@@ -143,6 +221,8 @@ pub struct Window {
 pub struct DecodedImage {
     pub frame: RawFrame,
     pub window: Window,
+    /// Window from the dataset or, if missing, from the frame's min/max.
+    pub default_window: Window,
     pub invert: bool,
 }
 
@@ -153,6 +233,7 @@ impl DecodedImage {
         Ok(Self {
             frame,
             window,
+            default_window: window,
             invert: is_monochrome1(dataset),
         })
     }
@@ -691,6 +772,124 @@ mod tests {
         assert_eq!(
             chunks,
             vec![(format!("a=t,f=24,s=1,v=1,i={IMAGE_ID},q=2,m=0"), STANDARD.encode([1, 2, 3]))]
+        );
+    }
+
+    /// Fit logic of `KittyImage::place` before zoom and pan were added: (col, row, columns, rows).
+    fn previous_fit(img_w: u32, img_h: u32, cols: u16, rows: u16) -> (u16, u16, u16, u16) {
+        let image_ratio = img_w as f64 / img_h as f64;
+        let available_ratio = cols as f64 * 0.5 / rows as f64;
+        if image_ratio > available_ratio {
+            let r = (cols as f64 * 0.5 / image_ratio).round().max(1.0) as u16;
+            (0, rows.saturating_sub(r) / 2, cols, r)
+        } else {
+            let c = (rows as f64 * image_ratio / 0.5).round().max(1.0) as u16;
+            (cols.saturating_sub(c) / 2, 0, c, rows)
+        }
+    }
+
+    fn zoomed(zoom: f64, pan_x: f64, pan_y: f64) -> ImageView {
+        ImageView { zoom, pan_x, pan_y }
+    }
+
+    #[test]
+    fn zoom_one_equals_previous_fit() {
+        for (img_w, img_h, cols, rows) in [
+            (512, 512, 80, 40),
+            (512, 512, 100, 30),
+            (640, 480, 60, 50),
+            (100, 400, 90, 20),
+            (3000, 10, 50, 50),
+        ] {
+            let p = compute_placement(img_w, img_h, cols, rows, 0.5, ImageView::default()).unwrap();
+            assert_eq!(
+                (p.col, p.row, p.c, p.r),
+                previous_fit(img_w, img_h, cols, rows),
+                "{img_w}x{img_h} in {cols}x{rows}"
+            );
+            assert_eq!((p.x, p.y, p.w, p.h), (0, 0, img_w, img_h));
+        }
+    }
+
+    #[test]
+    fn zoom_two_halves_the_source_rect() {
+        let p = compute_placement(512, 512, 80, 40, 0.5, zoomed(2.0, 0.0, 0.0)).unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (128, 128, 256, 256));
+        assert_eq!((p.col, p.row, p.c, p.r), (0, 0, 80, 40));
+    }
+
+    #[test]
+    fn zoom_first_fills_the_free_space_of_a_letterboxed_image() {
+        let p = compute_placement(512, 512, 120, 40, 0.5, zoomed(1.5, 0.0, 0.0)).unwrap();
+        assert_eq!((p.x, p.w, p.c), (0, 512, 120));
+        assert_eq!(p.r, 40);
+        assert!(p.h < 512 && p.y > 0, "{p:?}");
+    }
+
+    #[test]
+    fn pan_is_clamped_at_the_image_edges() {
+        let p = compute_placement(512, 512, 80, 40, 0.5, zoomed(2.0, -1000.0, 1000.0)).unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (0, 256, 256, 256));
+        assert_eq!((p.pan_x, p.pan_y), (-128.0, 128.0));
+
+        let p = compute_placement(512, 512, 80, 40, 0.5, zoomed(1.0, 50.0, 50.0)).unwrap();
+        assert_eq!((p.x, p.y, p.pan_x, p.pan_y), (0, 0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_preserves_aspect_ratio() {
+        for zoom in [1.0, 1.25, 2.0, 3.7, 8.0] {
+            for (img_w, img_h, cols, rows) in [(512, 512, 80, 40), (640, 480, 60, 50), (100, 400, 90, 20)] {
+                let p = compute_placement(img_w, img_h, cols, rows, 0.5, zoomed(zoom, 0.0, 0.0)).unwrap();
+                let source_ratio = p.w as f64 / p.h as f64;
+                let cells_ratio = p.c as f64 * 0.5 / p.r as f64;
+                assert!(
+                    (source_ratio / cells_ratio - 1.0).abs() < 0.1,
+                    "zoom {zoom} {img_w}x{img_h} in {cols}x{rows}: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_is_limited() {
+        let low = compute_placement(512, 512, 80, 40, 0.5, zoomed(0.1, 0.0, 0.0)).unwrap();
+        assert_eq!(low, compute_placement(512, 512, 80, 40, 0.5, ImageView::default()).unwrap());
+        let high = compute_placement(512, 512, 80, 40, 0.5, zoomed(1e9, 0.0, 0.0)).unwrap();
+        assert_eq!(high.w, 16);
+    }
+
+    #[test]
+    fn empty_area_has_no_placement() {
+        assert_eq!(compute_placement(512, 512, 0, 40, 0.5, ImageView::default()), None);
+        assert_eq!(compute_placement(0, 512, 80, 40, 0.5, ImageView::default()), None);
+    }
+
+    #[test]
+    fn cell_ratio_from_window_size_with_fallback() {
+        use crossterm::terminal::WindowSize;
+        let size = |columns, rows, width, height| WindowSize {
+            columns,
+            rows,
+            width,
+            height,
+        };
+        assert_eq!(cell_ratio(None), DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+        assert_eq!(cell_ratio(Some(size(80, 24, 0, 0))), DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+        assert_eq!(cell_ratio(Some(size(100, 50, 800, 1000))), 0.4);
+    }
+
+    #[test]
+    fn placement_uses_source_rect_and_cells() {
+        let image = KittyImage::new(2, 2, &[0; 12]);
+        let mut out = Vec::new();
+        image.place(&mut out, Rect::new(10, 5, 4, 2), 0.5, ImageView::default()).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with(&format!(
+                "\x1b_Ga=p,i={IMAGE_ID},p={PLACEMENT_ID},x=0,y=0,w=2,h=2,c=4,r=2,C=1,q=2\x1b\\"
+            )),
+            "{out:?}"
         );
     }
 }

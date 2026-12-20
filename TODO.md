@@ -17,8 +17,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Improved image preview with zoom, pan and window/level support (plan approved 2026-12-20)
-  - [ ] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto; (in progress: dcmtagger-image-mode)
-        zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title
 - [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
@@ -31,6 +29,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
+        zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title
 - [x] 1a: Pixel pipeline: BitsStored/HighBit, signed pixels, Modality LUT, MONOCHROME1, window/level from dataset with
         min/max fallback, replacing the crude `v / 16`; chunked Kitty upload
 - [x] Remove `handler_text` (status/debug text) from the image panel; it only shows image-related status
