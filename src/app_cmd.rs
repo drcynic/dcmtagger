@@ -62,7 +62,7 @@ impl TagEditCmd {
         app.dicom_data.recompute_stats_for(tag);
         app.refresh_nodes_for(&source);
         app.modified_files.insert(self.filename.clone());
-        app.handler_text = format!("{helper_text} {}", source.tag,);
+        app.info(format!("{helper_text} {}", source.tag));
     }
 }
 

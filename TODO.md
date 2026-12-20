@@ -20,8 +20,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Status messages with a level (decided 2026-12-20): errors, warnings and info (saved, quit warning, edit refusals, ...) (in progress: dcmtagger-status-levels)
-      always visible in the footer; pure debug messages (e.g. key pressed) only with `-d/--debug`
 - [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
 - [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note
 - [ ] `App::new` uploads a 100x100 dummy image at startup
@@ -31,6 +29,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Status messages with a level (decided 2026-12-20): errors, warnings and info (saved, quit warning, edit refusals, ...)
+      always visible in the footer; pure debug messages (e.g. key pressed) only with `-d/--debug`
 - [x] Improved image preview with zoom, pan and window/level support (1a + 1b)
 - [x] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
         zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title

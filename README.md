@@ -9,7 +9,7 @@ dcmtagger [OPTIONS] <INPUT_PATH>
 `<INPUT_PATH>` is a DICOM file or a directory; all files of a directory are loaded (non-recursive).
 
 ```
-  -d, --debug            Enable debug mode (shows status messages in the footer)
+  -d, --debug            Enable debug mode (also shows debug messages in the footer)
   -s, --skip-pixel-data  Skip reading pixel data during parsing
   -h, --help             Print help
   -V, --version          Print version

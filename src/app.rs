@@ -23,6 +23,7 @@ use crate::dicom::{DicomData, TagSource};
 use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Placement, Window};
+use crate::status::{StatusLevel, StatusLine};
 use crate::tag_edit::{self, TagEdit};
 use crate::theme;
 use crate::tree_widget;
@@ -112,7 +113,7 @@ pub struct App<'a> {
     search_start_node_id: tree_widget::Id,
     /// Nodes opened by the incremental search of the current search session, closed again when the query is emptied.
     search_opened_nodes: Vec<tree_widget::Id>,
-    pub handler_text: String,
+    status: StatusLine,
     exit: bool,
     quit_confirmation_pending: bool,
     show_debug_info: bool,
@@ -149,7 +150,10 @@ impl<'a> App<'a> {
 
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
-        let handler_text = dicom_data.skipped_files_message().unwrap_or_default();
+        let mut status = StatusLine::default();
+        if let Some(message) = dicom_data.skipped_files_message() {
+            status.set(StatusLevel::Warning, message);
+        }
 
         Ok(App {
             input_path: param.input_path,
@@ -158,7 +162,7 @@ impl<'a> App<'a> {
             text_area,
             show_debug_info: param.debug,
             image,
-            handler_text,
+            status,
             ..Default::default()
         })
     }
@@ -249,7 +253,8 @@ impl<'a> App<'a> {
         const RIGHT_PADDING: usize = 1;
         const GAP: usize = 2;
         let available = usize::from(area.width).saturating_sub(LEFT_PADDING + RIGHT_PADDING);
-        let status = if self.show_debug_info { self.handler_text.as_str() } else { "" };
+        let message = self.status.visible(self.show_debug_info);
+        let status = message.map_or("", |m| m.text.as_str());
         let status_width = status.chars().count();
 
         let pinned_width = theme::key_hints_width(&theme::key_hints_fitting(hints, 0, PINNED_TRAILING_HINTS));
@@ -269,12 +274,10 @@ impl<'a> App<'a> {
                 width: status_room as u16,
                 ..area
             };
-            Line::from(Span::styled(
-                theme::truncate_with_ellipsis(status, status_room),
-                Style::default().fg(theme::YELLOW),
-            ))
-            .right_aligned()
-            .render(status_area, buf);
+            let style = message.map_or_else(Style::default, |m| m.level.style());
+            Line::from(Span::styled(theme::truncate_with_ellipsis(status, status_room), style))
+                .right_aligned()
+                .render(status_area, buf);
         }
     }
 
@@ -292,6 +295,9 @@ impl<'a> App<'a> {
 
     fn handle_key_event(&mut self, key_event: KeyEvent) {
         let quit_confirmed = std::mem::take(&mut self.quit_confirmation_pending);
+        if matches!(self.mode, Mode::Browse | Mode::Image) {
+            self.status.clear();
+        }
         match self.mode {
             Mode::Browse => match key_event.code {
                 KeyCode::Char('1') => self.sort_by_filename(),
@@ -420,13 +426,33 @@ impl<'a> App<'a> {
         }
     }
 
+    pub fn set_status(&mut self, level: StatusLevel, text: impl Into<String>) {
+        self.status.set(level, text);
+    }
+
+    pub fn debug(&mut self, text: impl Into<String>) {
+        self.set_status(StatusLevel::Debug, text);
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.set_status(StatusLevel::Info, text);
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.set_status(StatusLevel::Warning, text);
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.set_status(StatusLevel::Error, text);
+    }
+
     fn switch_to_edit_mode(&mut self) {
         if self.sort_order != SortOrder::Filename {
-            self.handler_text = "editing currently only possible in filename sort order '1'".to_string();
+            self.warn("editing currently only possible in filename sort order '1'");
             return;
         }
         if self.tree_widget.has_ancestor_with_source(self.tree_widget.selected_id) {
-            self.handler_text = "i -> editing elements inside sequences is not supported yet".to_string();
+            self.warn("editing elements inside sequences is not supported yet");
             return;
         }
         if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
@@ -437,7 +463,7 @@ impl<'a> App<'a> {
         {
             self.mode = Mode::Edit(Box::new(TagEdit::new(element)));
         } else {
-            self.handler_text = "i -> no editable tag selected".to_string();
+            self.warn("no editable tag selected");
         }
     }
 
@@ -465,7 +491,7 @@ impl<'a> App<'a> {
             self.invalidate_image();
             self.redo_stack.push(change);
         } else {
-            self.handler_text = "Nothing to undo".to_string();
+            self.info("Nothing to undo");
         }
     }
 
@@ -475,13 +501,13 @@ impl<'a> App<'a> {
             self.invalidate_image();
             self.undo_stack.push(change);
         } else {
-            self.handler_text = "Nothing to redo".to_string();
+            self.info("Nothing to redo");
         }
     }
 
     fn toggle_images(&mut self) {
         self.show_image = !self.show_image;
-        self.handler_text = format!("Images toggled to: {}", self.show_image);
+        self.info(format!("Images toggled to: {}", self.show_image));
         if !self.show_image && matches!(self.mode, Mode::Image) {
             self.mode = Mode::Browse;
         }
@@ -497,9 +523,9 @@ impl<'a> App<'a> {
     fn enter_image_mode(&mut self) {
         if self.show_image && self.decoded_image.is_some() {
             self.mode = Mode::Image;
-            self.handler_text = "image mode".to_string();
+            self.debug("image mode");
         } else {
-            self.handler_text = "Tab -> no image shown (toggle with I)".to_string();
+            self.warn("No image shown (toggle with I)");
         }
     }
 
@@ -620,10 +646,10 @@ impl<'a> App<'a> {
 
     fn quit(&mut self, confirmed: bool) {
         if !confirmed && !self.modified_files.is_empty() {
-            self.handler_text = format!(
+            self.warn(format!(
                 "{} modified file(s) not saved. Press Q again to discard changes and quit, w to save",
                 self.modified_files.len()
-            );
+            ));
             self.quit_confirmation_pending = true;
             return;
         }
@@ -632,7 +658,7 @@ impl<'a> App<'a> {
 
     fn save_modified_files(&mut self) {
         if self.modified_files.is_empty() {
-            self.handler_text = "No modified files to save".to_string();
+            self.info("No modified files to save");
             return;
         }
 
@@ -653,11 +679,11 @@ impl<'a> App<'a> {
         });
 
         let saved = total - failures.len();
-        self.handler_text = if failures.is_empty() {
-            format!("Saved {saved} file(s)")
+        if failures.is_empty() {
+            self.info(format!("Saved {saved} file(s)"));
         } else {
-            format!("Saved {saved} of {total} file(s), failed: {}", failures.join("; "))
-        };
+            self.error(format!("Saved {saved} of {total} file(s), failed: {}", failures.join("; ")));
+        }
     }
 
     fn show_help(&mut self) {
@@ -689,7 +715,7 @@ impl<'a> App<'a> {
         self.tree_widget = self.dicom_data.tree_sorted_by_filename();
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
-        self.handler_text = "sorted by filename".to_string();
+        self.debug("sorted by filename");
     }
 
     fn sort_by_tag(&mut self, min_diff: usize) {
@@ -707,82 +733,82 @@ impl<'a> App<'a> {
 
         if min_diff == 0 {
             self.sort_order = SortOrder::Tag;
-            self.handler_text = "sorted by tag".to_string();
+            self.debug("sorted by tag");
         } else {
             self.sort_order = SortOrder::TagWithDiffs;
-            self.handler_text = "sorted by tag, displaying only different tags".to_string();
+            self.debug("sorted by tag, displaying only different tags");
         }
     }
 
     fn move_down(&mut self) {
-        self.handler_text = "down".to_string();
+        self.debug("down");
         self.tree_widget.select_next(1);
     }
 
     fn move_up(&mut self) {
-        self.handler_text = "up".to_string();
+        self.debug("up");
         self.tree_widget.select_prev(1);
     }
 
     fn move_half_page_down(&mut self) {
-        self.handler_text = "ctrl + d -> half page down".to_string();
+        self.debug("ctrl + d -> half page down");
         self.tree_widget.select_next(self.page_size / 2);
     }
 
     fn move_half_page_up(&mut self) {
-        self.handler_text = "ctrl + u -> half page up".to_string();
+        self.debug("ctrl + u -> half page up");
         self.tree_widget.select_prev(self.page_size / 2);
     }
 
     fn move_page_down(&mut self) {
-        self.handler_text = "ctrl + f/page-down -> one screen down".to_string();
+        self.debug("ctrl + f/page-down -> one screen down");
         self.tree_widget.select_next(self.page_size);
     }
 
     fn move_page_up(&mut self) {
-        self.handler_text = "ctrl + b/page-up -> one screen up".to_string();
+        self.debug("ctrl + b/page-up -> one screen up");
         self.tree_widget.select_prev(self.page_size);
     }
 
     fn move_to_first(&mut self) {
-        self.handler_text = "g -> move to first".to_string();
+        self.debug("g -> move to first");
         self.tree_widget.selected_id = self.tree_widget.root_id;
     }
 
     fn move_to_last(&mut self) {
-        self.handler_text = "G -> move to last".to_string();
+        self.debug("G -> move to last");
         if let Some(&last_id) = self.tree_widget.visible_nodes().last() {
             self.tree_widget.selected_id = last_id;
         }
     }
 
     fn toggle_node(&mut self) {
-        self.handler_text = "toggled node".to_string();
+        self.debug("toggled node");
         self.tree_widget.toggle_selected();
     }
 
     fn expand_current_recursive(&mut self) {
-        self.handler_text = "shift + E -> expand current node recursively".to_string();
+        self.debug("shift + E -> expand current node recursively");
         self.tree_widget.expand_recursive(self.tree_widget.selected_id);
     }
 
     fn collapse_current_recursive(&mut self) {
-        self.handler_text = "shift + C -> collapse current node recursively".to_string();
+        self.debug("shift + C -> collapse current node recursively");
         self.tree_widget.collapse_recursive(self.tree_widget.selected_id);
     }
 
     fn move_to_prev_sibling(&mut self) {
-        self.handler_text = "K/shift+↑ -> move to previous sibling".to_string();
+        self.debug("K/shift+↑ -> move to previous sibling");
         self.tree_widget.select_prev_sibling();
     }
 
     fn move_to_next_sibling(&mut self) {
-        self.handler_text = "J/shift+↓ -> move to next sibling".to_string();
+        self.debug("J/shift+↓ -> move to next sibling");
         self.tree_widget.select_next_sibling();
     }
 
     fn move_up_tree(&mut self) {
-        self.handler_text = "h/← -> move up tree".to_string();
+        self.debug("h/← -> move up tree");
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() && self.tree_widget.open_nodes.contains(&cur_id) {
@@ -793,7 +819,7 @@ impl<'a> App<'a> {
     }
 
     fn move_into_tree(&mut self) {
-        self.handler_text = "l/→ -> move into tree".to_string();
+        self.debug("l/→ -> move into tree");
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
@@ -806,7 +832,7 @@ impl<'a> App<'a> {
     }
 
     fn move_to_parent(&mut self) {
-        self.handler_text = "shift+H/shift+← -> move to parent".to_string();
+        self.debug("shift+H/shift+← -> move to parent");
         if let Some(cur) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
             && let Some(parent_id) = cur.parent_id
         {
@@ -815,7 +841,7 @@ impl<'a> App<'a> {
     }
 
     fn move_to_first_child(&mut self) {
-        self.handler_text = "shift+L/shift+→ -> move to first child".to_string();
+        self.debug("shift+L/shift+→ -> move to first child");
         let cur_id = self.tree_widget.selected_id;
         let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
@@ -825,7 +851,7 @@ impl<'a> App<'a> {
     }
 
     fn move_to_first_sibling(&mut self) {
-        self.handler_text = "0/^ -> move to first sibling".to_string();
+        self.debug("0/^ -> move to first sibling");
         let siblings = self.tree_widget.siblings(self.tree_widget.selected_id);
         if let Some(first_sibling) = siblings.first() {
             self.tree_widget.selected_id = *first_sibling;
@@ -833,7 +859,7 @@ impl<'a> App<'a> {
     }
 
     fn move_to_last_sibling(&mut self) {
-        self.handler_text = "$ -> move to last sibling".to_string();
+        self.debug("$ -> move to last sibling");
         let siblings = self.tree_widget.siblings(self.tree_widget.selected_id);
         if let Some(last_sibling) = siblings.last() {
             self.tree_widget.selected_id = *last_sibling;
@@ -841,7 +867,7 @@ impl<'a> App<'a> {
     }
 
     fn collapse_siblings(&mut self) {
-        self.handler_text = "c -> collapse current node and siblings".to_string();
+        self.debug("c -> collapse current node and siblings");
         let siblings = self.tree_widget.siblings(self.tree_widget.selected_id);
         for sibling in siblings {
             self.tree_widget.close(sibling);
@@ -849,7 +875,7 @@ impl<'a> App<'a> {
     }
 
     fn expand_siblings(&mut self) {
-        self.handler_text = "e -> expand current node and siblings".to_string();
+        self.debug("e -> expand current node and siblings");
         let siblings = self.tree_widget.siblings(self.tree_widget.selected_id);
         for sibling in siblings {
             self.tree_widget.open(sibling);
@@ -880,7 +906,7 @@ impl<'a> App<'a> {
             for node_id in self.search_opened_nodes.drain(..) {
                 self.tree_widget.close(node_id);
             }
-            self.handler_text = "nothing to search for".to_string();
+            self.info("nothing to search for");
         } else if let [text] = self.text_area.lines()
             && text.starts_with('/')
         {
@@ -901,7 +927,7 @@ impl<'a> App<'a> {
         {
             self.find_node_with_text(query.to_lowercase(), start_node_id, dir);
         } else {
-            self.handler_text = "nothing to search for".to_string();
+            self.info("nothing to search for");
         }
     }
 
@@ -923,7 +949,7 @@ impl<'a> App<'a> {
                 if let Some(next_node) = self.tree_widget.nodes.get(next_id)
                     && next_node.text.to_lowercase().contains(&search_text)
                 {
-                    self.handler_text = format!("searchtext: {}, {:?} -> {}", search_text, next_id, next_node.text);
+                    self.debug(format!("searchtext: {}, {:?} -> {}", search_text, next_id, next_node.text));
                     self.tree_widget.selected_id = next_id;
                     let newly_opened = self.tree_widget.open(next_id);
                     if matches!(self.mode, Mode::Search) {
@@ -934,13 +960,12 @@ impl<'a> App<'a> {
 
                 cur_id = next_id;
             } else {
-                let cur_text = self.tree_widget.nodes.get(cur_id).map_or("", |node| node.text.as_str());
-                self.handler_text = format!("no more nodes, searchtext: {}, {:?} -> {}", search_text, cur_id, cur_text);
+                self.warn(format!("No more matches for '{search_text}'"));
                 return;
             }
         }
 
-        self.handler_text = "No matching node found".to_string();
+        self.warn(format!("No match for '{search_text}'"));
     }
 
     fn image_title(&self) -> String {
@@ -1091,6 +1116,19 @@ mod tests {
         }
     }
 
+    fn status_text<'b>(app: &'b App) -> &'b str {
+        app.status.visible(true).map_or("", |m| m.text.as_str())
+    }
+
+    fn app_with_status(show_debug_info: bool, level: StatusLevel, text: &str) -> App<'static> {
+        let mut app = App {
+            show_debug_info,
+            ..Default::default()
+        };
+        app.set_status(level, text);
+        app
+    }
+
     fn render_footer_text(app: &mut App, width: u16) -> String {
         let area = Rect::new(0, 0, width, 1);
         let mut buf = Buffer::empty(area);
@@ -1112,11 +1150,7 @@ mod tests {
 
     #[test]
     fn debug_status_does_not_cover_pinned_hints() {
-        let mut app = App {
-            show_debug_info: true,
-            handler_text: "x".repeat(300),
-            ..Default::default()
-        };
+        let mut app = app_with_status(true, StatusLevel::Debug, &"x".repeat(300));
         for width in [30, 60, 200] {
             let footer = render_footer_text(&mut app, width);
             assert!(footer.contains("? help  Q quit"), "{footer}");
@@ -1127,11 +1161,7 @@ mod tests {
 
     #[test]
     fn debug_status_takes_room_from_unpinned_hints_only() {
-        let mut app = App {
-            show_debug_info: true,
-            handler_text: "Saved 2 file(s)".to_string(),
-            ..Default::default()
-        };
+        let mut app = app_with_status(true, StatusLevel::Debug, "Saved 2 file(s)");
         let wide = render_footer_text(&mut app, 200);
         assert!(wide.contains("j/k move"), "{wide}");
         assert!(wide.ends_with("Saved 2 file(s) "), "{wide}");
@@ -1144,14 +1174,74 @@ mod tests {
 
     #[test]
     fn debug_status_is_truncated_char_safe() {
-        let mut app = App {
-            show_debug_info: true,
-            handler_text: "ÄÖÜ".repeat(100),
-            ..Default::default()
-        };
+        let mut app = app_with_status(true, StatusLevel::Debug, &"ÄÖÜ".repeat(100));
         let footer = render_footer_text(&mut app, 40);
         assert!(footer.contains("? help  Q quit  ÄÖÜ"), "{footer}");
         assert!(footer.ends_with("… "), "{footer}");
+    }
+
+    #[test]
+    fn info_message_is_shown_without_debug_mode() {
+        let mut app = app_with_status(false, StatusLevel::Info, "Saved 2 file(s)");
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.ends_with("Saved 2 file(s) "), "{footer}");
+    }
+
+    #[test]
+    fn debug_message_is_shown_only_in_debug_mode() {
+        let mut app = app_with_status(false, StatusLevel::Debug, "key l pressed");
+        let footer = render_footer_text(&mut app, 200);
+        assert!(!footer.contains("key l pressed"), "{footer}");
+        assert!(footer.contains("? help  Q quit"), "{footer}");
+
+        app.show_debug_info = true;
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.ends_with("key l pressed "), "{footer}");
+    }
+
+    #[test]
+    fn debug_message_does_not_hide_earlier_relevant_message() {
+        let mut app = app_with_status(false, StatusLevel::Warning, "No match for 'x'");
+        app.debug("searchtext: x");
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.ends_with("No match for 'x' "), "{footer}");
+    }
+
+    #[test]
+    fn status_message_is_colored_by_level() {
+        let area = Rect::new(0, 0, 100, 1);
+        for (level, color) in [
+            (StatusLevel::Error, theme::RED),
+            (StatusLevel::Warning, theme::YELLOW),
+            (StatusLevel::Info, theme::FG),
+        ] {
+            let mut app = app_with_status(false, level, "message");
+            let mut buf = Buffer::empty(area);
+            app.render_footer(area, &mut buf);
+            let last_char = &buf[(area.right() - 2, 0)];
+            assert_eq!(last_char.symbol(), "e");
+            assert_eq!(last_char.fg, color, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn quit_warning_is_shown_without_debug_mode() {
+        let mut app = app_with_modified_file();
+        press(&mut app, KeyCode::Char('Q'));
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.contains("1 modified file(s) not saved. Press Q again"), "{footer}");
+        assert_eq!(app.status.visible(false).map(|m| m.level), Some(StatusLevel::Warning));
+    }
+
+    #[test]
+    fn next_key_press_in_browse_mode_clears_status_message() {
+        let mut app = search_app();
+        app.save_modified_files();
+        assert_eq!(status_text(&app), "No modified files to save");
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.status.visible(false), None);
+        assert_eq!(status_text(&app), "down");
     }
 
     fn app_with_modified_file() -> App<'static> {
@@ -1183,7 +1273,7 @@ mod tests {
         press(&mut app, KeyCode::Char('Q'));
         assert!(!app.exit);
         assert_eq!(
-            app.handler_text,
+            status_text(&app),
             "1 modified file(s) not saved. Press Q again to discard changes and quit, w to save"
         );
         press(&mut app, KeyCode::Char('Q'));
@@ -1207,7 +1297,7 @@ mod tests {
         app.save_modified_files();
 
         assert!(app.modified_files.is_empty());
-        assert_eq!(app.handler_text, "Saved 2 file(s)");
+        assert_eq!(status_text(&app), "Saved 2 file(s)");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1222,9 +1312,9 @@ mod tests {
 
         assert_eq!(app.modified_files, BTreeSet::from(["test.dcm".to_string()]));
         assert!(
-            app.handler_text.starts_with("Saved 1 of 2 file(s), failed: test.dcm ("),
+            status_text(&app).starts_with("Saved 1 of 2 file(s), failed: test.dcm ("),
             "{}",
-            app.handler_text
+            status_text(&app)
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1238,7 +1328,7 @@ mod tests {
         app.save_modified_files();
 
         assert_eq!(app.modified_files, BTreeSet::from(["missing.dcm".to_string()]));
-        assert_eq!(app.handler_text, "Saved 2 of 3 file(s), failed: missing.dcm (file not loaded)");
+        assert_eq!(status_text(&app), "Saved 2 of 3 file(s), failed: missing.dcm (file not loaded)");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1269,13 +1359,13 @@ mod tests {
     }
 
     #[test]
-    fn image_panel_shows_image_status_but_not_handler_text() {
-        let app = App {
+    fn image_panel_shows_image_status_but_not_status_message() {
+        let mut app = App {
             show_image: true,
-            handler_text: "Saved 2 file(s)".to_string(),
             image_status: Some("No pixel data".to_string()),
             ..Default::default()
         };
+        app.info("Saved 2 file(s)");
         let rows = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11));
         let text = rows.concat();
         assert!(!text.contains("Saved 2 file(s)"), "{text}");
@@ -1284,11 +1374,11 @@ mod tests {
 
     #[test]
     fn image_panel_is_empty_without_image_status() {
-        let app = App {
+        let mut app = App {
             show_image: true,
-            handler_text: "Saved 2 file(s)".to_string(),
             ..Default::default()
         };
+        app.info("Saved 2 file(s)");
         let rows = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11));
         let inner: String = rows[1..rows.len() - 1].iter().map(|row| row.trim_matches('│')).collect();
         assert!(inner.trim().is_empty(), "{rows:#?}");
@@ -1407,7 +1497,7 @@ mod tests {
         let selected_id = app.tree_widget.selected_id;
         let out = select_and_update(&mut app, selected_id);
 
-        assert_eq!(app.handler_text, "Images toggled to: false");
+        assert_eq!(status_text(&app), "Images toggled to: false");
         assert!(!out.is_empty());
         assert_eq!(app.shown_image_file, None);
     }
@@ -1497,7 +1587,7 @@ mod tests {
         let mut app = image_app();
         press(&mut app, KeyCode::Tab);
         assert!(matches!(app.mode, Mode::Browse));
-        assert_eq!(app.handler_text, "Tab -> no image shown (toggle with I)");
+        assert_eq!(status_text(&app), "No image shown (toggle with I)");
 
         let mut app = shown_image_app();
         app.show_image = false;
@@ -1723,7 +1813,7 @@ mod tests {
 
         app.save_modified_files();
 
-        assert_eq!(app.handler_text, "No modified files to save");
+        assert_eq!(status_text(&app), "No modified files to save");
     }
 
     fn search_app() -> App<'static> {
@@ -1859,7 +1949,7 @@ mod tests {
         assert_eq!(search_line(&app), "/");
         assert_eq!(app.input_text, None);
         assert_eq!(app.tree_widget.selected_id, start_id);
-        assert_eq!(app.handler_text, "nothing to search for");
+        assert_eq!(status_text(&app), "nothing to search for");
     }
 
     fn open_nodes_sorted(app: &App) -> Vec<tree_widget::Id> {
@@ -1939,7 +2029,7 @@ mod tests {
         }
 
         assert_eq!(app.tree_widget.selected_id, stale_id);
-        assert!(app.handler_text.starts_with("K/shift+"));
+        assert!(status_text(&app).starts_with("K/shift+"));
     }
 
     #[test]
@@ -1949,12 +2039,12 @@ mod tests {
 
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(app.tree_widget.selected_id, start_id);
-        assert_eq!(app.handler_text, "nothing to search for");
+        assert_eq!(status_text(&app), "nothing to search for");
 
         app.input_text = Some("/".to_string());
         press(&mut app, KeyCode::Char('N'));
         assert_eq!(app.tree_widget.selected_id, start_id);
-        assert_eq!(app.handler_text, "nothing to search for");
+        assert_eq!(status_text(&app), "nothing to search for");
     }
 
     fn app_with_nested_study_instance_uid() -> App<'static> {
@@ -2014,7 +2104,7 @@ mod tests {
         app.switch_to_edit_mode();
 
         assert!(matches!(app.mode, Mode::Browse), "nested element must not open the editor");
-        assert_eq!(app.handler_text, "i -> editing elements inside sequences is not supported yet");
+        assert_eq!(status_text(&app), "editing elements inside sequences is not supported yet");
     }
 
     #[test]

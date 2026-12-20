@@ -3,6 +3,7 @@ mod app_cmd;
 mod dicom;
 mod help;
 mod kitty_image;
+mod status;
 mod tag_edit;
 mod theme;
 mod tree_widget;

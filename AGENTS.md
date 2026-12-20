@@ -57,13 +57,14 @@ src/
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer; most unit tests live here
 ├── tag_edit.rs      Edit popup: VR-dependent input/validation, produces a new DataElement
 ├── help.rs          Scrollable help overlay (text duplicates the README key bindings)
+├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
 └── kitty_image.rs   Image display via Kitty graphics protocol (escape sequences on stdout)
 ```
 
 ### Core Types
 
-- `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget`, `Mode`, `SortOrder`, `modified_files: BTreeSet<String>`, `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>`, `handler_text` (status line), `KittyImage`.
+- `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget`, `Mode`, `SortOrder`, `modified_files: BTreeSet<String>`, `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>`, `status: StatusLine` (footer messages), `KittyImage`.
 - `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`) | `TagWithDiffs` (`3`, only tags with differing values).
 - `DicomData` (`dicom.rs`): `root_path`, `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`, precomputed `num_values_and_max_length_by_tag`.
@@ -89,7 +90,7 @@ Tracked in `TODO.md`. Work on tasks strictly following the `work-on-task` skill 
 
 ## Conventions
 
-- Error handling: `anyhow::Result` at boundaries (loading); otherwise report via `handler_text` instead of panicking.
+- Error handling: `anyhow::Result` at boundaries (loading); otherwise report via `App::error`/`warn`/`info` instead of panicking. Footer shows the latest non-debug message; `debug` messages (key/navigation traces) only with `--debug`. Messages are cleared on the next key press in browse mode.
 - New user actions: key in `App::handle_key_event` (matching `Mode`) + method on `App` + entry in `help.rs` **and** `README.md` (same section and line; unit tests in `help.rs` fail on drift).
 - Data-changing actions are implemented as `AppCmd` so undo/redo works.
 - Let chains (`if let ... && let ...`) are already used (edition 2024).
