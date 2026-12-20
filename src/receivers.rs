@@ -13,6 +13,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
 pub const DEFAULT_CALLING_AE_TITLE: &str = "DCMTAGGER";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_PORT: u16 = 11112;
 const MAX_AE_TITLE_LEN: usize = 16;
 
 /// Locations of the receiver configuration and of the state file next to it.
@@ -87,6 +88,7 @@ pub struct Receiver {
     pub name: String,
     pub ae_title: String,
     pub host: String,
+    #[serde(default = "default_port")]
     pub port: u32,
     pub calling_ae_title: Option<String>,
     pub timeout_secs: Option<u64>,
@@ -103,6 +105,10 @@ pub struct Receiver {
     /// Base for relative certificate paths: the directory of the configuration file.
     #[serde(skip)]
     pub config_dir: PathBuf,
+}
+
+fn default_port() -> u32 {
+    u32::from(DEFAULT_PORT)
 }
 
 impl Receiver {
@@ -516,6 +522,12 @@ max_pdu = 65536
         let modes: Vec<TlsMode> = config.receivers.iter().map(|receiver| receiver.tls).collect();
         assert_eq!(modes, [TlsMode::Off, TlsMode::Tls, TlsMode::Mtls]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn port_defaults_to_11112() {
+        let config = parse("[[receiver]]\nname = \"a\"\nae_title = \"A\"\nhost = \"h\"\n", "c");
+        assert_eq!((config.errors, config.receivers[0].port()), (Vec::<String>::new(), 11112));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use ratatui::{
 };
 use ratatui_textarea::{CursorMove, Input, TextArea};
 
-use crate::receivers::{Receiver, TlsMode};
+use crate::receivers::{DEFAULT_PORT, Receiver, TlsMode};
 use crate::theme;
 
 const LABEL_WIDTH: u16 = 13;
@@ -127,7 +127,7 @@ impl ReceiverForm {
                 Field::Name => text_area(&receiver.name, ""),
                 Field::AeTitle => text_area(&receiver.ae_title, "called AE title"),
                 Field::Host => text_area(&receiver.host, "host name or IP address"),
-                Field::Port => text_area(&port, "104"),
+                Field::Port => text_area(&port, &format!("default {DEFAULT_PORT}")),
                 Field::CallingAe => text_area(&optional(&receiver.calling_ae_title), &default_calling),
                 Field::Timeout => text_area(&receiver.timeout_secs.map(|t| t.to_string()).unwrap_or_default(), "default 30"),
                 Field::Ca => text_area(&optional(&receiver.ca), "PEM file with the trusted CA certificate(s)"),
@@ -203,10 +203,12 @@ impl ReceiverForm {
         if self.original.as_deref() != Some(name.as_str()) && self.taken_names.contains(&name) {
             return Err((Field::Name, format!("name '{name}' is already used")));
         }
-        let port = self
-            .text(Field::Port)
-            .parse::<u32>()
-            .map_err(|_| (Field::Port, "port must be a number in 1-65535".to_string()))?;
+        let port = match self.optional(Field::Port) {
+            Some(port) => port
+                .parse::<u32>()
+                .map_err(|_| (Field::Port, "port must be a number in 1-65535".to_string()))?,
+            None => u32::from(DEFAULT_PORT),
+        };
         let timeout_secs = match self.optional(Field::Timeout) {
             Some(timeout) => Some(
                 timeout
@@ -420,6 +422,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_port_defaults_to_11112() {
+        let mut form = ReceiverForm::new(None, template(), Vec::new());
+        assert!(render_text(&form).contains("default 11112"));
+        for text in ["Local", "SCP", "localhost"] {
+            type_text(&mut form, text);
+            press(&mut form, KeyCode::Tab);
+        }
+        let (_, receiver) = saved(press(&mut form, KeyCode::Enter));
+        assert_eq!(receiver.port, 11112);
+    }
+
+    #[test]
     fn validation_errors_focus_the_field() {
         let mut form = ReceiverForm::new(None, template(), vec!["Taken".to_string()]);
         assert_eq!(press(&mut form, KeyCode::Enter), FormResult::Editing);
@@ -430,11 +444,16 @@ mod tests {
         assert_eq!(form.error.as_deref(), Some("name 'Taken' is already used"));
         clear(&mut form);
         type_text(&mut form, "New");
+        for _ in 0..3 {
+            press(&mut form, KeyCode::Tab);
+        }
+        type_text(&mut form, "abc");
         press(&mut form, KeyCode::Enter);
         assert_eq!(
             (form.focus, form.error.as_deref()),
             (Field::Port, Some("port must be a number in 1-65535"))
         );
+        clear(&mut form);
         type_text(&mut form, "70000");
         press(&mut form, KeyCode::Enter);
         assert_eq!(form.focus, Field::AeTitle);
