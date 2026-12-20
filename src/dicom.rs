@@ -148,13 +148,13 @@ impl DicomData {
                 let Some(&(num_values, max_length)) = self.num_values_and_max_length_by_tag.get(&tag) else {
                     continue;
                 };
+                if num_values <= min_diff {
+                    continue; // no diff -> don't show
+                }
                 let group_node_id = group_nodes_by_tag_group.entry(tag.group()).or_insert_with(|| {
                     let group_tag_text = format!("{:04x}", tag.group());
                     tree_widget.add_child(&group_tag_text, root_id, None)
                 });
-                if num_values <= min_diff {
-                    continue; // no diff -> don't show
-                }
 
                 let tag_node_id = tag_nodes_id_by_tag.entry(tag).or_insert_with(|| {
                     let tag_name = get_tag_name(elem);
@@ -407,8 +407,12 @@ pub fn num_distinct_values_and_max_length_by_tag(
 
     values_by_tag
         .iter()
-        .map(|(&tag, (values, lengths))| (tag, (values.len(), lengths.iter().max().copied().filter(|_| lengths.len() > 1))))
+        .map(|(&tag, (values, lengths))| (tag, (values.len(), max_defined_length(lengths).filter(|_| lengths.len() > 1))))
         .collect()
+}
+
+fn max_defined_length(lengths: &HashSet<u32>) -> Option<u32> {
+    lengths.iter().copied().filter(|&len| len != Length::UNDEFINED.0).max()
 }
 
 #[cfg(test)]
@@ -841,6 +845,70 @@ mod tests {
         assert_eq!(element_texts.len(), 2);
         assert!(element_texts.contains(&"Street 1↵Town[14] - a"), "{element_texts:?}");
         assert!(element_texts.contains(&"Street 2↵Town[13] - b"), "{element_texts:?}");
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_hides_groups_without_differing_tags() {
+        let patient_id = |value: &str| DataElement::new(dicom_dictionary_std::tags::PATIENT_ID, VR::LO, PrimitiveValue::from(value));
+        let dicom_data = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![text_element("Same"), patient_id("1")])),
+                ("b", in_mem_dataset(vec![text_element("Same"), patient_id("2")])),
+            ],
+        );
+
+        let tree = dicom_data.tree_sorted_by_tag(1);
+
+        assert_eq!(root_child_texts(&tree), vec!["0010".to_string()]);
+        let group_0010 = tree.nodes[tree.root_id].children[0];
+        assert_eq!(tree.nodes[group_0010].children.len(), 1);
+        assert!(tree.nodes.values().all(|node| !node.children.is_empty() || node.source.is_some()));
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_without_differences_has_no_group_nodes() {
+        let dicom_data = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![text_element("Same")])),
+                ("b", in_mem_dataset(vec![text_element("Same")])),
+            ],
+        );
+
+        let tree = dicom_data.tree_sorted_by_tag(1);
+
+        assert!(tree.nodes[tree.root_id].children.is_empty(), "{:?}", root_child_texts(&tree));
+    }
+
+    #[test]
+    fn test_max_length_ignores_undefined_length() {
+        let undefined_len = DataElement::new_with_len(
+            dicom_dictionary_std::tags::PATIENT_NAME,
+            VR::PN,
+            Length::UNDEFINED,
+            PrimitiveValue::from("CD"),
+        );
+        let dicom_data = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![text_element("AB")])),
+                ("b", in_mem_dataset(vec![undefined_len])),
+            ],
+        );
+        assert_eq!(
+            dicom_data.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            (2, Some(2))
+        );
+
+        let tree = dicom_data.tree_sorted_by_tag(1);
+
+        assert!(tree.nodes.values().any(|node| node.text == "AB[2] - a"));
+        assert!(
+            tree.nodes
+                .values()
+                .any(|node| node.text.starts_with("CD[") && node.text.ends_with("] - b"))
+        );
     }
 
     #[test]

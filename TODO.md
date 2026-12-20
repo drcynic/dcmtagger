@@ -20,8 +20,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups (in progress: dcmtagger-tag-tree-groups)
-- [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX` (in progress: dcmtagger-tag-tree-width)
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 - [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
@@ -30,6 +28,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
+- [x] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
 - [x] Search mode is left silently when the search text is deleted completely
 - [x] `AT` (attribute tag) values are edited and saved as strings (same corruption risk as numeric VRs had); parse `(gggg,eeee)` or block editing
 - [x] Distinct-value counting (`num_distinct_values_and_max_length_by_tag`) uses the display string, so values differing only after
