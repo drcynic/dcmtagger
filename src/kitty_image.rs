@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{cursor::MoveTo, execute};
-use dicom_core::{PrimitiveValue, Tag, value::Value};
+use dicom_core::{PrimitiveValue, Tag, VR, value::Value};
 use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use ratatui::layout::Rect;
@@ -193,8 +193,8 @@ pub struct RgbImage {
     pub rgb: Vec<u8>,
 }
 
-/// Modality values (after Rescale Slope/Intercept) of one monochrome frame; for palette color images the stored
-/// pixel values and for RGB images the interleaved samples scaled to 8 bit.
+/// Modality values (after the Modality LUT or Rescale Slope/Intercept) of one monochrome frame; for palette color
+/// images the stored pixel values and for RGB images the interleaved samples scaled to 8 bit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawFrame {
     pub width: u32,
@@ -219,10 +219,96 @@ impl Lut {
     /// Stored values below the first mapped value use the first entry, values beyond the table the last one
     /// (PS3.3 C.7.6.3.1.5).
     fn lookup(&self, value: f32) -> u8 {
-        let last = self.entries.len() as i64 - 1;
-        let index = (value as i64 - i64::from(self.first_mapped)).clamp(0, last);
-        self.entries[index as usize]
+        self.entries[lut_index(f64::from(value), self.first_mapped, self.entries.len())]
     }
+}
+
+/// Inputs below the first mapped value use the first entry, inputs beyond the table the last one (PS3.3 C.11.1.1.1,
+/// C.11.2.1.1).
+fn lut_index(value: f64, first_mapped: i32, len: usize) -> usize {
+    let index = value.floor() - f64::from(first_mapped);
+    index.clamp(0.0, len as f64 - 1.0) as usize
+}
+
+/// Modality LUT (PS3.3 C.11.1) or VOI LUT (C.11.2) with entries of `bits` bits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LutTable {
+    first_mapped: i32,
+    bits: u32,
+    entries: Vec<u16>,
+}
+
+impl LutTable {
+    fn lookup(&self, value: f64) -> u16 {
+        self.entries[lut_index(value, self.first_mapped, self.entries.len())]
+    }
+
+    /// Scales the output range 0..2^bits-1 to 8-bit gray.
+    fn lookup_gray(&self, value: f64) -> u8 {
+        let max = (1u32 << self.bits) - 1;
+        let entry = u32::from(self.lookup(value)).min(max);
+        (f64::from(entry) * 255.0 / f64::from(max)).round() as u8
+    }
+}
+
+enum LutError {
+    Bits(u16),
+    TooShort,
+}
+
+/// Reads a LUT from its descriptor (number of entries with 0 meaning 65536, first mapped value, bits per entry) and
+/// its data (PS3.3 C.7.6.3.1.5, C.11.1.1.1, C.11.2.1.1).
+fn read_lut_table(descriptor: &[u16], data: &PrimitiveValue, signed: bool) -> Result<LutTable, LutError> {
+    let len = if descriptor[0] == 0 { 65536 } else { usize::from(descriptor[0]) };
+    let first_mapped = if signed {
+        i32::from(descriptor[1] as i16)
+    } else {
+        i32::from(descriptor[1])
+    };
+    let entries: Vec<u16> = match descriptor[2] {
+        8 => {
+            let bytes: Vec<u8> = match data {
+                PrimitiveValue::U8(b) => b.to_vec(),
+                other => u16_words(other).iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            // Some writers store one 8-bit entry per 16-bit word instead of packing two per word.
+            if bytes.len() >= 2 * len {
+                bytes.iter().step_by(2).take(len).map(|&b| u16::from(b)).collect()
+            } else {
+                bytes.into_iter().take(len).map(u16::from).collect()
+            }
+        }
+        9..=16 => u16_words(data).into_iter().take(len).collect(),
+        bits => return Err(LutError::Bits(bits)),
+    };
+    if entries.len() < len {
+        return Err(LutError::TooShort);
+    }
+    Ok(LutTable {
+        first_mapped,
+        bits: u32::from(descriptor[2]),
+        entries,
+    })
+}
+
+/// Item of a Modality LUT Sequence or VOI LUT Sequence; `signed` is the interpretation of the first mapped value if
+/// its VR is not SS.
+fn lut_from_item(item: &InMemDicomObject, signed: bool) -> Result<LutTable, String> {
+    let descriptor = item.element(tags::LUT_DESCRIPTOR).ok();
+    let signed = signed || descriptor.is_some_and(|e| e.vr() == VR::SS);
+    let descriptor = descriptor
+        .and_then(|e| e.value().primitive().map(u16_words))
+        .filter(|d| d.len() >= 3)
+        .ok_or("missing LUT Descriptor")?;
+    let data = item
+        .element(tags::LUT_DATA)
+        .ok()
+        .and_then(|e| e.value().primitive())
+        .ok_or("missing LUT Data")?;
+    read_lut_table(&descriptor, data, signed).map_err(|e| match e {
+        LutError::Bits(bits) => format!("{bits} bits per entry"),
+        LutError::TooShort => "LUT Data too short".to_string(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,41 +358,38 @@ pub struct DecodedImage {
     pub invert: bool,
     pub color: ColorModel,
     pub voi_function: VoiFunction,
-    /// Dataset features that are ignored, e.g. a VOI LUT Sequence; the image is shown anyway.
+    /// VOI LUT from the dataset, only set if the dataset has no window (the window takes precedence, PS3.3 C.11.2
+    /// allows either); `default_window` then comes from min/max and is where the W/L keys start.
+    pub voi_lut: Option<Arc<LutTable>>,
+    /// Dataset features that are ignored, e.g. an invalid VOI LUT; the image is shown anyway.
     pub note: Option<String>,
 }
 
 impl DecodedImage {
     pub fn from_dataset_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
         let color = color_model(dataset)?;
-        let frame = decode_frame_for(dataset, frame_index, &color)?;
         if color.is_color() {
             return Ok(Self {
-                frame,
+                frame: decode_frame_for(dataset, frame_index, &color)?,
                 window: COLOR_WINDOW,
                 default_window: COLOR_WINDOW,
                 invert: false,
                 color,
                 voi_function: VoiFunction::Linear,
+                voi_lut: None,
                 note: None,
             });
         }
 
         let mut notes = Vec::new();
-        if has_items(dataset, tags::MODALITY_LUT_SEQUENCE) {
-            notes.push("Modality LUT sequence not supported, using rescale slope/intercept".to_string());
-        }
-        if has_items(dataset, tags::VOILUT_SEQUENCE) {
-            notes.push("VOI LUT sequence not supported, using W/L".to_string());
-        }
-        let (voi, _) = voi_source(dataset, frame_index);
-        let (window, voi_function) = match voi_from(voi, &mut notes) {
-            Some(voi) => voi,
-            None => (
+        let frame = decode_monochrome_frame(dataset, frame_index, &mut notes)?;
+        let (voi, _) = frame_voi(dataset, frame_index, &mut notes);
+        let (window, voi_function) = voi.window.unwrap_or_else(|| {
+            (
                 min_max_fallback_window(frame_index, &frame, || decode_frame(dataset, 0)),
                 VoiFunction::Linear,
-            ),
-        };
+            )
+        });
         Ok(Self {
             frame,
             window,
@@ -314,13 +397,14 @@ impl DecodedImage {
             invert: is_monochrome1(dataset),
             color,
             voi_function,
+            voi_lut: voi.lut,
             note: (!notes.is_empty()).then(|| notes.join("; ")),
         })
     }
 
-    /// Decodes another frame of the same dataset and keeps the current and default window, unless the window comes
-    /// from the per-frame functional groups: then the frame's window becomes the default and, if the window was not
-    /// adjusted, also the current one.
+    /// Decodes another frame of the same dataset and keeps the current and default window, unless the VOI comes
+    /// from the per-frame functional groups: then the frame's window or VOI LUT becomes the default and, if the
+    /// window was not adjusted, also the current one.
     pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
         let mut next = Self {
             frame: decode_frame_for(dataset, frame_index, &self.color)?,
@@ -329,27 +413,45 @@ impl DecodedImage {
             invert: self.invert,
             color: self.color.clone(),
             voi_function: self.voi_function,
+            voi_lut: self.voi_lut.clone(),
             note: self.note.clone(),
         };
         if !self.color.is_color()
-            && let (voi, true) = voi_source(dataset, frame_index)
-            && let Some((window, voi_function)) = voi_from(voi, &mut Vec::new())
+            && let (voi, true) = frame_voi(dataset, frame_index, &mut Vec::new())
         {
+            let default = match (voi.window, &voi.lut) {
+                (Some(window), _) => window,
+                (None, Some(_)) if self.voi_lut.is_some() => (self.default_window, VoiFunction::Linear),
+                (None, Some(_)) => (
+                    min_max_fallback_window(frame_index, &next.frame, || decode_frame(dataset, 0)),
+                    VoiFunction::Linear,
+                ),
+                (None, None) => return Ok(next),
+            };
             if self.window == self.default_window {
-                next.window = window;
-                next.voi_function = voi_function;
+                (next.window, next.voi_function) = default;
             }
-            next.default_window = window;
+            next.default_window = default.0;
+            next.voi_lut = voi.lut;
         }
         Ok(next)
     }
 
+    /// The VOI LUT is shown while the window is the default one; changing the window with the W/L keys switches to
+    /// the window and resetting it switches back.
+    pub fn uses_voi_lut(&self) -> bool {
+        self.voi_lut.is_some() && self.window == self.default_window
+    }
+
     pub fn to_rgb(&self) -> RgbImage {
         let rgb = match &self.color {
-            ColorModel::Monochrome => apply_window(&self.frame, self.window, self.voi_function, self.invert)
-                .into_iter()
-                .flat_map(|g| [g, g, g])
-                .collect(),
+            ColorModel::Monochrome => {
+                let gray = match self.voi_lut.as_deref().filter(|_| self.uses_voi_lut()) {
+                    Some(lut) => apply_voi_lut(&self.frame, lut, self.invert),
+                    None => apply_window(&self.frame, self.window, self.voi_function, self.invert),
+                };
+                gray.into_iter().flat_map(|g| [g, g, g]).collect()
+            }
             ColorModel::Palette(lut) => self
                 .frame
                 .values
@@ -396,8 +498,13 @@ fn first_item(dataset: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject>
 /// Attributes that enhanced multi-frame objects keep in a functional group macro instead of the top level
 /// (PS3.3 C.7.6.16): top level first, then the shared functional groups, then the frame's per-frame group.
 /// Returns the item holding them and whether it is per-frame.
-fn attribute_source(dataset: &InMemDicomObject, top_level: [Tag; 2], macro_tag: Tag, frame_index: u32) -> (&InMemDicomObject, bool) {
-    if top_level.iter().any(|&tag| dataset.element(tag).is_ok()) {
+fn attribute_source<'a>(
+    dataset: &'a InMemDicomObject,
+    top_level: &[Tag],
+    macro_tag: Tag,
+    frame_index: u32,
+) -> (&'a InMemDicomObject, bool) {
+    if top_level.iter().any(|&tag| has_attribute(dataset, tag)) {
         return (dataset, false);
     }
     if let Some(item) = first_item(dataset, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).and_then(|group| first_item(group, macro_tag)) {
@@ -412,18 +519,89 @@ fn attribute_source(dataset: &InMemDicomObject, top_level: [Tag; 2], macro_tag: 
         .map_or((dataset, false), |item| (item, true))
 }
 
+/// Empty sequences count as missing.
+fn has_attribute(dataset: &InMemDicomObject, tag: Tag) -> bool {
+    dataset.element(tag).is_ok_and(|e| e.items().is_none_or(|items| !items.is_empty()))
+}
+
 fn voi_source(dataset: &InMemDicomObject, frame_index: u32) -> (&InMemDicomObject, bool) {
     attribute_source(
         dataset,
-        [tags::WINDOW_CENTER, tags::WINDOW_WIDTH],
+        &[tags::WINDOW_CENTER, tags::WINDOW_WIDTH, tags::VOILUT_SEQUENCE],
         tags::FRAME_VOILUT_SEQUENCE,
         frame_index,
     )
 }
 
-fn rescale_source(dataset: &InMemDicomObject, frame_index: u32) -> &InMemDicomObject {
-    let top_level = [tags::RESCALE_SLOPE, tags::RESCALE_INTERCEPT];
-    attribute_source(dataset, top_level, tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE, frame_index).0
+fn modality_source(dataset: &InMemDicomObject, frame_index: u32) -> &InMemDicomObject {
+    let top_level = [tags::RESCALE_SLOPE, tags::RESCALE_INTERCEPT, tags::MODALITY_LUT_SEQUENCE];
+    attribute_source(dataset, &top_level, tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE, frame_index).0
+}
+
+enum ModalityTransform {
+    Rescale { slope: f64, intercept: f64 },
+    Lut(LutTable),
+}
+
+/// A Modality LUT replaces Rescale Slope/Intercept (PS3.3 C.11.1); its first mapped value is a stored pixel value.
+fn modality_transform(dataset: &InMemDicomObject, frame_index: u32, notes: &mut Vec<String>) -> ModalityTransform {
+    let source = modality_source(dataset, frame_index);
+    if let Some(item) = first_item(source, tags::MODALITY_LUT_SEQUENCE) {
+        match lut_from_item(item, is_signed(dataset)) {
+            Ok(lut) => return ModalityTransform::Lut(lut),
+            Err(e) => notes.push(format!("Modality LUT not supported ({e}), using rescale slope/intercept")),
+        }
+    }
+    ModalityTransform::Rescale {
+        slope: optional_float(source, tags::RESCALE_SLOPE).unwrap_or(1.0),
+        intercept: optional_float(source, tags::RESCALE_INTERCEPT).unwrap_or(0.0),
+    }
+}
+
+/// The VOI LUT's first mapped value is a modality value, signed if the modality output can be negative
+/// (PS3.3 C.11.2.1.1).
+fn modality_can_be_negative(dataset: &InMemDicomObject, frame_index: u32) -> bool {
+    let source = modality_source(dataset, frame_index);
+    if has_items(source, tags::MODALITY_LUT_SEQUENCE) {
+        return false;
+    }
+    let slope = optional_float(source, tags::RESCALE_SLOPE).unwrap_or(1.0);
+    let intercept = optional_float(source, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
+    is_signed(dataset) || slope < 0.0 || intercept < 0.0
+}
+
+struct FrameVoi {
+    window: Option<(Window, VoiFunction)>,
+    /// Only set if there is no window.
+    lut: Option<Arc<LutTable>>,
+}
+
+/// VOI of the frame and whether it comes from the per-frame functional groups.
+fn frame_voi(dataset: &InMemDicomObject, frame_index: u32, notes: &mut Vec<String>) -> (FrameVoi, bool) {
+    let (source, per_frame) = voi_source(dataset, frame_index);
+    let window = voi_from(source, notes);
+    let lut = if window.is_none() {
+        voi_lut_from(source, modality_can_be_negative(dataset, frame_index), notes)
+    } else {
+        None
+    };
+    (FrameVoi { window, lut }, per_frame)
+}
+
+fn voi_lut_from(voi: &InMemDicomObject, signed: bool, notes: &mut Vec<String>) -> Option<Arc<LutTable>> {
+    let items = voi.element(tags::VOILUT_SEQUENCE).ok()?.items()?;
+    match lut_from_item(items.first()?, signed) {
+        Ok(lut) => {
+            if items.len() > 1 {
+                notes.push(format!("{} VOI LUTs, using the first", items.len()));
+            }
+            Some(Arc::new(lut))
+        }
+        Err(e) => {
+            notes.push(format!("VOI LUT not supported ({e}), using W/L"));
+            None
+        }
+    }
 }
 
 /// Window and VOI LUT Function from `voi`; `None` if there is no valid window.
@@ -526,32 +704,17 @@ fn lut_from_dataset(
         });
     };
 
-    let len = if descriptor[0] == 0 { 65536 } else { usize::from(descriptor[0]) };
-    let first_mapped = if signed {
-        i32::from(descriptor[1] as i16)
-    } else {
-        i32::from(descriptor[1])
-    };
-    let entries: Vec<u8> = match descriptor[2] {
-        16 => u16_words(data).iter().take(len).map(|&w| (w >> 8) as u8).collect(),
-        8 => {
-            let bytes: Vec<u8> = match data {
-                PrimitiveValue::U8(b) => b.to_vec(),
-                other => u16_words(other).iter().flat_map(|w| w.to_le_bytes()).collect(),
-            };
-            // Some writers store one 8-bit entry per 16-bit word instead of packing two per word.
-            if bytes.len() >= 2 * len {
-                bytes.iter().step_by(2).take(len).copied().collect()
-            } else {
-                bytes.into_iter().take(len).collect()
-            }
-        }
+    let shift = match descriptor[2] {
+        16 => 8,
+        8 => 0,
         bits => return Err(format!("Image not supported: palette color LUT with {bits} bits per entry")),
     };
-    if entries.len() < len {
-        return Err(format!("Image not supported: {name} palette color LUT data too short"));
-    }
-    Ok(Lut { first_mapped, entries })
+    let table =
+        read_lut_table(&descriptor, data, signed).map_err(|_| format!("Image not supported: {name} palette color LUT data too short"))?;
+    Ok(Lut {
+        first_mapped: table.first_mapped,
+        entries: table.entries.iter().map(|&e| (e >> shift) as u8).collect(),
+    })
 }
 
 /// Values as 16-bit words; US/SS descriptors may also arrive as raw little endian bytes (e.g. VR UN).
@@ -622,18 +785,22 @@ fn ybr_full_to_rgb([y, cb, cr]: [f64; 3]) -> [f32; 3] {
 
 /// Decodes one frame of uncompressed monochrome pixel data into modality values.
 pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawFrame, String> {
+    decode_monochrome_frame(dataset, frame_index, &mut Vec::new())
+}
+
+fn decode_monochrome_frame(dataset: &InMemDicomObject, frame_index: u32, notes: &mut Vec<String>) -> Result<RawFrame, String> {
     let stored = decode_stored_frame(dataset, frame_index)?;
     if stored.samples_per_pixel != 1 {
         return Err(format!("Image not supported: {} samples per pixel", stored.samples_per_pixel));
     }
-    let rescale = rescale_source(dataset, frame_index);
-    let slope = optional_float(rescale, tags::RESCALE_SLOPE).unwrap_or(1.0);
-    let intercept = optional_float(rescale, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
-    let values = stored
-        .values
-        .into_iter()
-        .map(|v| (f64::from(v) * slope + intercept) as f32)
-        .collect();
+    let values = match modality_transform(dataset, frame_index, notes) {
+        ModalityTransform::Rescale { slope, intercept } => stored
+            .values
+            .into_iter()
+            .map(|v| (f64::from(v) * slope + intercept) as f32)
+            .collect(),
+        ModalityTransform::Lut(lut) => stored.values.into_iter().map(|v| f32::from(lut.lookup(f64::from(v)))).collect(),
+    };
     Ok(RawFrame {
         width: stored.width,
         height: stored.height,
@@ -803,6 +970,17 @@ pub fn window_from_min_max(frame: &RawFrame) -> Window {
         center: min + (max - min) / 2.0 + 0.5,
         width: max - min + 1.0,
     }
+}
+
+pub fn apply_voi_lut(frame: &RawFrame, lut: &LutTable, invert: bool) -> Vec<u8> {
+    frame
+        .values
+        .iter()
+        .map(|&v| {
+            let gray = lut.lookup_gray(f64::from(v));
+            if invert { 255 - gray } else { gray }
+        })
+        .collect()
 }
 
 /// VOI functions from PS3.3 C.11.2.1.2.1 (LINEAR), C.11.2.1.3.2 (LINEAR_EXACT) and C.11.2.1.3.1 (SIGMOID)
@@ -1596,39 +1774,202 @@ mod tests {
         assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
     }
 
-    fn put_sequence(obj: &mut InMemDicomObject, tag: Tag) {
-        let item = InMemDicomObject::from_element_iter([DataElement::new(
-            tags::LUT_DESCRIPTOR,
-            VR::US,
-            PrimitiveValue::U16([2, 0, 8][..].into()),
-        )]);
-        obj.put(DataElement::new(tag, VR::SQ, DataSetSequence::from(vec![item])));
+    fn lut_item(descriptor: [u16; 3], data: PrimitiveValue) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter([
+            DataElement::new(tags::LUT_DESCRIPTOR, VR::US, PrimitiveValue::U16(descriptor[..].into())),
+            DataElement::new(tags::LUT_DATA, VR::OW, data),
+        ])
+    }
+
+    fn put_luts(obj: &mut InMemDicomObject, tag: Tag, items: Vec<InMemDicomObject>) {
+        obj.put(DataElement::new(tag, VR::SQ, DataSetSequence::from(items)));
     }
 
     #[test]
-    fn lut_sequences_add_a_note() {
-        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
+    fn modality_lut_16_bit_replaces_rescale_and_clamps() {
+        let mut obj = dataset(Some(1), Some(5), 16, u16_pixels(&[0, 100, 101, 102, 4000]));
+        put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, "2");
+        put_luts(
+            &mut obj,
+            tags::MODALITY_LUT_SEQUENCE,
+            vec![lut_item([3, 100, 16], words(&[1000, 2000, 3000]))],
+        );
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1000.0, 1000.0, 2000.0, 3000.0, 3000.0]);
         assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+    }
 
-        put_sequence(&mut obj, tags::VOILUT_SEQUENCE);
+    #[test]
+    fn modality_lut_8_bit_packed_and_one_per_word() {
+        let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[0, 1, 2]));
+        for data in [
+            PrimitiveValue::U8(vec![10, 20, 30, 0].into()),
+            words(&[0x140A, 0x001E]),
+            words(&[10, 20, 30]),
+        ] {
+            put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([3, 0, 8], data)]);
+            assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![10.0, 20.0, 30.0]);
+        }
+    }
+
+    #[test]
+    fn modality_lut_signed_first_mapped_value() {
+        let mut obj = dataset(Some(1), Some(4), 16, u16_pixels(&[0xFFFE, 0xFFFF, 0, 5]));
+        put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
+        put_luts(
+            &mut obj,
+            tags::MODALITY_LUT_SEQUENCE,
+            vec![lut_item([2, (-1i16) as u16, 16], words(&[7, 9]))],
+        );
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![7.0, 7.0, 9.0, 9.0]);
+
+        let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 1]));
+        let mut item = lut_item([0, 0, 16], words(&[7, 9]));
+        item.put(DataElement::new(
+            tags::LUT_DESCRIPTOR,
+            VR::SS,
+            PrimitiveValue::I16([2, -1, 16][..].into()),
+        ));
+        put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![item]);
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![9.0, 9.0]);
+    }
+
+    #[test]
+    fn modality_lut_with_zero_entries_has_65536_entries() {
+        let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 0xFFFF]));
+        let lut: Vec<u16> = (0..=0xFFFFu16).rev().collect();
+        put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([0, 0, 16], words(&lut))]);
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![65535.0, 0.0]);
+
+        put_luts(
+            &mut obj,
+            tags::MODALITY_LUT_SEQUENCE,
+            vec![lut_item([0, 0, 16], words(&lut[..1000]))],
+        );
+        put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "5");
         let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        assert_eq!(image.note.as_deref(), Some("VOI LUT sequence not supported, using W/L"));
-        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
-        assert_eq!(image.with_frame(&obj, 0).unwrap().note, image.note);
-
-        put_sequence(&mut obj, tags::MODALITY_LUT_SEQUENCE);
+        assert_eq!(image.frame.values, vec![5.0, 65540.0]);
         assert_eq!(
-            DecodedImage::from_dataset_frame(&obj, 0).unwrap().note.as_deref(),
-            Some("Modality LUT sequence not supported, using rescale slope/intercept; VOI LUT sequence not supported, using W/L")
+            image.note.as_deref(),
+            Some("Modality LUT not supported (LUT Data too short), using rescale slope/intercept")
+        );
+        assert_eq!(image.with_frame(&obj, 0).unwrap().note, image.note);
+    }
+
+    #[test]
+    fn invalid_modality_lut_adds_a_note() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
+        put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([2, 0, 20], words(&[0, 0]))]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.frame.values, vec![10.0, 20.0]);
+        assert_eq!(
+            image.note.as_deref(),
+            Some("Modality LUT not supported (20 bits per entry), using rescale slope/intercept")
         );
 
-        obj.put(DataElement::new(
-            tags::VOILUT_SEQUENCE,
-            VR::SQ,
-            DataSetSequence::<InMemDicomObject>::empty(),
-        ));
-        obj.remove_element(tags::MODALITY_LUT_SEQUENCE);
+        let mut item = lut_item([2, 0, 16], words(&[0, 0]));
+        item.remove_element(tags::LUT_DATA);
+        put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![item]);
+        let note = DecodedImage::from_dataset_frame(&obj, 0).unwrap().note;
+        assert_eq!(
+            note.as_deref(),
+            Some("Modality LUT not supported (missing LUT Data), using rescale slope/intercept")
+        );
+    }
+
+    #[test]
+    fn voi_lut_is_used_without_window() {
+        let mut obj = dataset(Some(1), Some(4), 8, u8_pixels(&[0, 1, 2, 3]));
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([3, 1, 12], words(&[0, 2048, 4095]))]);
+        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(image.uses_voi_lut());
+        assert_eq!(image.note, None);
+        assert_eq!(image.default_window, window_from_min_max(&image.frame));
+        let gray = |g: u8| [g, g, g];
+        let lut_rgb: Vec<u8> = [0, 0, 128, 255].into_iter().flat_map(gray).collect();
+        assert_eq!(image.to_rgb().rgb, lut_rgb);
+
+        image.window = Window { center: 3.0, width: 1.0 };
+        assert!(!image.uses_voi_lut());
+        assert_eq!(image.to_rgb().rgb, [0, 0, 0, 255].into_iter().flat_map(gray).collect::<Vec<_>>());
+        image.window = image.default_window;
+        assert_eq!(image.to_rgb().rgb, lut_rgb);
+
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME1");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.to_rgb().rgb, [255, 255, 127, 0].into_iter().flat_map(gray).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn window_takes_precedence_over_voi_lut() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([2, 0, 8], words(&[0, 255]))]);
+        put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "15");
+        put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "10");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!((image.voi_lut.as_ref(), image.uses_voi_lut()), (None, false));
+        assert_eq!(image.window, Window { center: 15.0, width: 10.0 });
+    }
+
+    #[test]
+    fn voi_lut_notes() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[0, 1]));
+        let lut = || lut_item([2, 0, 8], words(&[0, 255]));
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut(), lut()]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(image.uses_voi_lut());
+        assert_eq!(image.note.as_deref(), Some("2 VOI LUTs, using the first"));
+
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([3, 0, 8], words(&[0]))]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!((image.voi_lut, image.window), (None, window_from_min_max(&image.frame)));
+        assert_eq!(image.note.as_deref(), Some("VOI LUT not supported (LUT Data too short), using W/L"));
+
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![]);
         assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+    }
+
+    #[test]
+    fn voi_lut_first_mapped_value_is_signed_for_negative_modality_values() {
+        let mut obj = dataset(Some(1), Some(3), 16, u16_pixels(&[0, 1024, 2048]));
+        put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "-1024");
+        put_luts(
+            &mut obj,
+            tags::VOILUT_SEQUENCE,
+            vec![lut_item([2, (-1i16) as u16, 16], words(&[0, 0xFFFF]))],
+        );
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.frame.values, vec![-1024.0, 0.0, 1024.0]);
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255, 255, 255, 255]);
+
+        obj.remove_element(tags::RESCALE_INTERCEPT);
+        put_luts(
+            &mut obj,
+            tags::MODALITY_LUT_SEQUENCE,
+            vec![lut_item([0, 0, 16], words(&[100; 65536]))],
+        );
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([2, 100, 8], words(&[0, 255]))]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.frame.values, vec![100.0; 3]);
+        assert_eq!(image.to_rgb().rgb, vec![0; 9]);
+    }
+
+    #[test]
+    fn empty_lut_sequences_do_not_hide_functional_groups() {
+        let mut obj = two_frames();
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![]);
+        put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![]);
+        let mut shared = voi_group("15", "10", None);
+        shared.put(DataElement::new(
+            tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![item(&[(tags::RESCALE_INTERCEPT, VR::DS, "1")])]),
+        ));
+        put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(
+            (image.window, image.frame.values.clone()),
+            (Window { center: 15.0, width: 10.0 }, vec![11.0, 21.0])
+        );
     }
 
     fn item(elements: &[(Tag, VR, &str)]) -> InMemDicomObject {
@@ -1781,6 +2122,91 @@ mod tests {
         assert_eq!(image.window, window_from_min_max(&frame(&[10.0, 20.0])));
         let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
         assert_eq!(first.with_frame(&obj, 1).unwrap().default_window, first.default_window);
+    }
+
+    fn voi_lut_group(lut: InMemDicomObject) -> InMemDicomObject {
+        let mut voi = InMemDicomObject::new_empty();
+        put_luts(&mut voi, tags::VOILUT_SEQUENCE, vec![lut]);
+        functional_group(vec![(tags::FRAME_VOILUT_SEQUENCE, voi)])
+    }
+
+    fn modality_lut_group(lut: InMemDicomObject) -> InMemDicomObject {
+        let mut transformation = InMemDicomObject::new_empty();
+        put_luts(&mut transformation, tags::MODALITY_LUT_SEQUENCE, vec![lut]);
+        functional_group(vec![(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE, transformation)])
+    }
+
+    #[test]
+    fn modality_lut_from_functional_groups() {
+        let mut obj = two_frames();
+        let shared = modality_lut_group(lut_item([2, 10, 16], words(&[1, 2])));
+        put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1.0, 2.0]);
+        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![2.0, 2.0]);
+
+        let mut obj = two_frames();
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![rescale_group("2", "0"), modality_lut_group(lut_item([1, 0, 8], words(&[7])))],
+        );
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![20.0, 40.0]);
+        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![7.0, 7.0]);
+    }
+
+    #[test]
+    fn voi_lut_from_shared_functional_groups() {
+        let mut obj = two_frames();
+        let shared = voi_lut_group(lut_item([2, 10, 8], words(&[0, 255])));
+        put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(image.uses_voi_lut());
+        assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
+        let next = image.with_frame(&obj, 1).unwrap();
+        assert!(next.uses_voi_lut());
+        assert_eq!(
+            (next.voi_lut.clone(), next.default_window),
+            (image.voi_lut.clone(), image.default_window)
+        );
+        assert_eq!(next.to_rgb().rgb, vec![255; 6]);
+    }
+
+    #[test]
+    fn voi_lut_from_per_frame_functional_groups() {
+        let mut obj = two_frames();
+        let lut_0 = lut_item([2, 10, 8], words(&[0, 255]));
+        let lut_1 = lut_item([2, 100, 8], words(&[255, 0]));
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_lut_group(lut_0), voi_lut_group(lut_1)],
+        );
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        assert!(first.uses_voi_lut() && second.uses_voi_lut());
+        assert_ne!(first.voi_lut, second.voi_lut);
+        assert_eq!(second.default_window, first.default_window);
+        assert_eq!(second.to_rgb().rgb, vec![255, 255, 255, 0, 0, 0]);
+
+        let next = first.with_frame(&obj, 1).unwrap();
+        assert_eq!(next, second);
+
+        let mut adjusted = first.clone();
+        adjusted.window = Window { center: 50.0, width: 9.0 };
+        let next = adjusted.with_frame(&obj, 1).unwrap();
+        assert!(!next.uses_voi_lut());
+        assert_eq!((next.window, next.voi_lut), (adjusted.window, second.voi_lut.clone()));
+
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_group("15", "10", None), voi_lut_group(lut_item([2, 100, 8], words(&[255, 0])))],
+        );
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let next = first.with_frame(&obj, 1).unwrap();
+        assert_eq!(next, DecodedImage::from_dataset_frame(&obj, 1).unwrap());
+        let back = next.with_frame(&obj, 0).unwrap();
+        assert_eq!((back.window, back.voi_lut.clone(), back.uses_voi_lut()), (first.window, None, false));
     }
 
     #[test]

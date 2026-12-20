@@ -1218,7 +1218,9 @@ impl<'a> App<'a> {
             }
         }
         if let Some(decoded) = &self.decoded_image {
-            if !decoded.color.is_color() {
+            if decoded.uses_voi_lut() {
+                title += " VOI LUT ";
+            } else if !decoded.color.is_color() {
                 title += &format!(
                     " W/L {}/{} ",
                     format_window_value(decoded.window.center),
@@ -1873,6 +1875,47 @@ mod tests {
     }
 
     #[test]
+    fn window_keys_switch_from_voi_lut_to_window() {
+        use dicom_core::{DataElement, PrimitiveValue, value::DataSetSequence};
+        let mut obj = InMemDicomObject::new_empty();
+        for (tag, value) in [(tags::ROWS, 1u16), (tags::COLUMNS, 2), (tags::BITS_ALLOCATED, 8)] {
+            obj.put(DataElement::new(tag, VR::US, PrimitiveValue::from(value)));
+        }
+        obj.put(DataElement::new(tags::PIXEL_DATA, VR::OB, PrimitiveValue::U8([10, 20][..].into())));
+        let lut = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::LUT_DESCRIPTOR, VR::US, PrimitiveValue::U16([2, 10, 8][..].into())),
+            DataElement::new(tags::LUT_DATA, VR::OW, PrimitiveValue::U16([0, 255][..].into())),
+        ]);
+        obj.put(DataElement::new(tags::VOILUT_SEQUENCE, VR::SQ, DataSetSequence::from(vec![lut])));
+        let mut app = App {
+            show_image: true,
+            mode: Mode::Image,
+            decoded_image: Some(DecodedImage::from_dataset_frame(&obj, 0).unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            app.image_title().contains(" VOI LUT ") && !app.image_title().contains("W/L"),
+            "{}",
+            app.image_title()
+        );
+
+        press(&mut app, KeyCode::Char('L'));
+        let window = app.pending_window.take().unwrap();
+        assert_eq!(window.center, app.decoded_image.as_ref().unwrap().default_window.center);
+        app.set_window(window, &mut Vec::new());
+        assert!(
+            app.image_title().contains("W/L") && !app.image_title().contains("VOI LUT"),
+            "{}",
+            app.image_title()
+        );
+
+        press(&mut app, KeyCode::Char('a'));
+        let window = app.pending_window.take().unwrap();
+        app.set_window(window, &mut Vec::new());
+        assert!(app.image_title().contains(" VOI LUT "), "{}", app.image_title());
+    }
+
+    #[test]
     fn window_keys_do_nothing_for_color_images() {
         let window = Window {
             center: 128.0,
@@ -1892,6 +1935,7 @@ mod tests {
                 invert: false,
                 color: kitty_image::ColorModel::Rgb,
                 voi_function: kitty_image::VoiFunction::Linear,
+                voi_lut: None,
                 note: None,
             }),
             ..Default::default()

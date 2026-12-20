@@ -21,7 +21,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported (in progress: dcmtagger-lut-sequences)
 - [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
 - [ ] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
@@ -30,6 +29,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
 - [x] Update AGENTS.md architecture/known issues to the current code (status.rs, image mode, cine, pipeline, edit rules)
 - [x] Cine: `space play` footer hint is also shown for single-frame images
 - [x] Manual check of cine playback (confirmed working by the user in WezTerm with enhanced CT data)
