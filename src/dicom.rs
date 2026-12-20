@@ -117,9 +117,8 @@ impl DicomData {
                 let parent_id = tree_widget.add_child(filename, tree_widget.root_id, None);
                 read_data_into_tree(&mut tree_widget, filename, dataset, parent_id);
             }
-        } else {
+        } else if let Some((filename, dataset)) = self.datasets_by_filename.first_key_value() {
             let parent_id = tree_widget.root_id;
-            let (filename, dataset) = self.datasets_by_filename.first_key_value().unwrap();
             read_data_into_tree(&mut tree_widget, filename, dataset, parent_id);
         }
 
@@ -127,17 +126,8 @@ impl DicomData {
     }
 
     pub fn tree_sorted_by_tag(&self, min_diff: usize) -> tree_widget::TreeWidget {
-        // if there is only one file, check if this is a multi-frame file, if not show simply by filename
-        if self.datasets_by_filename.len() == 1 {
-            let frame_tag = self
-                .datasets_by_filename
-                .first_key_value()
-                .unwrap()
-                .1
-                .element(dicom_dictionary_std::tags::NUMBER_OF_FRAMES);
-            if frame_tag.is_err() || frame_tag.unwrap().to_int::<i32>().unwrap() == 1 {
-                return self.tree_sorted_by_filename();
-            }
+        if self.datasets_by_filename.len() <= 1 && !self.datasets_by_filename.values().any(is_multi_frame) {
+            return self.tree_sorted_by_filename();
         }
 
         let mut tree_widget = tree_widget::TreeWidget::new(self.root_path.display().to_string());
@@ -150,11 +140,13 @@ impl DicomData {
         for (filename, dataset) in &self.datasets_by_filename {
             for elem in dataset.iter() {
                 let tag = elem.header().tag;
+                let Some(&(num_values, max_length)) = self.num_values_and_max_length_by_tag.get(&tag) else {
+                    continue;
+                };
                 let group_node_id = group_nodes_by_tag_group.entry(tag.group()).or_insert_with(|| {
                     let group_tag_text = format!("{:04x}", tag.group());
                     tree_widget.add_child(&group_tag_text, root_id, None)
                 });
-                let (num_values, max_length) = self.num_values_and_max_length_by_tag[&tag];
                 if num_values <= min_diff {
                     continue; // no diff -> don't show
                 }
@@ -199,6 +191,14 @@ impl DicomData {
 
         tree_widget
     }
+}
+
+fn is_multi_frame(dataset: &FileDicomObject<InMemDicomObject>) -> bool {
+    dataset
+        .element(dicom_dictionary_std::tags::NUMBER_OF_FRAMES)
+        .ok()
+        .and_then(|elem| elem.to_int::<i32>().ok())
+        .is_some_and(|frames| frames > 1)
 }
 
 fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, FileDicomObject<InMemDicomObject>)> {
@@ -362,19 +362,7 @@ pub fn num_distinct_values_and_max_length_by_tag(
 
     values_by_tag
         .iter()
-        .map(|(&tag, (values, lengths))| {
-            (
-                tag,
-                (
-                    values.len(),
-                    if lengths.len() > 1 {
-                        Some(*lengths.iter().max().unwrap())
-                    } else {
-                        None
-                    },
-                ),
-            )
-        })
+        .map(|(&tag, (values, lengths))| (tag, (values.len(), lengths.iter().max().copied().filter(|_| lengths.len() > 1))))
         .collect()
 }
 
@@ -528,6 +516,138 @@ mod tests {
         assert_eq!(
             dicom_data.skipped_files_message().as_deref(),
             Some("Skipped 4 non-DICOM or unreadable files: a, b, c, ...")
+        );
+    }
+
+    fn in_mem_dataset(elements: Vec<TagElement>) -> FileDicomObject<InMemDicomObject> {
+        let mut obj = InMemDicomObject::from_element_iter(elements);
+        obj.put(DataElement::new(
+            dicom_dictionary_std::tags::SOP_CLASS_UID,
+            VR::UI,
+            "1.2.840.10008.5.1.4.1.1.7",
+        ));
+        obj.put(DataElement::new(dicom_dictionary_std::tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.4"));
+        obj.with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+            .unwrap()
+    }
+
+    fn frames_element(value: &str) -> TagElement {
+        DataElement::new(dicom_dictionary_std::tags::NUMBER_OF_FRAMES, VR::IS, PrimitiveValue::from(value))
+    }
+
+    fn dicom_data_from(root_path: &str, datasets: Vec<(&str, FileDicomObject<InMemDicomObject>)>) -> DicomData {
+        let datasets_by_filename: BTreeMap<_, _> = datasets.into_iter().map(|(name, ds)| (name.to_string(), ds)).collect();
+        DicomData {
+            root_path: PathBuf::from(root_path),
+            num_values_and_max_length_by_tag: num_distinct_values_and_max_length_by_tag(&datasets_by_filename),
+            datasets_by_filename,
+            skipped_files: Vec::new(),
+        }
+    }
+
+    fn root_child_texts(tree: &tree_widget::TreeWidget) -> Vec<String> {
+        tree.nodes[tree.root_id]
+            .children
+            .iter()
+            .map(|&id| tree.nodes[id].text.clone())
+            .collect()
+    }
+
+    fn single_file_tree_by_tag(frames: Option<&str>) -> tree_widget::TreeWidget {
+        let mut elements = vec![text_element("Doe^John")];
+        elements.extend(frames.map(frames_element));
+        let dicom_data = dicom_data_from("does-not-exist.dcm", vec![("does-not-exist.dcm", in_mem_dataset(elements))]);
+        dicom_data.tree_sorted_by_tag(0)
+    }
+
+    fn is_filename_tree(tree: &tree_widget::TreeWidget) -> bool {
+        root_child_texts(tree).contains(&"0010".to_string())
+            && tree
+                .nodes
+                .values()
+                .any(|node| node.text.contains("PatientName") && node.text.contains("Doe^John"))
+    }
+
+    #[test]
+    fn test_is_multi_frame() {
+        assert!(!is_multi_frame(&in_mem_dataset(vec![])));
+        assert!(!is_multi_frame(&in_mem_dataset(vec![frames_element("")])));
+        assert!(!is_multi_frame(&in_mem_dataset(vec![frames_element("abc")])));
+        assert!(!is_multi_frame(&in_mem_dataset(vec![frames_element("1")])));
+        assert!(!is_multi_frame(&in_mem_dataset(vec![frames_element("0")])));
+        assert!(!is_multi_frame(&in_mem_dataset(vec![frames_element("-3")])));
+        assert!(is_multi_frame(&in_mem_dataset(vec![frames_element("2")])));
+        assert!(is_multi_frame(&in_mem_dataset(vec![frames_element("120 ")])));
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_single_file_malformed_frames_falls_back_to_filename() {
+        for frames in [None, Some(""), Some("abc"), Some("1"), Some("0")] {
+            let tree = single_file_tree_by_tag(frames);
+            assert!(is_filename_tree(&tree), "frames {frames:?}: {:?}", root_child_texts(&tree));
+        }
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_single_multi_frame_file_sorts_by_tag() {
+        let tree = single_file_tree_by_tag(Some("5"));
+        assert!(root_child_texts(&tree).contains(&"0010".to_string()));
+        assert!(
+            tree.nodes
+                .values()
+                .any(|node| node.text.ends_with("- does-not-exist.dcm") && node.text.contains("Doe^John"))
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_ignores_tags_without_statistics() {
+        let a = in_mem_dataset(vec![text_element("A")]);
+        let mut b = in_mem_dataset(vec![text_element("B")]);
+        b.put(DataElement::new(Tag(0xFFFE, 0xE0DD), VR::UN, PrimitiveValue::Empty));
+        let dicom_data = dicom_data_from("dir", vec![("a.dcm", a), ("b.dcm", b)]);
+
+        let tree = dicom_data.tree_sorted_by_tag(0);
+
+        assert!(
+            tree.nodes
+                .values()
+                .any(|node| node.text.starts_with('B') && node.text.ends_with("- b.dcm"))
+        );
+        assert!(!tree.nodes.values().any(|node| node.text.starts_with("e0dd")));
+    }
+
+    #[test]
+    fn test_tree_sorted_by_filename_and_tag_on_empty_data_do_not_panic() {
+        let dicom_data = dicom_data_from("does-not-exist.dcm", vec![]);
+        let tree = dicom_data.tree_sorted_by_filename();
+        assert!(tree.nodes[tree.root_id].children.is_empty());
+        let tree = dicom_data.tree_sorted_by_tag(0);
+        assert!(tree.nodes[tree.root_id].children.is_empty());
+    }
+
+    #[test]
+    fn test_max_length_only_set_when_lengths_differ() {
+        let same = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![text_element("AB")])),
+                ("b", in_mem_dataset(vec![text_element("CD")])),
+            ],
+        );
+        assert_eq!(
+            same.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            (2, None)
+        );
+        let differ = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![text_element("AB")])),
+                ("b", in_mem_dataset(vec![text_element("CDEF")])),
+            ],
+        );
+        assert_eq!(
+            differ.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            (2, Some(4))
         );
     }
 
