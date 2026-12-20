@@ -4,6 +4,9 @@ One concept per larger open task in `TODO.md`. Each file covers the current stat
 tests, edge cases, touched files with conflict risk, and open questions. Every open question needs a user decision
 before implementation starts.
 
+**Status (2026-12-20):** the user approved all recommendations in the concepts, the cross-cutting decisions below
+and the key assignment. The `uuid` crate is used for UIDs. Send UX amendment: see `dicom-send.md`, "Approved amendment".
+
 | Concept | Task |
 | --- | --- |
 | [multi-file-edit.md](multi-file-edit.md) | Set a tag in many files at once (same value, start + step, slice position) |
@@ -15,7 +18,7 @@ before implementation starts.
 | [visible-nodes-performance.md](visible-nodes-performance.md) | Viewport-only rendering with incremental visible-row counts |
 | [cine-upload.md](cine-upload.md) | Faster cine upload: single write, zlib, downscaling, optional shm |
 
-## Cross-cutting decisions (proposed, need user approval)
+## Cross-cutting decisions (approved 2026-12-20)
 
 - **Shared batch command:** multi-file edit, move series and anonymization all need "many element changes, one undo
   step, one tree refresh, insert/remove support". Only one such command should exist: element changes with
@@ -23,8 +26,8 @@ before implementation starts.
   refresh the cached trees, rebuild the active tree with its state restored, restart the prebuild). The first of these
   tasks to land introduces it; the others reuse it.
 - **UID generator:** move series and anonymization need new UIDs (`2.25.<128-bit random>`), so add one shared
-  `src/uid.rs`. Either the `uuid` crate (v4) or std only.
-- **Keys (browse mode):** the concepts proposed overlapping keys. Proposed resolution:
+  `src/uid.rs` using the `uuid` crate (v4).
+- **Keys (browse mode):** these override the keys proposed in the individual concepts:
   - `m`: multi-file edit popup
   - `x`: mark files for moving (cut); `p` / `P`: move into the study / to the patient as a new study; `Esc`: clear the mark
   - `A`: anonymize popup

@@ -279,3 +279,12 @@ How this task relates to other open tasks:
 - Phasen: (1) einfacher C-STORE/C-ECHO, Konfiguration nur lesen; (2) Empfänger in der TUI verwalten; (3) TLS/mTLS mit rustls und `ring`.
 - Tests laufen gegen einen SCP im Prozess auf 127.0.0.1 mit zufälligem Port. TLS-Testzertifikate werden zur Testzeit mit `rcgen` erzeugt, damit keine Schlüssel im Repo liegen.
 - Hohes Konfliktrisiko nur in `app.rs` und `Cargo.lock`. Anonymisierung kann später über den `prepare`-Hook angedockt werden.
+
+## Approved amendment (2026-12-20)
+
+- `s` opens the popup with the list of configured receivers. The **last used receiver is always preselected**, and it is
+  persisted across sessions in a small state file next to the config (`~/.config/dcmtagger/state.toml`, key
+  `last_receiver`), so the config file with its comments is never rewritten for this. If there is no state yet, the first
+  receiver is preselected.
+- The default scope is preselected as described in "Send UX", so a single `Enter` starts sending right away.
+- All recommendations in "Open questions" are approved.
