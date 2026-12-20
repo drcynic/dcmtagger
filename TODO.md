@@ -16,13 +16,18 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
-- [ ] Improved image preview with zoom, pan and window/level support
-  - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
-- [ ] Multi-frame support in image preview
+- [ ] Improved image preview with zoom, pan and window/level support (plan approved 2026-12-20)
+  - [ ] 1a: Pixel pipeline: BitsStored/HighBit, signed pixels, Modality LUT, MONOCHROME1, window/level from dataset with
+        min/max fallback, replacing the crude `v / 16`; chunked Kitty upload (in progress: dcmtagger-image-wl-pipeline)
+  - [ ] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
+        zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title
+- [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
+      mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
+- [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
-- [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
-- [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
+- [ ] Remove `handler_text` (status/debug text) from the image panel; it only shows image-related status (in progress: dcmtagger-image-panel-text)
+- [ ] Only `Q` quits (decided 2026-12-20): `q`/`Esc` no longer quit in browse mode; with unsaved changes the first `Q` warns, a second `Q`
+      discards and quits; update footer hint, help and README (in progress: dcmtagger-quit-keys)
 
 ## Done
 
