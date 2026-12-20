@@ -50,6 +50,7 @@ impl TagEdit {
         let lines = initial_text(&element);
 
         let mut text_area = TextArea::new(lines.clone());
+        text_area.move_cursor(tui_textarea::CursorMove::Bottom);
         text_area.move_cursor(tui_textarea::CursorMove::End);
         text_area.set_cursor_line_style(Style::default());
         text_area.set_style(Style::default().fg(theme::FG).bg(theme::SURFACE));
@@ -465,6 +466,20 @@ mod tests {
     }
 
     #[test]
+    fn test_new_places_cursor_at_end_of_multiline_text() {
+        let elem = DataElement::new(tags::IMAGE_COMMENTS, VR::LT, PrimitiveValue::from("first line\r\nlast"));
+        let edit = TagEdit::new(&elem);
+        assert_eq!(edit.text_area.cursor(), (1, 4));
+    }
+
+    #[test]
+    fn test_new_places_cursor_at_end_of_single_line_text() {
+        let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from("ABC"));
+        let edit = TagEdit::new(&elem);
+        assert_eq!(edit.text_area.cursor(), (0, 3));
+    }
+
+    #[test]
     fn test_confirm_unchanged_long_value_is_no_change() {
         let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from("B".repeat(120)));
         let mut edit = TagEdit::new(&elem);
@@ -509,7 +524,7 @@ mod tests {
         let elem = DataElement::new(tags::IMAGE_COMMENTS, VR::LT, PrimitiveValue::from(format!("{line1}\r\n{line2}")));
         let mut edit = TagEdit::new(&elem);
         edit.handle_key_event(key(KeyCode::Char('Z')));
-        assert_eq!(updated_value(edit.handle_key_event(alt_enter())), format!("{line1}Z\r\n{line2}"));
+        assert_eq!(updated_value(edit.handle_key_event(alt_enter())), format!("{line1}\r\n{line2}Z"));
     }
 
     fn lines(text: &str) -> Vec<String> {

@@ -20,7 +20,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text (in progress: dcmtagger-cursor-multiline)
 - [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups (in progress: dcmtagger-tag-tree-groups)
 - [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX` (in progress: dcmtagger-tag-tree-width)
 - [ ] Browse footer hints do not mention how to quit (`q`/`Esc`) (in progress: dcmtagger-footer-quit-hint)
@@ -36,6 +35,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Multiline edit: cursor starts at the end of the first line instead of the end of the text
 - [x] Validation for `IS` (done with the numeric VR edit fix)
 - [x] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`;
       it must be parsed into the matching numeric type (risk of corrupt files)
