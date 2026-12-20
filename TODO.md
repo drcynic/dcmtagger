@@ -25,6 +25,9 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       order) instead of the first file; for a single multi-frame file the middle frame
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
+- [ ] Overlays (PS3.3 C.9, groups 6000–601E): draw OverlayData (60xx,3000, 1 bit) at OverlayOrigin over the image in a
+      contrasting color, per frame for multi-frame overlays (ImageFrameOrigin, NumberOfFramesInOverlay); embedded overlays in
+      unused pixel bits (retired) if cheap; toggle key; not: presentation states (separate GSPS files)
 
 ## Done
 
