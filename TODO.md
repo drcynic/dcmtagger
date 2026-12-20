@@ -21,12 +21,12 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
   - [ ] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`)
 - [ ] Multi-frame support in image preview
-  - [ ] No `unwrap()` panics in the image render path (`COLUMNS`/`ROWS`/`uint16_slice()`) on 8-bit, compressed or
+  - [ ] No `unwrap()` panics in the image render path (`COLUMNS`/`ROWS`/`uint16_slice()`) on 8-bit, compressed or (in progress: dcmtagger-image-unwrap)
         multi-frame data, or with `--skip-pixel-data`
-- [ ] `tree_sorted_by_tag`: remove `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES`
-- [ ] Keep help text (`help.rs`) and `README.md` in sync; key `I` is missing in both
+- [ ] `tree_sorted_by_tag`: remove `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES` (in progress: dcmtagger-frames-unwrap)
+- [ ] Keep help text (`help.rs`) and `README.md` in sync; key `I` is missing in both (in progress: dcmtagger-help-sync)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Edit popup starts with the truncated display value (`get_value_string`, >80 chars + `...`); saving unchanged writes
+- [ ] Edit popup starts with the truncated display value (`get_value_string`, >80 chars + `...`); saving unchanged writes (in progress: dcmtagger-edit-popup-truncation)
       the truncated value back to the file (data loss)
 - [ ] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded
       folder was removed/renamed, saving writes to the folder path instead of failing. Remember the input type at load time
