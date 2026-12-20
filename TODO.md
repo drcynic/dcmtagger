@@ -26,6 +26,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node (in progress: dcmtagger-search-cleanup)
 - [ ] Edit popup: typing over a selection checks the input filter against the text around the cursor, not the text after deleting the selection
 - [ ] Edit popup: Ctrl shortcuts (Ctrl+A/E/K/Y) are blocked by the input filter in numeric and AT modes
+- [ ] Distinct-value/length statistics (`num_values_and_max_length_by_tag`) are computed only at load; after edits/undo the field widths, the `(VR, len)` header and the sort order `3` filter are stale
 
 ## Done
 
