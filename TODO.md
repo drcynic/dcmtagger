@@ -2,12 +2,13 @@
 
 Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SKILL.md`; items being worked on are marked
 `(in progress: <worktree>)`. Add new ones at the end of the matching section.
+Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decisions in `docs/plans/README.md`).
 
 ## Open
 
-- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
+- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
-- [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
+- [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [ ] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
   - [ ] Sequences (`SQ`), currently blocked
   - [ ] Multi-valued string elements (VM > 1, backslash-separated); an edit turns `["A","B"]` into the single string `"A\B"`
@@ -15,17 +16,17 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
-- [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
-- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
+- [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task) (concept: `docs/plans/compressed-decode.md`)
+- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
-- [ ] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus
+- [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory (concept: `docs/plans/cine-upload.md`)
+- [ ] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus (concept: `docs/plans/anonymization.md`)
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
-- [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
+- [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or (concept: `docs/plans/dicom-send.md`)
       without TLS / mutual TLS; larger task, needs a plan
-- [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan
+- [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
 
