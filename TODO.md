@@ -19,7 +19,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
 - [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
-- [ ] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …); starts after the multi-edit/PN task is merged
+- [ ] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …) (in progress: dcmtagger-crate-upgrade)
 
 ## Done
 
