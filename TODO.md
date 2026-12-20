@@ -25,6 +25,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
+- [ ] Decide: status messages (`handler_text`: save results, quit warning, edit refusals, undo/redo, search) are only visible
+      in the footer with `-d/--debug`; show them always?
 
 ## Done
 
