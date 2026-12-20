@@ -173,7 +173,8 @@ src/
    All data changes go through `BatchEditCmd` (see "Batch edits" below): it writes the elements, marks the files as modified, calls
    `App::refresh_image_dataset` per file and then `App::refresh_after_batch(sources, structural)` once
    (updates node texts in place, in tag order each affected tag header and its element nodes once from the statistics of their series; in study
-   order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes; in tag order it rebuilds the tree,
+   order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes (nodes above the files via `HierarchyKey`: patient/study/series UID in order 4, captured before
+   the data changes; `BatchEditCmd` keeps the screen row of the selection); in tag order it rebuilds the tree,
    keeping open nodes by index path and the selection by its source); the image is reloaded. An in-place refresh of the active
    tag-sorted tree sets `tree_needs_rebuild` (its nodes may differ from a fresh build). Cached trees: filename tree refreshed in place, study
    trees refreshed in place unless a layout tag changed (then dropped), tag-sorted trees always dropped; dropped orders are prebuilt again.

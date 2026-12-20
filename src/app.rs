@@ -254,12 +254,30 @@ struct MoveMark {
 
 const MAX_MOVE_LABEL_CHARS: usize = 40;
 
+/// Identity of a node above the file nodes across rebuilds: in sort order 4 the patient, study or series it stands
+/// for (merged compact nodes count as their lowest level), elsewhere its first file and depth.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum HierarchyKey {
+    Patient(Option<dicom::PatientKey>),
+    Study(Option<String>),
+    Series(Option<String>),
+    Other { first_file: Arc<str>, depth: usize },
+}
+
 /// Selection and open nodes of a tree, restorable in a rebuilt tree.
 #[derive(Debug, Default)]
 struct TreeState {
     selected: Option<FileAnchor>,
     selected_path: Option<Vec<usize>>,
     open: Vec<FileAnchor>,
+    hierarchy: HierarchyState,
+}
+
+/// Open state of the nodes above the file nodes and the selected one among them.
+#[derive(Debug, Default)]
+pub struct HierarchyState {
+    open: HashMap<HierarchyKey, bool>,
+    selected: Option<HierarchyKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -408,6 +426,8 @@ pub struct App<'a> {
     tree_needs_rebuild: bool,
     /// Number of trees built in the foreground.
     tree_builds: usize,
+    /// Hierarchy state captured before a batch changed the data the hierarchy keys are read from.
+    hierarchy_before_change: Option<HierarchyState>,
     prebuild: Prebuild,
     text_area: TextArea<'a>,
     mode: Mode,
@@ -492,6 +512,7 @@ impl<'a> App<'a> {
             status,
             show_image: true,
             tree_builds: 1,
+            hierarchy_before_change: None,
             ..Default::default()
         }
     }
@@ -947,13 +968,12 @@ impl<'a> App<'a> {
         self.info(format!("Moved {files} {target}: {num_changes} attributes changed, w to save"));
     }
 
-    /// Selects the parent of the node of `file` (its series in sort order 4) and opens it with its ancestors.
+    /// Selects the parent of the node of `file` (its series in sort order 4) and opens its ancestors.
     pub fn select_parent_of_file(&mut self, file: &str) {
-        let tree = &mut self.tree_widget;
+        let tree = &self.tree_widget;
         let Some(file_id) = tree.file_node(file) else { return };
         let target = tree.nodes[file_id].parent_id.unwrap_or(file_id);
-        tree.open(target);
-        tree.selected_id = target;
+        self.select_node(target);
     }
 
     fn switch_to_edit_mode(&mut self) {
@@ -1520,7 +1540,7 @@ impl<'a> App<'a> {
             .node_at_path(self.tree_widget.file_node(&anchor.filename)?, &anchor.path)
     }
 
-    fn tree_state(&self) -> TreeState {
+    fn tree_state(&mut self) -> TreeState {
         let tree = &self.tree_widget;
         let selected = self.file_anchor(tree.selected_id);
         TreeState {
@@ -1530,12 +1550,110 @@ impl<'a> App<'a> {
                 .flatten(),
             selected,
             open: tree.open_ids().filter_map(|id| self.file_anchor(id)).collect(),
+            hierarchy: self.hierarchy_before_change.take().unwrap_or_else(|| self.hierarchy_state()),
         }
+    }
+
+    pub fn capture_hierarchy_state(&mut self) {
+        self.hierarchy_before_change = Some(self.hierarchy_state());
+    }
+
+    pub fn clear_hierarchy_state(&mut self) {
+        self.hierarchy_before_change = None;
+    }
+
+    fn hierarchy_state(&self) -> HierarchyState {
+        let tree = &self.tree_widget;
+        let mut state = HierarchyState::default();
+        for (id, key) in self.hierarchy_nodes() {
+            if id == tree.selected_id {
+                state.selected = Some(key.clone());
+            }
+            state.open.insert(key, tree.is_open(&id));
+        }
+        state
+    }
+
+    /// The nodes between the root and the file nodes with their keys.
+    fn hierarchy_nodes(&self) -> Vec<(tree_widget::Id, HierarchyKey)> {
+        let tree = &self.tree_widget;
+        let mut result = Vec::new();
+        if self.sort_order.is_tag_sorted() {
+            return result;
+        }
+        let mut stack: Vec<(tree_widget::Id, usize)> = match tree.nodes.get(tree.root_id) {
+            Some(root) if root.file.is_none() => root.children.iter().map(|&id| (id, 1)).collect(),
+            _ => return result,
+        };
+        while let Some((id, depth)) = stack.pop() {
+            let node = &tree.nodes[id];
+            if node.file.is_some() {
+                continue;
+            }
+            if let Some(key) = self.hierarchy_key(id, depth) {
+                result.push((id, key));
+            }
+            stack.extend(node.children.iter().map(|&child| (child, depth + 1)));
+        }
+        result
+    }
+
+    fn hierarchy_key(&self, id: tree_widget::Id, depth: usize) -> Option<HierarchyKey> {
+        let tree = &self.tree_widget;
+        let is_file = |id: tree_widget::Id| tree.nodes[id].file.is_some();
+        let first_child = |id: tree_widget::Id| tree.nodes[id].children.first().copied();
+        let mut file_id = first_child(id)?;
+        while !is_file(file_id) {
+            file_id = first_child(file_id)?;
+        }
+        let first_file = tree.nodes[file_id].file.clone()?;
+        if !matches!(self.sort_order, SortOrder::Study { .. }) {
+            return Some(HierarchyKey::Other { first_file, depth });
+        }
+        let dataset = self.dicom_data.dataset(&first_file)?;
+        let child = first_child(id)?;
+        Some(if is_file(child) {
+            HierarchyKey::Series(dicom::trimmed_string(dataset, tags::SERIES_INSTANCE_UID))
+        } else if first_child(child).is_some_and(is_file) {
+            HierarchyKey::Study(dicom::trimmed_string(dataset, tags::STUDY_INSTANCE_UID))
+        } else {
+            HierarchyKey::Patient(dicom::patient_key(dataset))
+        })
+    }
+
+    /// Rows between the top of the tree view and the selection.
+    pub fn selection_row(&mut self) -> usize {
+        let tree = &mut self.tree_widget;
+        let selected = tree.nearest_visible(tree.selected_id);
+        let start = tree.nearest_visible(tree.visible_start_id);
+        tree.visible_index(selected).saturating_sub(tree.visible_index(start))
+    }
+
+    /// Scrolls so that the selection is `row` rows below the top of the tree view (as far as possible).
+    pub fn keep_selection_row(&mut self, row: usize) {
+        let tree = &mut self.tree_widget;
+        let mut start = tree.nearest_visible(tree.selected_id);
+        for _ in 0..row {
+            match tree.prev_visible(start) {
+                Some(prev) => start = prev,
+                None => break,
+            }
+        }
+        tree.visible_start_id = start;
     }
 
     /// Restores open nodes and selection inside file subtrees; any other selection is restored by its index path only
     /// with `keep_other_selection`, else the root is selected.
     fn restore_tree_state(&mut self, state: &TreeState, keep_other_selection: bool) {
+        let mut selected_by_key = None;
+        for (id, key) in self.hierarchy_nodes() {
+            if let Some(&open) = state.hierarchy.open.get(&key) {
+                self.tree_widget.set_open(id, open);
+            }
+            if state.hierarchy.selected.as_ref() == Some(&key) {
+                selected_by_key = Some(id);
+            }
+        }
         for anchor in &state.open {
             if let Some(id) = self.node_for_anchor(anchor) {
                 self.tree_widget.set_open(id, true);
@@ -1544,6 +1662,7 @@ impl<'a> App<'a> {
         let root_id = self.tree_widget.root_id;
         let selected = match (&state.selected, &state.selected_path) {
             (Some(anchor), _) => self.node_for_anchor(anchor),
+            (None, _) if keep_other_selection && selected_by_key.is_some() => selected_by_key,
             (None, Some(path)) if keep_other_selection => self.tree_widget.node_at_path(root_id, path),
             _ => None,
         };
@@ -4704,14 +4823,16 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_in_study_order_keeps_selected_header_by_index_path() {
+    fn rebuild_in_study_order_keeps_selected_series_by_its_uid() {
         let mut app = single_series_app();
         let root_id = app.tree_widget.root_id;
         app.tree_widget.selected_id = app.tree_widget.nodes[root_id].children[0];
 
         edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
 
-        assert_eq!(app.tree_widget.selected_id, app.tree_widget.nodes[root_id].children[0]);
+        let tree = &app.tree_widget;
+        assert_eq!(tree.files_below(tree.selected_id), BTreeSet::from(["test2.dcm".to_string()]));
+        assert!(tree.nodes[tree.selected_id].file.is_none());
     }
 
     #[test]

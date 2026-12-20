@@ -302,3 +302,60 @@ fn moved_files_save_and_reload() {
     let series_uid = trimmed_string(test2, tags::SERIES_INSTANCE_UID).unwrap();
     assert!(series_uid.starts_with("2.25."), "split series gets a new UID: {series_uid}");
 }
+
+fn is_open_containing(app: &App, part: &str) -> bool {
+    let tree = &app.tree_widget;
+    let (id, _) = tree
+        .nodes
+        .iter()
+        .find(|(id, node)| node.text.contains(part) && tree.file_node_of(*id).is_none())
+        .unwrap_or_else(|| panic!("no node containing {part}"));
+    tree.is_open(&id)
+}
+
+#[test]
+fn move_keeps_collapsed_nodes_and_the_screen_row_of_the_selection() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.1");
+    app.tree_widget.close(app.tree_widget.selected_id);
+    select(&mut app, "Roe^Jane");
+    app.tree_widget.close(app.tree_widget.selected_id);
+    select(&mut app, "Series 1.1.2");
+    press(&mut app, KeyCode::Char('x'));
+    select(&mut app, "Roe^Jane");
+    app.tree_widget.visible_start_id = app.tree_widget.root_id;
+    let row = app.selection_row();
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(value(&app, "b1", tags::STUDY_INSTANCE_UID).as_deref(), Some("2.1"));
+
+    assert!(selected_text(&app).starts_with("Series 1.1.2"), "{}", selected_text(&app));
+    let index = app.tree_widget.visible_index(app.tree_widget.selected_id);
+    assert_eq!((row, index), (5, 3));
+    assert_eq!(
+        app.tree_widget.visible_start_id, app.tree_widget.root_id,
+        "as close to the old row as the tree allows"
+    );
+    assert!(!is_open_containing(&app, "Series 1.1.1"), "collapsed series stays collapsed");
+    assert!(!is_open_containing(&app, "Series 2.1.1"), "collapsed target series stays collapsed");
+    assert!(is_open_containing(&app, "Series 1.1.2"), "moved series keeps its open state");
+    assert!(is_open_containing(&app, "(2 series)"), "new study node opens like in a fresh build");
+
+    let row = app.selection_row();
+    press(&mut app, KeyCode::Char('u'));
+    assert!(selected_text(&app).starts_with("Series 1.1.2"), "{}", selected_text(&app));
+    assert_eq!(app.selection_row(), row);
+    assert!(!is_open_containing(&app, "Series 1.1.1"));
+    assert!(!is_open_containing(&app, "Roe^Jane"));
+}
+
+#[test]
+fn keep_selection_row_scrolls_the_selection_to_the_row() {
+    let mut app = app();
+    select(&mut app, "b1");
+    app.keep_selection_row(2);
+    assert_eq!(app.selection_row(), 2);
+    assert!(app.tree_widget.visible_start_id != app.tree_widget.root_id);
+    app.keep_selection_row(0);
+    assert_eq!(app.tree_widget.visible_start_id, app.tree_widget.selected_id);
+}

@@ -847,7 +847,7 @@ fn count_text(count: usize, singular: &str, plural: &str) -> String {
     format!("({count} {})", if count == 1 { singular } else { plural })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PatientKey {
     Id(String),
     Name(String),

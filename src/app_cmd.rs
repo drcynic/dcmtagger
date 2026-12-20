@@ -86,6 +86,8 @@ impl BatchEditCmd {
     }
 
     fn apply(&self, app: &mut App, undo: bool, helper_text: &str) {
+        let row = app.selection_row();
+        app.capture_hierarchy_state();
         let reveal = self
             .select_file
             .as_deref()
@@ -132,9 +134,11 @@ impl BatchEditCmd {
             app.modified_files.insert(file.to_string());
         }
         app.refresh_after_batch(&sources, structural);
+        app.clear_hierarchy_state();
         if let Some(file) = reveal {
             app.select_parent_of_file(file);
         }
+        app.keep_selection_row(row);
         app.info(format!("{helper_text} {}", self.label));
     }
 }
