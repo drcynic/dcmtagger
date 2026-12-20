@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::{fmt, fs, io};
 
 use anyhow::{Context, Result, bail};
 use dicom_core::header::Header;
@@ -24,7 +25,32 @@ pub struct DicomData {
     root_is_dir: bool,
     datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
     num_values_and_max_length_by_tag: HashMap<Tag, (usize, Option<u32>)>,
-    skipped_files: Vec<String>,
+    skipped_files: Vec<SkippedFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    NotDicom,
+    InvalidDicom,
+    Unreadable,
+    NonUtf8Name,
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SkipReason::NotDicom => "not DICOM",
+            SkipReason::InvalidDicom => "invalid DICOM",
+            SkipReason::Unreadable => "unreadable",
+            SkipReason::NonUtf8Name => "non-UTF-8 name",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedFile {
+    name: String,
+    reason: SkipReason,
 }
 
 const MAX_LISTED_SKIPPED_FILES: usize = 3;
@@ -50,7 +76,10 @@ impl DicomData {
                     Ok((filename, dataset)) => {
                         datasets_by_filename.insert(filename, dataset);
                     }
-                    Err(_) => skipped_files.push(display_filename(entry_path)),
+                    Err(_) => skipped_files.push(SkippedFile {
+                        name: display_filename(entry_path),
+                        reason: skip_reason(entry_path),
+                    }),
                 }
             }
 
@@ -78,11 +107,16 @@ impl DicomData {
         if self.skipped_files.is_empty() {
             return None;
         }
+        let first_reason = self.skipped_files[0].reason;
+        let common_reason = self.skipped_files.iter().all(|f| f.reason == first_reason).then_some(first_reason);
         let mut listed = self
             .skipped_files
             .iter()
             .take(MAX_LISTED_SKIPPED_FILES)
-            .cloned()
+            .map(|f| match common_reason {
+                Some(_) => f.name.clone(),
+                None => format!("{} ({})", f.name, f.reason),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if self.skipped_files.len() > MAX_LISTED_SKIPPED_FILES {
@@ -90,7 +124,8 @@ impl DicomData {
         }
         let count = self.skipped_files.len();
         let plural = if count == 1 { "" } else { "s" };
-        Some(format!("Skipped {count} non-DICOM or unreadable file{plural}: {listed}"))
+        let common_reason_text = common_reason.map(|reason| format!(" ({reason})")).unwrap_or_default();
+        Some(format!("Skipped {count} file{plural}{common_reason_text}: {listed}"))
     }
 
     pub fn num_files(&self) -> usize {
@@ -222,6 +257,25 @@ fn read_dataset(path: &Path, skip_pixel_data: bool) -> anyhow::Result<(String, F
 
     Ok((filename, dataset))
 }
+
+/// Determines why `read_dataset` failed for a file inside a directory.
+fn skip_reason(path: &Path) -> SkipReason {
+    if path.file_name().and_then(|n| n.to_str()).is_none() {
+        return SkipReason::NonUtf8Name;
+    }
+    let mut header = Vec::with_capacity(DICOM_HEADER_LEN);
+    let read_result = fs::File::open(path).and_then(|file| file.take(DICOM_HEADER_LEN as u64).read_to_end(&mut header));
+    match read_result {
+        Err(_) => SkipReason::Unreadable,
+        Ok(_) if header.get(DICOM_PREAMBLE_LEN..) == Some(DICOM_MAGIC.as_slice()) => SkipReason::InvalidDicom,
+        Ok(_) => SkipReason::NotDicom,
+    }
+}
+
+// PS3.10 section 7.1: 128 byte preamble followed by the "DICM" prefix.
+const DICOM_PREAMBLE_LEN: usize = 128;
+const DICOM_MAGIC: &[u8; 4] = b"DICM";
+const DICOM_HEADER_LEN: usize = DICOM_PREAMBLE_LEN + DICOM_MAGIC.len();
 
 fn display_filename(path: &Path) -> String {
     path.file_name()
@@ -551,10 +605,83 @@ mod tests {
 
         assert_eq!(tree.nodes[tree.root_id].children.len(), 1);
         assert_eq!(dicom_data.num_files(), 1);
-        assert_eq!(dicom_data.skipped_files, vec![".DS_Store", "notes.txt"]);
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            vec![(".DS_Store", SkipReason::NotDicom), ("notes.txt", SkipReason::NotDicom)]
+        );
         assert_eq!(
             dicom_data.skipped_files_message().as_deref(),
-            Some("Skipped 2 non-DICOM or unreadable files: .DS_Store, notes.txt")
+            Some("Skipped 2 files (not DICOM): .DS_Store, notes.txt")
+        );
+    }
+
+    fn skipped_names_and_reasons(dicom_data: &DicomData) -> Vec<(&str, SkipReason)> {
+        dicom_data.skipped_files.iter().map(|f| (f.name.as_str(), f.reason)).collect()
+    }
+
+    fn skipped(name: &str, reason: SkipReason) -> SkippedFile {
+        SkippedFile {
+            name: name.to_string(),
+            reason,
+        }
+    }
+
+    #[test]
+    fn test_new_reports_truncated_dicom_file_as_invalid() {
+        assert_real_test_dcm();
+        let dir = temp_test_dir("skip-invalid");
+        fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
+        let bytes = fs::read(TEST_DCM).unwrap();
+        fs::write(dir.join("b.dcm"), &bytes[..200]).unwrap();
+        fs::write(dir.join("c.dcm"), &bytes[..DICOM_HEADER_LEN]).unwrap();
+        fs::write(dir.join("empty.dcm"), b"").unwrap();
+
+        let dicom_data = DicomData::new(&dir, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(dicom_data.num_files(), 1);
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            vec![
+                ("b.dcm", SkipReason::InvalidDicom),
+                ("c.dcm", SkipReason::InvalidDicom),
+                ("empty.dcm", SkipReason::NotDicom)
+            ]
+        );
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 3 files: b.dcm (invalid DICOM), c.dcm (invalid DICOM), empty.dcm (not DICOM)")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_reports_file_without_read_permission_as_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_real_test_dcm();
+        let dir = temp_test_dir("skip-unreadable");
+        fs::copy(TEST_DCM, dir.join("a.dcm")).unwrap();
+        let locked = dir.join("locked.dcm");
+        fs::copy(TEST_DCM, &locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            eprintln!("skipping test: file permissions are not enforced (running as root?)");
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        fs::write(dir.join("notes.txt"), b"not a dicom file").unwrap();
+
+        let dicom_data = DicomData::new(&dir, true).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(dicom_data.num_files(), 1);
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            vec![("locked.dcm", SkipReason::Unreadable), ("notes.txt", SkipReason::NotDicom)]
+        );
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 2 files: locked.dcm (unreadable), notes.txt (not DICOM)")
         );
     }
 
@@ -621,7 +748,17 @@ mod tests {
 
         assert_eq!(dicom_data.num_files(), 1);
         assert!(dicom_data.datasets_by_filename.contains_key("a.dcm"));
-        assert_eq!(dicom_data.skipped_files, vec!["b\u{FFFD}.dcm", "c\u{FFFD}.dcm"]);
+        assert_eq!(
+            skipped_names_and_reasons(&dicom_data),
+            vec![
+                ("b\u{FFFD}.dcm", SkipReason::NonUtf8Name),
+                ("c\u{FFFD}.dcm", SkipReason::NonUtf8Name)
+            ]
+        );
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 2 files (non-UTF-8 name): b\u{FFFD}.dcm, c\u{FFFD}.dcm")
+        );
     }
 
     #[cfg(unix)]
@@ -649,12 +786,41 @@ mod tests {
     #[test]
     fn test_skipped_files_message_truncates_long_list() {
         let dicom_data = DicomData {
-            skipped_files: ["a", "b", "c", "d"].map(String::from).to_vec(),
+            skipped_files: ["a", "b", "c", "d"].map(|name| skipped(name, SkipReason::NotDicom)).to_vec(),
             ..Default::default()
         };
         assert_eq!(
             dicom_data.skipped_files_message().as_deref(),
-            Some("Skipped 4 non-DICOM or unreadable files: a, b, c, ...")
+            Some("Skipped 4 files (not DICOM): a, b, c, ...")
+        );
+    }
+
+    #[test]
+    fn test_skipped_files_message_annotates_mixed_reasons_and_truncates() {
+        let dicom_data = DicomData {
+            skipped_files: vec![
+                skipped(".DS_Store", SkipReason::NotDicom),
+                skipped("x.dcm", SkipReason::Unreadable),
+                skipped("y.dcm", SkipReason::InvalidDicom),
+                skipped("z.dcm", SkipReason::NotDicom),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 4 files: .DS_Store (not DICOM), x.dcm (unreadable), y.dcm (invalid DICOM), ...")
+        );
+    }
+
+    #[test]
+    fn test_skipped_files_message_for_single_file() {
+        let dicom_data = DicomData {
+            skipped_files: vec![skipped("x.dcm", SkipReason::Unreadable)],
+            ..Default::default()
+        };
+        assert_eq!(
+            dicom_data.skipped_files_message().as_deref(),
+            Some("Skipped 1 file (unreadable): x.dcm")
         );
     }
 

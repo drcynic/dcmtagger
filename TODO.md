@@ -24,7 +24,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies) (in progress: dcmtagger-paste-filter)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Help overlay lines do not wrap and are cut off in narrow terminals (in progress: dcmtagger-help-wrap)
-- [ ] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name) (in progress: dcmtagger-skip-reason)
 - [ ] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal (in progress: dcmtagger-sequence-distinct)
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
 - [ ] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference (in progress: dcmtagger-ds-leading-spaces)
@@ -34,6 +33,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name)
 - [x] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`)
 - [x] Search: a query of only `/` searches for the empty string and jumps to the next node
 - [x] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
