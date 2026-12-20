@@ -36,7 +36,6 @@ pub struct DicomData {
     datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
     /// Modification time and size of each file at load (or last save), to detect changes on disk before saving.
     file_stamps: HashMap<String, FileStamp>,
-    num_values_and_max_length_by_tag: HashMap<Tag, TagStats>,
     skipped_files: Vec<SkippedFile>,
 }
 
@@ -154,35 +153,46 @@ type Dataset = FileDicomObject<InMemDicomObject>;
 /// Reads the headers of `paths` on all available cores; results are in the order of `paths`.
 fn read_headers(paths: &[&Path], progress: Option<ProgressFn>) -> Vec<Result<(Dataset, FileStamp)>> {
     let total = paths.len();
-    let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    let num_threads = thread::available_parallelism().map_or(1, |n| n.get()).min(total).max(1);
-    let mut results: Vec<Option<Result<(Dataset, FileStamp)>>> = (0..total).map(|_| None).collect();
+    parallel_map(paths, |path| {
+        let result = read_header_and_stamp(path);
+        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(progress) = progress {
+            progress(done, total);
+        }
+        result
+    })
+}
+
+/// Applies `f` to all `items` on all available cores; results are in the order of `items`.
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let num_threads = thread::available_parallelism().map_or(1, |n| n.get()).min(items.len()).max(1);
+    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
     thread::scope(|scope| {
         let workers: Vec<_> = (0..num_threads)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut read = Vec::new();
+                    let mut mapped = Vec::new();
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = paths.get(index) else { break };
-                        read.push((index, read_header_and_stamp(path)));
-                        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Some(progress) = progress {
-                            progress(done, total);
-                        }
+                        let Some(item) = items.get(index) else { break };
+                        mapped.push((index, f(item)));
                     }
-                    read
+                    mapped
                 })
             })
             .collect();
         for worker in workers {
-            for (index, result) in worker.join().expect("header reader thread panicked") {
+            for (index, result) in worker.join().expect("worker thread panicked") {
                 results[index] = Some(result);
             }
         }
     });
-    results.into_iter().map(|result| result.expect("every file is read once")).collect()
+    results
+        .into_iter()
+        .map(|result| result.expect("every item is mapped once"))
+        .collect()
 }
 
 fn read_header_and_stamp(path: &Path) -> Result<(Dataset, FileStamp)> {
@@ -248,14 +258,11 @@ impl DicomData {
             }
         }
 
-        let num_values_and_max_length_by_tag = num_distinct_values_and_max_length_by_tag(&datasets_by_filename);
-
         Ok(Self {
             root_path: PathBuf::from(path),
             root_is_dir,
             datasets_by_filename,
             file_stamps,
-            num_values_and_max_length_by_tag,
             skipped_files,
         })
     }
@@ -369,66 +376,64 @@ impl DicomData {
         self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(is_multi_frame)
     }
 
-    /// Must be called after every write of an element with `tag`, so that the tag-sorted layout stays in sync.
-    pub fn recompute_stats_for(&mut self, tag: Tag) {
-        match num_distinct_values_and_max_length_for(&self.datasets_by_filename, tag) {
-            Some(stats) => self.num_values_and_max_length_by_tag.insert(tag, stats),
-            None => self.num_values_and_max_length_by_tag.remove(&tag),
-        };
-    }
-
     /// Updates the texts of the top-level element nodes of `source` (in the tag-sorted layout all element nodes of its
-    /// tag, whose field width depends on the other files, and their tag header) to what a rebuild of the tree would
-    /// produce, without invalidating node ids. Does not add or remove nodes, even if the number of distinct values changed.
+    /// tag in the same series, whose field width depends on the other files, and their tag header) to what a rebuild of
+    /// the tree would produce, without invalidating node ids. Does not add or remove nodes, even if the number of distinct
+    /// values or the series of a file changed.
     pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
         let tag_sorted = tag_sorted && self.has_tag_sorted_layout();
-        let max_length = self
-            .num_values_and_max_length_by_tag
-            .get(&source.tag)
-            .and_then(|&(_, max_length)| max_length);
-        let header_text = self
-            .datasets_by_filename
-            .values()
-            .find_map(|dataset| dataset.element(source.tag).ok())
-            .map(|first_elem| tag_sorted_header_text(first_elem, max_length));
-
         let matching_ids: Vec<_> = tree_widget
             .nodes
             .iter()
             .filter(|(_, node)| {
                 node.source
                     .as_ref()
-                    .is_some_and(|s| s.tag == source.tag && (tag_sorted || s.filename == source.filename))
+                    .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
             })
             .map(|(id, _)| id)
             .filter(|&id| !tree_widget.has_ancestor_with_source(id))
             .collect();
         for id in matching_ids {
-            let Some(node_source) = tree_widget.nodes[id].source.as_ref() else {
-                continue;
-            };
-            let Some(elem) = self
-                .dicom_obj_for_source(node_source)
-                .and_then(|dataset| dataset.element(node_source.tag).ok())
-            else {
-                continue;
-            };
-            let element_text = if tag_sorted {
-                tag_sorted_element_text(elem, &node_source.filename, max_length)
-            } else {
-                element_text(elem, node_source.tag)
-            };
-            let node = &mut tree_widget.nodes[id];
-            node.text = element_text;
-            if tag_sorted
-                && let Some(parent_id) = node.parent_id
-                && let Some(header_text) = &header_text
+            if tag_sorted {
+                if let Some(header_id) = tree_widget.nodes[id].parent_id {
+                    self.refresh_tag_header(tree_widget, header_id);
+                }
+            } else if let Some(elem) = self
+                .dicom_obj_for_source(source)
+                .and_then(|dataset| dataset.element(source.tag).ok())
             {
-                tree_widget.nodes[parent_id].text.clone_from(header_text);
+                tree_widget.nodes[id].text = element_text(elem, source.tag);
             }
         }
     }
 
+    /// Recomputes the texts of a tag header and its element nodes (the files of one series) from their current values.
+    fn refresh_tag_header(&self, tree_widget: &mut tree_widget::TreeWidget, header_id: tree_widget::Id) {
+        let elements: Vec<_> = tree_widget.nodes[header_id]
+            .children
+            .iter()
+            .filter_map(|&id| {
+                let source = tree_widget.nodes[id].source.as_ref()?;
+                let elem = self.dicom_obj_for_source(source)?.element(source.tag).ok()?;
+                Some((id, source.filename.clone(), elem))
+            })
+            .collect();
+        let mut accumulator = TagStatsAccumulator::default();
+        for &(_, _, elem) in &elements {
+            accumulator.add(elem);
+        }
+        let max_length = accumulator.stats().and_then(|(_, max_length)| max_length);
+        if let Some(&(_, _, first_elem)) = elements.first() {
+            tree_widget.nodes[header_id].text = tag_sorted_header_text(first_elem, max_length);
+        }
+        for (id, filename, elem) in elements {
+            tree_widget.nodes[id].text = tag_sorted_element_text(elem, &filename, max_length);
+        }
+    }
+
+    /// Patient → study → series (compact layout as in `tree_sorted_by_study`) → group → tag header → one element node per
+    /// file of the series. Statistics (distinct values, field width) are computed per series; only tags with more than
+    /// `min_diff` distinct values are shown, series without such tags are omitted. A single series has no hierarchy nodes.
     pub fn tree_sorted_by_tag(&self, min_diff: usize) -> tree_widget::TreeWidget {
         if !self.has_tag_sorted_layout() {
             return self.tree_sorted_by_filename();
@@ -436,38 +441,38 @@ impl DicomData {
 
         let mut tree_widget = tree_widget::TreeWidget::new(self.root_path.display().to_string());
         let root_id = tree_widget.root_id;
-
-        //
-        let mut group_nodes_by_tag_group: BTreeMap<u16, slotmap::DefaultKey> = BTreeMap::new();
-        let mut tag_nodes_id_by_tag: BTreeMap<Tag, slotmap::DefaultKey> = BTreeMap::new();
-
-        for (filename, dataset) in &self.datasets_by_filename {
-            let file: Arc<str> = Arc::from(filename.as_str());
-            for elem in dataset.iter() {
-                let tag = elem.header().tag;
-                let Some(&(num_values, max_length)) = self.num_values_and_max_length_by_tag.get(&tag) else {
-                    continue;
-                };
-                if num_values <= min_diff {
-                    continue; // no diff -> don't show
-                }
-                let group_node_id = group_nodes_by_tag_group.entry(tag.group()).or_insert_with(|| {
-                    let group_tag_text = format!("{:04x}", tag.group());
-                    tree_widget.add_child(&group_tag_text, root_id, None)
-                });
-
-                let tag_node_id = tag_nodes_id_by_tag
-                    .entry(tag)
-                    .or_insert_with(|| tree_widget.add_child(&tag_sorted_header_text(elem, max_length), *group_node_id, None));
-                let element_text = tag_sorted_element_text(elem, filename, max_length);
-                let source = Some(TagSource {
-                    tag,
-                    filename: file.clone(),
-                });
-                tree_widget.add_child(&element_text, *tag_node_id, source);
-            }
+        let mut patients = group_by_patient(&self.datasets_by_filename);
+        let mut all_series: Vec<&mut SeriesGroup> = patients
+            .iter_mut()
+            .flat_map(|patient| &mut patient.studies)
+            .flat_map(|study| &mut study.series)
+            .collect();
+        for series in &mut all_series {
+            series.files.sort_unstable_by_key(|&(filename, _)| filename);
+        }
+        let stats = parallel_map(&all_series, |series| tag_stats(series.files.iter().map(|&(_, dataset)| dataset)));
+        for (series, stats) in all_series.into_iter().zip(stats) {
+            series.tag_stats = stats;
         }
 
+        if let [patient] = patients.as_slice()
+            && let [study] = patient.studies.as_slice()
+            && let [series] = study.series.as_slice()
+        {
+            add_tag_sorted_nodes(&mut tree_widget, root_id, series, min_diff);
+            return tree_widget;
+        }
+
+        retain_series(&mut patients, |series| {
+            series.tag_stats.values().any(|&(num_values, _)| num_values > min_diff)
+        });
+        tree_widget.open_nodes.insert(root_id);
+        let add_tags = |tree_widget: &mut tree_widget::TreeWidget, parent_id, series: &SeriesGroup| {
+            add_tag_sorted_nodes(tree_widget, parent_id, series, min_diff);
+        };
+        for patient in &patients {
+            add_patient_nodes(&mut tree_widget, root_id, patient, true, &add_tags);
+        }
         tree_widget
     }
 
@@ -486,7 +491,7 @@ impl DicomData {
         let root_id = tree_widget.root_id;
         tree_widget.open_nodes.insert(root_id);
         for patient in group_by_patient(&self.datasets_by_filename) {
-            add_patient_nodes(&mut tree_widget, root_id, &patient, compact);
+            add_patient_nodes(&mut tree_widget, root_id, &patient, compact, &add_file_nodes);
         }
         tree_widget
     }
@@ -565,6 +570,8 @@ struct SeriesGroup<'a> {
     modality: Option<String>,
     description: Option<String>,
     files: Vec<(&'a str, &'a Dataset)>,
+    /// Only filled for the tag-sorted layout.
+    tag_stats: HashMap<Tag, TagStats>,
 }
 
 impl PatientGroup<'_> {
@@ -646,6 +653,7 @@ fn group_by_patient(datasets_by_filename: &BTreeMap<String, Dataset>) -> Vec<Pat
                 modality: label_value(dataset, tags::MODALITY),
                 description: label_value(dataset, tags::SERIES_DESCRIPTION),
                 files: Vec::new(),
+                tag_stats: HashMap::new(),
             })
             .files
             .push((filename.as_str(), dataset));
@@ -699,9 +707,18 @@ fn add_hierarchy_node(tree_widget: &mut tree_widget::TreeWidget, parent_id: slot
     id
 }
 
-fn add_patient_nodes(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, patient: &PatientGroup, compact: bool) {
+/// Adds the content below a series node.
+type SeriesContentFn<'f> = &'f dyn Fn(&mut tree_widget::TreeWidget, slotmap::DefaultKey, &SeriesGroup);
+
+fn add_patient_nodes(
+    tree_widget: &mut tree_widget::TreeWidget,
+    parent_id: slotmap::DefaultKey,
+    patient: &PatientGroup,
+    compact: bool,
+    add_content: SeriesContentFn,
+) {
     if compact && let [study] = patient.studies.as_slice() {
-        add_study_nodes(tree_widget, parent_id, study, Some(patient.text()), compact);
+        add_study_nodes(tree_widget, parent_id, study, Some(patient.text()), compact, add_content);
         return;
     }
     let patient_text = if patient.known {
@@ -712,7 +729,7 @@ fn add_patient_nodes(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotm
     let text = format!("{patient_text} {}", count_text(patient.studies.len(), "study", "studies"));
     let patient_id = add_hierarchy_node(tree_widget, parent_id, &text);
     for study in &patient.studies {
-        add_study_nodes(tree_widget, patient_id, study, None, compact);
+        add_study_nodes(tree_widget, patient_id, study, None, compact, add_content);
     }
 }
 
@@ -722,6 +739,7 @@ fn add_study_nodes(
     study: &StudyGroup,
     patient_text: Option<String>,
     compact: bool,
+    add_content: SeriesContentFn,
 ) {
     if compact && let [series] = study.series.as_slice() {
         add_series_nodes(
@@ -729,6 +747,7 @@ fn add_study_nodes(
             parent_id,
             series,
             [Some(study.text()), Some(series.text()), patient_text],
+            add_content,
         );
         return;
     }
@@ -740,7 +759,7 @@ fn add_study_nodes(
     let text = format!("{text} {}", count_text(study.series.len(), "series", "series"));
     let study_id = add_hierarchy_node(tree_widget, parent_id, &text);
     for series in &study.series {
-        add_series_nodes(tree_widget, study_id, series, [None, Some(series.text()), None]);
+        add_series_nodes(tree_widget, study_id, series, [None, Some(series.text()), None], add_content);
     }
 }
 
@@ -749,12 +768,58 @@ fn add_series_nodes(
     parent_id: slotmap::DefaultKey,
     series: &SeriesGroup,
     text_parts: [Option<String>; 3],
+    add_content: SeriesContentFn,
 ) {
     let text = text_parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let text = format!("{text} {}", count_text(series.files.len(), "file", "files"));
     let series_id = add_hierarchy_node(tree_widget, parent_id, &text);
+    add_content(tree_widget, series_id, series);
+}
+
+fn add_file_nodes(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, series: &SeriesGroup) {
     for &(filename, dataset) in &series.files {
-        add_file_node(tree_widget, series_id, filename, filename, dataset);
+        add_file_node(tree_widget, parent_id, filename, filename, dataset);
+    }
+}
+
+/// Removes the series for which `keep` is false and the studies and patients left empty.
+fn retain_series(patients: &mut Vec<PatientGroup>, keep: impl Fn(&SeriesGroup) -> bool) {
+    for patient in patients.iter_mut() {
+        for study in &mut patient.studies {
+            study.series.retain(&keep);
+        }
+        patient.studies.retain(|study| !study.series.is_empty());
+    }
+    patients.retain(|patient| !patient.studies.is_empty());
+}
+
+/// Group → tag header → one element node per file of `series` for the tags with more than `min_diff` distinct values.
+fn add_tag_sorted_nodes(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, series: &SeriesGroup, min_diff: usize) {
+    let mut group_nodes_by_tag_group: BTreeMap<u16, slotmap::DefaultKey> = BTreeMap::new();
+    let mut tag_nodes_id_by_tag: BTreeMap<Tag, slotmap::DefaultKey> = BTreeMap::new();
+
+    for &(filename, dataset) in &series.files {
+        let file: Arc<str> = Arc::from(filename);
+        for elem in dataset.iter() {
+            let tag = elem.header().tag;
+            let Some(&(num_values, max_length)) = series.tag_stats.get(&tag) else {
+                continue;
+            };
+            if num_values <= min_diff {
+                continue;
+            }
+            let group_node_id = *group_nodes_by_tag_group
+                .entry(tag.group())
+                .or_insert_with(|| tree_widget.add_child(&format!("{:04x}", tag.group()), parent_id, None));
+            let tag_node_id = *tag_nodes_id_by_tag
+                .entry(tag)
+                .or_insert_with(|| tree_widget.add_child(&tag_sorted_header_text(elem, max_length), group_node_id, None));
+            let source = Some(TagSource {
+                tag,
+                filename: file.clone(),
+            });
+            tree_widget.add_child(&tag_sorted_element_text(elem, filename, max_length), tag_node_id, source);
+        }
     }
 }
 
@@ -1118,11 +1183,9 @@ impl<'a> TagStatsAccumulator<'a> {
     }
 }
 
-pub fn num_distinct_values_and_max_length_by_tag(
-    datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
-) -> HashMap<Tag, TagStats> {
+fn tag_stats<'a>(datasets: impl IntoIterator<Item = &'a Dataset>) -> HashMap<Tag, TagStats> {
     let mut accumulators_by_tag: HashMap<Tag, TagStatsAccumulator> = HashMap::new();
-    for dataset in datasets_by_filename.values() {
+    for dataset in datasets {
         for elem in dataset.iter() {
             accumulators_by_tag.entry(elem.header().tag).or_default().add(elem);
         }
@@ -1133,17 +1196,6 @@ pub fn num_distinct_values_and_max_length_by_tag(
         .collect()
 }
 
-fn num_distinct_values_and_max_length_for(
-    datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
-    tag: Tag,
-) -> Option<TagStats> {
-    let mut accumulator = TagStatsAccumulator::default();
-    for elem in datasets_by_filename.values().filter_map(|dataset| dataset.element(tag).ok()) {
-        accumulator.add(elem);
-    }
-    accumulator.stats()
-}
-
 fn max_defined_length(lengths: &HashSet<u32>) -> Option<u32> {
     lengths.iter().copied().filter(|&len| len != Length::UNDEFINED.0).max()
 }
@@ -1152,6 +1204,7 @@ fn max_defined_length(lengths: &HashSet<u32>) -> Option<u32> {
 mod tests {
     use super::*;
     use dicom_core::{DataElement, PrimitiveValue, VR};
+    use std::collections::BTreeSet;
     use std::io::Write;
     use std::path::Path;
 
@@ -1576,7 +1629,6 @@ mod tests {
         DicomData {
             root_path: PathBuf::from(root_path),
             root_is_dir: false,
-            num_values_and_max_length_by_tag: num_distinct_values_and_max_length_by_tag(&datasets_by_filename),
             datasets_by_filename,
             ..Default::default()
         }
@@ -2011,7 +2063,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            dicom_data.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::INSTITUTION_ADDRESS],
+            tag_stats(dicom_data.datasets_by_filename.values())[&dicom_dictionary_std::tags::INSTITUTION_ADDRESS],
             (2, Some(14))
         );
         let tree = dicom_data.tree_sorted_by_tag(1);
@@ -2032,12 +2084,12 @@ mod tests {
 
     #[test]
     fn test_tree_sorted_by_tag_hides_groups_without_differing_tags() {
-        let patient_id = |value: &str| DataElement::new(dicom_dictionary_std::tags::PATIENT_ID, VR::LO, PrimitiveValue::from(value));
+        let comments = |value: &str| DataElement::new(tags::PATIENT_COMMENTS, VR::LT, PrimitiveValue::from(value));
         let dicom_data = dicom_data_from(
             "dir",
             vec![
-                ("a", in_mem_dataset(vec![text_element("Same"), patient_id("1")])),
-                ("b", in_mem_dataset(vec![text_element("Same"), patient_id("2")])),
+                ("a", in_mem_dataset(vec![text_element("Same"), comments("1")])),
+                ("b", in_mem_dataset(vec![text_element("Same"), comments("2")])),
             ],
         );
 
@@ -2047,6 +2099,217 @@ mod tests {
         let group_0010 = tree.nodes[tree.root_id].children[0];
         assert_eq!(tree.nodes[group_0010].children.len(), 1);
         assert!(tree.nodes.values().all(|node| !node.children.is_empty() || node.source.is_some()));
+    }
+
+    /// Open nodes (the hierarchy) below the root, indented by depth.
+    fn hierarchy_outline(tree: &tree_widget::TreeWidget) -> Vec<String> {
+        fn walk(tree: &tree_widget::TreeWidget, id: tree_widget::Id, depth: usize, out: &mut Vec<String>) {
+            for &child in tree.nodes[id].children.iter().filter(|id| tree.is_open(id)) {
+                out.push(format!("{}{}", "  ".repeat(depth), tree.nodes[child].text));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(tree, tree.root_id, 0, &mut out);
+        out
+    }
+
+    fn source_files_below(tree: &tree_widget::TreeWidget, id: tree_widget::Id) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            files.extend(tree.nodes[id].source.as_ref().map(|s| s.filename.to_string()));
+            stack.extend(&tree.nodes[id].children);
+        }
+        files
+    }
+
+    fn tag_texts_below(tree: &tree_widget::TreeWidget, id: tree_widget::Id, tag: Tag) -> Vec<String> {
+        let mut stack = vec![id];
+        let mut header = None;
+        let mut texts = Vec::new();
+        while let Some(id) = stack.pop() {
+            let node = &tree.nodes[id];
+            if node.source.as_ref().is_some_and(|s| s.tag == tag) && !tree.has_ancestor_with_source(id) {
+                header = node.parent_id;
+                texts.push(node.text.clone());
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        header.map(|id| tree.nodes[id].text.clone()).into_iter().chain(texts).collect()
+    }
+
+    /// Patient 1, study 1.1 with three series: 1.1.1 (a, b: StationName differs), 1.1.2 (c, d: InstanceNumber differs)
+    /// and 1.1.3 (e). Manufacturer is the same within each series but differs between 1.1.1 and 1.1.2.
+    fn per_series_data() -> DicomData {
+        use tags::*;
+        let file = |series: &str, number: &str, values: &[(Tag, &str)]| {
+            let ids = [
+                (PATIENT_ID, "1"),
+                (STUDY_INSTANCE_UID, "1.1"),
+                (SERIES_INSTANCE_UID, series),
+                (SERIES_NUMBER, number),
+            ];
+            study_dataset(&[&ids[..], values].concat())
+        };
+        dir_data_from(vec![
+            ("a.dcm", file("1.1.1", "1", &[(MANUFACTURER, "X"), (STATION_NAME, "S1")])),
+            ("b.dcm", file("1.1.1", "1", &[(MANUFACTURER, "X"), (STATION_NAME, "S22")])),
+            (
+                "c.dcm",
+                file("1.1.2", "2", &[(MANUFACTURER, "Y"), (STATION_NAME, "T"), (INSTANCE_NUMBER, "1")]),
+            ),
+            (
+                "d.dcm",
+                file("1.1.2", "2", &[(MANUFACTURER, "Y"), (STATION_NAME, "T"), (INSTANCE_NUMBER, "2")]),
+            ),
+            ("e.dcm", file("1.1.3", "3", &[(MANUFACTURER, "Z")])),
+        ])
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_groups_by_series_with_own_tag_subtrees() {
+        let dicom_data = per_series_data();
+        let tree = dicom_data.tree_sorted_by_tag(0);
+
+        assert_eq!(
+            hierarchy_outline(&tree),
+            [
+                "Study 1.1 · ID 1 (3 series)",
+                "  Series 1 (2 files)",
+                "  Series 2 (2 files)",
+                "  Series 3 (1 file)"
+            ]
+        );
+        let study = tree.nodes[tree.root_id].children[0];
+        let series = tree.nodes[study].children.clone();
+        let files: Vec<_> = series.iter().map(|&id| source_files_below(&tree, id)).collect();
+        assert_eq!(
+            files,
+            [
+                BTreeSet::from(["a.dcm".to_string(), "b.dcm".to_string()]),
+                BTreeSet::from(["c.dcm".to_string(), "d.dcm".to_string()]),
+                BTreeSet::from(["e.dcm".to_string()]),
+            ]
+        );
+        for &id in &series {
+            assert!(tree.nodes[id].children.iter().all(|&group| tree.nodes[group].text.len() == 4));
+        }
+
+        assert_eq!(
+            tag_texts_below(&tree, series[0], tags::STATION_NAME),
+            ["1010 StationName (LO)", "S1 [2] - a.dcm", "S22[3] - b.dcm"]
+        );
+        assert_eq!(
+            tag_texts_below(&tree, series[1], tags::STATION_NAME),
+            ["1010 StationName (LO, 1)", "T[1] - c.dcm", "T[1] - d.dcm"],
+            "field width and lengths are computed per series"
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_diffs_are_computed_per_series() {
+        let dicom_data = per_series_data();
+        let tree = dicom_data.tree_sorted_by_tag(1);
+
+        assert_eq!(
+            hierarchy_outline(&tree),
+            ["Study 1.1 · ID 1 (2 series)", "  Series 1 (2 files)", "  Series 2 (2 files)"],
+            "series without differing tags are omitted"
+        );
+        let study = tree.nodes[tree.root_id].children[0];
+        let series = tree.nodes[study].children.clone();
+        let tags_below = |id| {
+            let mut tags: Vec<Tag> = tree
+                .nodes
+                .iter()
+                .filter(|&(node_id, node)| node.source.is_some() && tree.ancestors_and_self(node_id).contains(&id))
+                .map(|(_, node)| node.source.as_ref().unwrap().tag)
+                .collect();
+            tags.sort();
+            tags.dedup();
+            tags
+        };
+        assert_eq!(tags_below(series[0]), [tags::STATION_NAME]);
+        assert_eq!(tags_below(series[1]), [tags::INSTANCE_NUMBER]);
+        assert!(
+            !tree
+                .nodes
+                .values()
+                .any(|node| node.source.as_ref().is_some_and(|s| s.tag == tags::MANUFACTURER)),
+            "values differing only between series are no diff"
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_uses_the_compact_hierarchy_of_the_study_order() {
+        let dicom_data = sample_study_data();
+        let by_study = dicom_data.tree_sorted_by_study(true);
+        let by_tag = dicom_data.tree_sorted_by_tag(0);
+        assert_eq!(hierarchy_outline(&by_tag), hierarchy_outline(&by_study));
+        assert_eq!(hierarchy_outline(&by_tag).len(), 6);
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_puts_files_without_uids_into_the_unknown_bucket() {
+        use tags::*;
+        let known = [(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "1.1"), (SERIES_INSTANCE_UID, "1.1.1")];
+        let dicom_data = dir_data_from(vec![
+            ("a.dcm", study_dataset(&known)),
+            ("b.dcm", study_dataset(&known)),
+            ("c.dcm", study_dataset(&[(STATION_NAME, "C")])),
+            ("d.dcm", study_dataset(&[(STATION_NAME, "D")])),
+        ]);
+
+        let tree = dicom_data.tree_sorted_by_tag(0);
+
+        assert_eq!(hierarchy_outline(&tree), hierarchy_outline(&dicom_data.tree_sorted_by_study(true)));
+        let top_level = &tree.nodes[tree.root_id].children;
+        assert_eq!(top_level.len(), 2);
+        assert_eq!(
+            tree.nodes[top_level[1]].text,
+            "Unknown study · Unknown series · Unknown patient (2 files)"
+        );
+        assert_eq!(
+            source_files_below(&tree, top_level[1]),
+            BTreeSet::from(["c.dcm".to_string(), "d.dcm".to_string()])
+        );
+        let tree = dicom_data.tree_sorted_by_tag(1);
+        assert_eq!(tree.nodes[tree.root_id].children.len(), 1);
+        assert_eq!(tag_texts_below(&tree, tree.root_id, STATION_NAME).len(), 3);
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_single_series_has_no_hierarchy_nodes() {
+        use tags::*;
+        let ids = [(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "1.1"), (SERIES_INSTANCE_UID, "1.1.1")];
+        let dicom_data = dir_data_from(vec![
+            ("a.dcm", study_dataset(&[&ids[..], &[(STATION_NAME, "A")]].concat())),
+            ("b.dcm", study_dataset(&[&ids[..], &[(STATION_NAME, "B")]].concat())),
+        ]);
+
+        for min_diff in [0, 1] {
+            let tree = dicom_data.tree_sorted_by_tag(min_diff);
+            assert!(hierarchy_outline(&tree).is_empty());
+            assert!(
+                root_child_texts(&tree).iter().all(|text| text.len() == 4),
+                "{:?}",
+                root_child_texts(&tree)
+            );
+        }
+        let tree = dicom_data.tree_sorted_by_tag(1);
+        assert_eq!(root_child_texts(&tree), ["0008"]);
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_without_any_differing_series_is_empty() {
+        use tags::*;
+        let dicom_data = dir_data_from(vec![
+            ("a.dcm", study_dataset(&[(PATIENT_ID, "1")])),
+            ("b.dcm", study_dataset(&[(PATIENT_ID, "2")])),
+        ]);
+        let tree = dicom_data.tree_sorted_by_tag(1);
+        assert!(tree.nodes[tree.root_id].children.is_empty());
     }
 
     #[test]
@@ -2075,12 +2338,12 @@ mod tests {
         let dicom_data = dicom_data_from(
             "dir",
             vec![
-                ("a", in_mem_dataset(vec![text_element("AB")])),
-                ("b", in_mem_dataset(vec![undefined_len])),
+                ("a", in_mem_dataset(vec![text_element("AB"), study_element(tags::PATIENT_ID, "1")])),
+                ("b", in_mem_dataset(vec![undefined_len, study_element(tags::PATIENT_ID, "1")])),
             ],
         );
         assert_eq!(
-            dicom_data.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(dicom_data.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(2))
         );
 
@@ -2104,7 +2367,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            same.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(same.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, None)
         );
         let differ = dicom_data_from(
@@ -2115,48 +2378,18 @@ mod tests {
             ],
         );
         assert_eq!(
-            differ.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(differ.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(4))
         );
     }
 
-    #[test]
-    fn test_recompute_stats_for_matches_full_computation_after_edits() {
-        let tag = dicom_dictionary_std::tags::PATIENT_NAME;
-        let mut dicom_data = dicom_data_from(
-            "dir",
-            vec![
-                ("a.dcm", in_mem_dataset(vec![text_element("Doe^John")])),
-                ("b.dcm", in_mem_dataset(vec![text_element("Doe^John")])),
-            ],
-        );
-        assert_eq!(dicom_data.num_values_and_max_length_by_tag[&tag], (1, None));
-
-        for (value, expected) in [("Smith^Jonathan", (2, Some(14))), ("Doe^John", (1, None))] {
-            let source = TagSource {
-                tag,
-                filename: "a.dcm".into(),
-            };
-            dicom_data
-                .dicom_obj_for_source_mut(&source)
-                .unwrap()
-                .put_element(text_element(value));
-            dicom_data.recompute_stats_for(tag);
-            assert_eq!(dicom_data.num_values_and_max_length_by_tag[&tag], expected);
-            assert_eq!(
-                dicom_data.num_values_and_max_length_by_tag,
-                num_distinct_values_and_max_length_by_tag(&dicom_data.datasets_by_filename)
-            );
-        }
-    }
-
     fn num_distinct_values(tag: Tag, elements: Vec<TagElement>) -> usize {
-        let datasets = elements
+        let datasets: BTreeMap<String, Dataset> = elements
             .into_iter()
             .enumerate()
             .map(|(i, elem)| (format!("{i}.dcm"), in_mem_dataset(vec![elem])))
             .collect();
-        num_distinct_values_and_max_length_by_tag(&datasets)[&tag].0
+        tag_stats(datasets.values())[&tag].0
     }
 
     #[test]

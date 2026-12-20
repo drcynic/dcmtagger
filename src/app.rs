@@ -594,16 +594,53 @@ impl<'a> App<'a> {
     }
 
     pub fn refresh_nodes_for(&mut self, source: &TagSource) {
-        if let SortOrder::Study { all_levels } = self.sort_order
-            && dicom::STUDY_LAYOUT_TAGS.contains(&source.tag)
-        {
-            let state = self.tree_state();
-            self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
-            self.restore_tree_state(&state, true);
-            return;
-        }
         let tag_sorted = matches!(self.sort_order, SortOrder::Tag | SortOrder::TagWithDiffs);
+        if dicom::STUDY_LAYOUT_TAGS.contains(&source.tag) {
+            if let SortOrder::Study { all_levels } = self.sort_order {
+                let state = self.tree_state();
+                self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
+                self.restore_tree_state(&state, true);
+                return;
+            }
+            if tag_sorted {
+                self.rebuild_tag_tree();
+                return;
+            }
+        }
         self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
+    }
+
+    /// Rebuilds the tag-sorted tree, keeping open nodes by index path and the selection by its source (else index path).
+    fn rebuild_tag_tree(&mut self) {
+        let min_diff = usize::from(self.sort_order == SortOrder::TagWithDiffs);
+        let tree = &self.tree_widget;
+        let open: Vec<_> = tree.open_nodes.iter().filter_map(|&id| tree.index_path(tree.root_id, id)).collect();
+        let selected_path = tree.index_path(tree.root_id, tree.selected_id);
+        let selected_source = tree
+            .nodes
+            .get(tree.selected_id)
+            .and_then(|node| node.source.as_ref())
+            .filter(|_| !tree.has_ancestor_with_source(tree.selected_id))
+            .map(|source| (source.tag, source.filename.clone()));
+
+        self.tree_widget = self.dicom_data.tree_sorted_by_tag(min_diff);
+        let tree = &mut self.tree_widget;
+        let root_id = tree.root_id;
+        let open_ids: Vec<_> = open.iter().filter_map(|path| tree.node_at_path(root_id, path)).collect();
+        tree.open_nodes.extend(open_ids);
+        let by_source = selected_source.and_then(|(tag, filename)| {
+            tree.nodes
+                .iter()
+                .find(|(id, node)| {
+                    node.source.as_ref().is_some_and(|s| s.tag == tag && s.filename == filename) && !tree.has_ancestor_with_source(*id)
+                })
+                .map(|(id, _)| id)
+        });
+        let selected = by_source.or_else(|| selected_path.and_then(|path| tree.node_at_path(root_id, &path)));
+        tree.selected_id = selected.unwrap_or(root_id);
+        if let Some(parent_id) = tree.nodes.get(tree.selected_id).and_then(|node| node.parent_id) {
+            tree.open(parent_id);
+        }
     }
 
     fn file_anchor(&self, node_id: tree_widget::Id) -> Option<FileAnchor> {
@@ -2461,6 +2498,7 @@ mod tests {
     #[test]
     fn tag_header_node_shows_the_image_of_its_first_file() {
         let mut app = image_app();
+        make_single_series(&mut app);
         app.sort_by_tag(0);
         let tree = &app.tree_widget;
         let header = tree
@@ -2870,8 +2908,8 @@ mod tests {
 
     #[test]
     fn undo_and_redo_after_sort_change_update_only_matching_nodes() {
-        let mut app = search_app();
-        edit_patient_name_in_filename_order(&mut app);
+        let mut app = single_series_search_app();
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
 
         app.sort_by_tag(0);
         let before_undo: Vec<String> = node_texts(&app.tree_widget).iter().map(|t| t.to_string()).collect();
@@ -2885,16 +2923,16 @@ mod tests {
         assert_eq!(
             changed,
             [
-                (&"0010 PatientName (PN)".to_string(), "0010 PatientName (PN, 6)"),
-                (&"Edited^Name[11] - test.dcm".to_string(), "Atlas [6] - test.dcm"),
-                (&"Atlas     [6] - test2.dcm".to_string(), "Atlas [6] - test2.dcm")
+                (&"0070 Manufacturer (LO)".to_string(), "0070 Manufacturer (LO, 4)"),
+                (&"Edited[6] - test.dcm".to_string(), "NNT [4] - test.dcm"),
+                (&"NNT   [4] - test2.dcm".to_string(), "NNT [4] - test2.dcm")
             ]
         );
 
         app.redo_cmd();
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(0)));
-        let node_id = patient_name_node(&app, "test.dcm");
-        assert!(app.tree_widget.nodes[node_id].text.starts_with("Edited^Name"));
+        let node_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
+        assert!(app.tree_widget.nodes[node_id].text.starts_with("Edited"));
 
         app.sort_by_tag(1);
         app.redo_cmd();
@@ -2903,8 +2941,7 @@ mod tests {
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(1)));
     }
 
-    fn patient_name_texts(tree: &tree_widget::TreeWidget) -> Vec<&str> {
-        let tag = dicom_dictionary_std::tags::PATIENT_NAME;
+    fn tag_texts(tree: &tree_widget::TreeWidget, tag: dicom_core::Tag) -> Vec<&str> {
         let element_ids: Vec<_> = tree
             .nodes
             .iter()
@@ -2921,35 +2958,38 @@ mod tests {
 
     #[test]
     fn edits_update_differing_values_filter_on_rebuild() {
-        let mut app = search_app();
+        fn manufacturer_texts(tree: &tree_widget::TreeWidget) -> Vec<&str> {
+            tag_texts(tree, tags::MANUFACTURER)
+        }
+        let mut app = single_series_search_app();
         app.sort_by_tag(1);
-        assert!(patient_name_texts(&app.tree_widget).is_empty());
+        assert!(manufacturer_texts(&app.tree_widget).is_empty());
 
         app.sort_by_filename();
-        edit_patient_name_in_filename_order(&mut app);
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
         app.sort_by_tag(1);
         assert_eq!(
-            patient_name_texts(&app.tree_widget),
-            ["0010 PatientName (PN)", "Edited^Name[11] - test.dcm", "Atlas     [6] - test2.dcm"]
+            manufacturer_texts(&app.tree_widget),
+            ["0070 Manufacturer (LO)", "Edited[6] - test.dcm", "NNT   [4] - test2.dcm"]
         );
 
         app.undo_cmd();
         assert_eq!(
-            patient_name_texts(&app.tree_widget),
-            patient_name_texts(&app.dicom_data.tree_sorted_by_tag(0)),
+            manufacturer_texts(&app.tree_widget),
+            manufacturer_texts(&app.dicom_data.tree_sorted_by_tag(0)),
             "nodes are kept until a rebuild, but their texts reflect the fresh statistics"
         );
         assert_eq!(
-            patient_name_texts(&app.tree_widget),
-            ["0010 PatientName (PN, 6)", "Atlas [6] - test.dcm", "Atlas [6] - test2.dcm"]
+            manufacturer_texts(&app.tree_widget),
+            ["0070 Manufacturer (LO, 4)", "NNT [4] - test.dcm", "NNT [4] - test2.dcm"]
         );
         app.sort_by_tag(1);
-        assert!(patient_name_texts(&app.tree_widget).is_empty());
+        assert!(manufacturer_texts(&app.tree_widget).is_empty());
 
         app.redo_cmd();
-        assert!(patient_name_texts(&app.tree_widget).is_empty(), "nodes are only added by a rebuild");
+        assert!(manufacturer_texts(&app.tree_widget).is_empty(), "nodes are only added by a rebuild");
         app.sort_by_tag(1);
-        assert_eq!(patient_name_texts(&app.tree_widget).len(), 3);
+        assert_eq!(manufacturer_texts(&app.tree_widget).len(), 3);
     }
 
     #[test]
@@ -3004,9 +3044,8 @@ mod tests {
         node.source.as_ref().map(|s| (s.tag, s.filename.to_string()))
     }
 
-    /// Both test files in one patient, study and series.
-    fn single_series_app() -> App<'static> {
-        let mut app = search_app();
+    /// Both test files in one patient, study and series (they differ in PatientID only).
+    fn make_single_series(app: &mut App) {
         let patient_id = app
             .dicom_data
             .dataset("test.dcm")
@@ -3016,7 +3055,17 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        set_element(&mut app, "test2.dcm", tags::PATIENT_ID, VR::LO, &patient_id);
+        set_element(app, "test2.dcm", tags::PATIENT_ID, VR::LO, &patient_id);
+    }
+
+    fn single_series_search_app() -> App<'static> {
+        let mut app = search_app();
+        make_single_series(&mut app);
+        app
+    }
+
+    fn single_series_app() -> App<'static> {
+        let mut app = single_series_search_app();
         press(&mut app, KeyCode::Char('4'));
         app
     }
@@ -3141,6 +3190,74 @@ mod tests {
         app.sort_by_filename();
         app.redo_cmd();
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
+    }
+
+    #[test]
+    fn series_and_tag_header_nodes_in_tag_order_show_the_image_of_their_series() {
+        let mut app = image_app();
+        app.sort_by_tag(0);
+        let root_id = app.tree_widget.root_id;
+        let series = app.tree_widget.nodes[root_id].children.clone();
+        assert_eq!(series.len(), 2);
+
+        for (series_id, file) in series.into_iter().zip(["test.dcm", "test2.dcm"]) {
+            let group = app.tree_widget.nodes[series_id].children[0];
+            let header = app.tree_widget.nodes[group].children[0];
+            for id in [series_id, group, header] {
+                app.invalidate_image();
+                select_and_update(&mut app, id);
+                assert_eq!(app.shown_image_file(), Some(file));
+            }
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_in_tag_order_with_several_series_match_a_fresh_build() {
+        let mut app = search_app();
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+        edit_element(&mut app, "test.dcm", tags::PATIENT_NAME, VR::PN, "Edited^Name");
+
+        for min_diff in [0, 1] {
+            app.sort_by_tag(min_diff);
+            for _ in 0..2 {
+                app.undo_cmd();
+                assert_eq!(
+                    node_texts(&app.tree_widget),
+                    node_texts(&app.dicom_data.tree_sorted_by_tag(min_diff))
+                );
+            }
+            for _ in 0..2 {
+                app.redo_cmd();
+                assert_eq!(
+                    node_texts(&app.tree_widget),
+                    node_texts(&app.dicom_data.tree_sorted_by_tag(min_diff))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_tag_change_in_tag_order_regroups_and_keeps_the_selection() {
+        let mut app = single_series_search_app();
+        app.sort_by_filename();
+        edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
+        app.sort_by_tag(0);
+        let root_id = app.tree_widget.root_id;
+        assert_eq!(app.tree_widget.nodes[root_id].children.len(), 1, "study node with two series");
+        let selected = element_node(&app, "test2.dcm", tags::MANUFACTURER);
+        app.tree_widget.selected_id = selected;
+
+        app.undo_cmd();
+
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(0)));
+        let root_id = app.tree_widget.root_id;
+        assert!(
+            app.tree_widget.nodes[root_id].children.len() > 1,
+            "single series without hierarchy nodes"
+        );
+        assert_eq!(selected_source(&app), Some((tags::MANUFACTURER, "test2.dcm".to_string())));
+        let parent = app.tree_widget.nodes[app.tree_widget.selected_id].parent_id.unwrap();
+        assert!(app.tree_widget.is_open(&parent));
     }
 
     #[test]

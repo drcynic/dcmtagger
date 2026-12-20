@@ -26,10 +26,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
       without TLS / mutual TLS; larger task, needs a plan
 - [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan
-- [ ] Tag sort orders 2/3: group by patient/study/series (compact hierarchy like order 4), per-series stats/diffs, single series unchanged (approved 2026-12-20) (in progress: dcmtagger-tag-sort-per-series)
 
 ## Done
 
+- [x] Tag sort orders 2/3: group by patient/study/series (compact hierarchy like order 4), per-series stats/diffs, single series unchanged (approved 2026-12-20)
 - [x] Load directories recursively (e.g. a whole data folder with ~11k files / 7 GB) and show subdirectories in sort order 1; needs a plan (memory: lazy pixel data)
 - [x] Additional sort order by study/series, not only file-based
 - [x] VOI LUT: some writers declare 16-bit entries but use only 12 bits (too dark per standard); optional max-entry heuristic like other viewers (approved 2026-12-20)

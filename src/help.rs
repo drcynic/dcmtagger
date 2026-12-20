@@ -177,8 +177,8 @@ const fn raw_help_text() -> &'static str {
     r#"Global:
   Q                    - Quit (press twice to discard unsaved changes)
   1                    - Sort tree by directory and filename
-  2                    - Sort tree by tags
-  3                    - Sort tree by tags, only showing tags with different values
+  2                    - Sort tree by tags per series
+  3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
   i                    - Edit selected tag (sort orders 1 and 4 only, no binary VRs, sequences or their items)
   w                    - Save modified files

@@ -70,11 +70,11 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
 - `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image`.
-- `SortOrder`: `Filename` (key `1`) | `Tag` (`2`) | `TagWithDiffs` (`3`, only tags with differing values) |
+- `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`).
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`
-  (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `num_values_and_max_length_by_tag`
-  (distinct values / max length per tag), `skipped_files` (with reason).
+  (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `skipped_files` (with reason).
+  Tag statistics (distinct values / max length per tag) are not stored; they are computed per series while building the tag order.
 - File key: the path relative to `root_path` with `/` separators (`lung-ct/IM0001`; the bare file name for a flat directory or a single-file
   input). Used by `datasets_by_filename`, `TagSource.filename`, `TagEditCmd.filename`, `ImageKey.file` and `modified_files`; the file path is
   `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
@@ -99,8 +99,10 @@ src/
    are preformatted strings). Filename order: directory tree (directories first, then files, each sorted by
    name; dir text `name/ (N files)` with N counted recursively; chains of directories with exactly one subdirectory and no files merged into
    one node like `a/b/c/ (200 files)`; directories start closed) → file (base name) → group (`{:04x}`) → elements, sequences recursively as
-   child nodes; flat directories have the files directly below the root, a single file is the root itself. Tag order: group → tag
-   header → one element node per file labeled with its key (falls back to filename order for a single single-frame file). Study order: patient (PatientID, else
+   child nodes; flat directories have the files directly below the root, a single file is the root itself. Tag order: the series hierarchy of
+   the compact study order (always compact), below each series group → tag header → one element node per file of the series labeled with its
+   key, files by key; distinct values / field width and the diffs filter of order 3 are computed per series, series without differing tags are
+   omitted in order 3. A single series (whole data set) has no hierarchy nodes; falls back to filename order for a single single-frame file. Study order: patient (PatientID, else
    PatientName) → study (StudyInstanceUID) → series (SeriesInstanceUID) → file subtree exactly as in filename order; missing values go to
    "Unknown …" buckets sorted last; files by InstanceNumber. Compact layout merges a patient with one study into the study node and a study with
    one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
@@ -109,9 +111,10 @@ src/
 3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
 4. `State::Updated(elem)` → `TagEditCmd { filename, old_element, new_element }` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
-   `TagEditCmd::apply` writes the element (`put_element`), calls `DicomData::recompute_stats_for(tag)` and `App::refresh_nodes_for(source)`
-   (updates node texts in place, also in tag order; in study order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping
-   selection and open nodes), marks the file as modified; the image is reloaded.
+   `TagEditCmd::apply` writes the element (`put_element`), calls `App::refresh_nodes_for(source)`
+   (updates node texts in place, in tag order the tag header and its element nodes from the statistics of their series; in study order a change
+   of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes; in tag order it rebuilds the tree, keeping open
+   nodes by index path and the selection by its source), marks the file as modified; the image is reloaded.
 5. `w` saves all modified files via `DicomData::save_file(key)`: canonicalizes the path (writes through symlinks), refuses with
    "changed on disk since loading" if mtime or size differ from `file_stamps`, builds the file with `full_dataset` (header from memory,
    PixelData and following elements from disk), writes `.<name>.dcmtagger-tmp` next to it, copies the permissions and renames it over the
