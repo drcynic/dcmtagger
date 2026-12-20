@@ -17,6 +17,9 @@ fn file(series: &str, extra: Vec<TagElement>) -> FileDicomObject<InMemDicomObjec
         element(tags::PATIENT_ID, VR::LO, "P1"),
         element(tags::STUDY_INSTANCE_UID, VR::UI, "1.1"),
         element(tags::SERIES_INSTANCE_UID, VR::UI, series),
+        dicom_core::DataElement::new(tags::ROWS, VR::US, dicom_core::PrimitiveValue::from(1u16)),
+        dicom_core::DataElement::new(tags::COLUMNS, VR::US, dicom_core::PrimitiveValue::from(1u16)),
+        dicom_core::DataElement::new(tags::BITS_ALLOCATED, VR::US, dicom_core::PrimitiveValue::from(8u16)),
     ];
     elements.extend(extra);
     DicomData::test_dataset(elements)
@@ -51,7 +54,21 @@ fn parent(app: &App, id: tree_widget::Id) -> tree_widget::Id {
 }
 
 fn image_of(app: &App, id: tree_widget::Id) -> Option<(String, u32)> {
-    app.node_image(id).map(|key| (key.file, key.frame))
+    match app.node_preview(id)? {
+        Preview::Single(key) => Some((key.file, key.frame)),
+        Preview::Grid(_) => panic!("grid instead of one image"),
+    }
+}
+
+fn grid_of(app: &App, id: tree_widget::Id) -> Vec<Option<(String, u32)>> {
+    match app.node_preview(id) {
+        Some(Preview::Grid(grid)) => grid
+            .series
+            .iter()
+            .map(|series| series.image.clone().map(|key| (key.file, key.frame)))
+            .collect(),
+        other => panic!("no grid: {other:?}"),
+    }
 }
 
 fn shown(file: &str, frame: u32) -> Option<(String, u32)> {
@@ -73,7 +90,11 @@ fn series_node_shows_the_middle_file_by_instance_number() {
     let study = parent(&app, series);
 
     assert_eq!(image_of(&app, series), shown("e.dcm", 0));
-    assert_eq!(image_of(&app, study), shown("e.dcm", 0), "middle file of the first series");
+    assert_eq!(
+        grid_of(&app, study),
+        [shown("e.dcm", 0), shown("z.dcm", 0)],
+        "middle file of each series"
+    );
     assert_eq!(image_of(&app, file_node(&app, "a.dcm")), shown("a.dcm", 0));
     assert_eq!(image_of(&app, app.tree_widget.root_id), None);
 }
@@ -120,7 +141,7 @@ fn without_instance_number_and_position_in_every_file_the_tree_order_is_used() {
 }
 
 #[test]
-fn directory_with_several_series_shows_the_middle_of_the_first_series_below_it() {
+fn directory_with_several_series_shows_the_middle_of_each_series_below_it() {
     let app = app(vec![
         ("x/a1.dcm", file("1.1.1", instance("1"))),
         ("x/a2.dcm", file("1.1.1", instance("2"))),
@@ -133,7 +154,11 @@ fn directory_with_several_series_shows_the_middle_of_the_first_series_below_it()
     let x = parent(&app, file_node(&app, "x/a1.dcm"));
     let sub = parent(&app, file_node(&app, "x/sub/a3.dcm"));
 
-    assert_eq!(image_of(&app, x), shown("x/a2.dcm", 0), "a1..a3 below x, a4 is not");
+    assert_eq!(
+        grid_of(&app, x),
+        [shown("x/a2.dcm", 0), shown("x/b2.dcm", 0)],
+        "a1..a3 below x, a4 is not"
+    );
     assert_eq!(image_of(&app, sub), shown("x/sub/a3.dcm", 0));
 }
 

@@ -16,8 +16,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
-- [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each); (in progress: dcmtagger-thumb-grid)
-      needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
 - [ ] Merge `i` and `m` into `i`: on an element the edit popup gets a scope choice (this file / series / study / subtree;
       wider scopes switch to the multi-edit form keeping the typed value); on nodes representing several files or tags `i`
       opens the multi-edit; `m` removed (user tests before pushing) (in progress: dcmtagger-merge-edit-keys)
@@ -25,6 +23,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
+      needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
 - [x] Overview of all current modifications: a popup/mode listing per file the changed, added and removed elements
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
 - [x] Overlays: only `o` toggles them (browse and image mode), drop `O`

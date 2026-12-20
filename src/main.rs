@@ -25,6 +25,7 @@ mod tag_edit;
 mod tag_keywords;
 mod tag_search;
 mod theme;
+mod thumbnails;
 mod tree_widget;
 mod uid;
 

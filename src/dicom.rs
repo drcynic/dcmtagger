@@ -696,6 +696,40 @@ impl DicomData {
             .collect()
     }
 
+    /// `files` grouped into series as by `tree_sorted_by_study` (patient, study and series bucket), each group in the
+    /// given order; studies in order of first appearance, series within a study by SeriesNumber, then first appearance.
+    pub fn series_summaries<'f>(&self, files: &[&'f str]) -> Vec<SeriesSummary<'f>> {
+        let mut index: HashMap<(usize, Option<String>), usize> = HashMap::new();
+        let mut studies: HashMap<(Option<PatientKey>, Option<String>), usize> = HashMap::new();
+        let mut patients: HashMap<Option<PatientKey>, usize> = HashMap::new();
+        let mut summaries: Vec<SeriesSummary<'f>> = Vec::new();
+        for &file in files {
+            let Some(dataset) = self.dataset(file) else { continue };
+            let patient = patient_key(dataset);
+            let study = trimmed_string(dataset, tags::STUDY_INSTANCE_UID);
+            let series = trimmed_string(dataset, tags::SERIES_INSTANCE_UID);
+            let patient_count = patients.len();
+            let patient_index = *patients.entry(patient.clone()).or_insert(patient_count);
+            let study_count = studies.len();
+            let study_index = *studies.entry((patient, study)).or_insert(study_count);
+            let next = summaries.len();
+            let slot = *index.entry((study_index, series)).or_insert(next);
+            if slot == next {
+                summaries.push(SeriesSummary {
+                    files: Vec::new(),
+                    number: int_value(dataset, tags::SERIES_NUMBER),
+                    modality: label_value(dataset, tags::MODALITY),
+                    description: label_value(dataset, tags::SERIES_DESCRIPTION),
+                    patient: patient_index,
+                    study: study_index,
+                });
+            }
+            summaries[slot].files.push(file);
+        }
+        summaries.sort_by_key(|summary| (summary.study, summary.number.is_none(), summary.number));
+        summaries
+    }
+
     /// The file in the middle of `files` (upper middle for even counts), ordered by InstanceNumber if all files have
     /// one, else by slice position if all have one, else as given.
     pub fn middle_file<'f>(&self, files: &[&'f str]) -> Option<&'f str> {
@@ -959,6 +993,18 @@ pub fn patient_key(dataset: &InMemDicomObject) -> Option<PatientKey> {
     trimmed_string(dataset, tags::PATIENT_ID)
         .map(PatientKey::Id)
         .or_else(|| trimmed_string(dataset, tags::PATIENT_NAME).map(PatientKey::Name))
+}
+
+/// The files of one series among some files, with the series attributes of its first file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesSummary<'f> {
+    pub files: Vec<&'f str>,
+    pub number: Option<i64>,
+    pub modality: Option<String>,
+    pub description: Option<String>,
+    /// Index of the patient and the study in order of first appearance.
+    pub patient: usize,
+    pub study: usize,
 }
 
 struct PatientGroup<'a> {
@@ -1634,6 +1680,37 @@ mod tests {
     use dicom_core::{DataElement, PrimitiveValue, VR};
     use std::collections::BTreeSet;
     use std::io::Write;
+
+    #[test]
+    fn series_summaries_group_by_series_and_sort_by_series_number_per_study() {
+        let file = |study: &str, series: &str, number: Option<&str>| {
+            let mut elements = vec![
+                DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("P")),
+                DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(study)),
+                DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(series)),
+                DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("CT")),
+            ];
+            elements.extend(number.map(|number| DataElement::new(tags::SERIES_NUMBER, VR::IS, PrimitiveValue::from(number))));
+            DicomData::test_dataset(elements)
+        };
+        let data = DicomData::from_datasets(
+            true,
+            vec![
+                ("a", file("1", "1.9", Some("9"))),
+                ("b", file("1", "1.2", Some("2"))),
+                ("c", file("2", "2.1", Some("1"))),
+                ("d", file("1", "1.9", Some("9"))),
+                ("e", file("1", "1.x", None)),
+            ],
+        );
+        let summaries = data.series_summaries(&["a", "b", "c", "d", "e", "missing"]);
+        let files: Vec<&[&str]> = summaries.iter().map(|summary| summary.files.as_slice()).collect();
+
+        assert_eq!(files, [&["b"][..], &["a", "d"], &["e"], &["c"]]);
+        assert_eq!(summaries.iter().map(|summary| summary.study).collect::<Vec<_>>(), [0, 0, 0, 1]);
+        assert_eq!(summaries[0].number, Some(2));
+        assert_eq!(summaries[0].modality.as_deref(), Some("CT"));
+    }
     use std::path::Path;
 
     fn sequence_of(items: Vec<InMemDicomObject>) -> TagElement {

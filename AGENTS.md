@@ -72,6 +72,7 @@ src/
 ├── app_middle_image_tests.rs Tests of the image chosen for nodes above the files (child module of app)
 ├── app_highlight_tests.rs Tests of the highlighting of modified nodes (child module of app)
 ├── app_modifications_tests.rs Tests of the modifications view integration (`D`, jumps; child module of app)
+├── app_grid_tests.rs Tests of the series thumbnail grid (child module of app)
 ├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
 ├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
 ├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
@@ -97,7 +98,8 @@ src/
 ├── receiver_form.rs Add/edit receiver form (ratatui-textarea fields, TLS mode, validation) inside the send popup
 ├── dimse.rs         C-STORE/C-ECHO over dicom-ul, plain or TLS (no UI); in-process test SCP and rcgen test certs under #[cfg(test)]
 ├── send_popup.rs    Send popup (receiver, scope, progress/results), SendJob/EchoJob background threads, SendState
-├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache and Kitty graphics protocol output
+├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache, Kitty graphics protocol output, grid layout
+├── thumbnails.rs    Series thumbnails: LRU cache, background worker (queue replaced per request), uploaded thumbnail ids
 └── pixel_codec.rs   Decompression of encapsulated pixel data: frame → fragment mapping, RLE (own decoder), JPEG (jpeg-decoder)
 ```
 
@@ -137,7 +139,8 @@ src/
 - Image state in `App`: `show_image` (on by default), `shown_image`/`current_frame: Option<ImageKey { file, frame }>`, `shown_image_frames`,
   `image_dataset: Option<ImageDataset { file, dataset, frames: FrameCache }>` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
   `image_status` (error text shown in the panel), `hide_overlays`, `user_window` with its
-  `WindowScope` (series or file), `image_view: ImageView` (zoom/pan), `playback: Option<Playback>` and `cine_rate: CineRate`.
+  `WindowScope` (series or file), `image_view: ImageView` (zoom/pan), `playback: Option<Playback>` and `cine_rate: CineRate`;
+  for the thumbnail grid `grid: GridView` (cursor, debounce start, last `GridLayout`) and `thumbs: Thumbnails` (cache, worker, uploads).
 
 ### Data Flow
 
@@ -287,12 +290,32 @@ src/
   shown and keeps it in `image_dataset` for frame steps and cine; read errors are shown in the image panel. After an edit, undo or redo of
   that file `App::refresh_image_dataset` merges the edited header with the cached pixel data (no disk read) and clears the frame cache.
 - Pixel access goes through `PixelSource { dataset, transfer_syntax, cache }` (`PixelSource::file`; tests use `PixelSource::native`).
-- Every node that belongs to a file shows frame 0 of that file's image; the root shows none. `I` toggles the panel. A node above the
-  files (directory, patient/study/series, tag header) shows the middle file (upper middle for even counts) of the first series below it
-  (series of the first file below in tree order, `DicomData::same_series_keys`, restricted to the file nodes below the node; in tag order
-  hierarchy nodes hold whole series), ordered by InstanceNumber if all files have one, else slice position, else tree order
-  (`DicomData::middle_file`); a single file below shows its middle frame. `App::node_image` chooses it, `App::selected_image` caches
-  the result of the selected node keyed by `TreeWidget::serial`, node id and prebuild generation.
+- Every node that belongs to a file shows frame 0 of that file's image; the root shows none. `I` toggles the panel. For a node above
+  the files (directory, patient/study/series, tag header) `App::node_preview` groups the files below it in tree order
+  (`files_in_order_below`) into series (`DicomData::series_summaries`: patient/study/series bucket as in study order, per study by
+  SeriesNumber; in tag order each group is widened to its whole series via `same_series_keys`). One series → `Preview::Single` with the
+  middle file (upper middle for even counts) ordered by InstanceNumber if all files have one, else slice position, else tree order
+  (`DicomData::middle_file`), or the middle frame of a single file (`series_image`). Several series → `Preview::Grid(GridTarget)` with
+  one `GridSeries` per series (middle image, `None` without Rows/Columns/BitsAllocated in the header, label
+  `#SeriesNumber Modality Description · n img`, files). `App::selected_preview` caches the preview of the selected node keyed by
+  `TreeWidget::serial`, node id and prebuild generation; `selected_image` / `selected_grid` / `shown_grid` read it.
+- Thumbnail grid: while a grid is selected `update_image` leaves the main image alone (its placement is hidden, not deleted, so
+  returning needs no reload) and calls `update_grid`: a new grid (tree serial + node) resets the cursor and starts the 150 ms debounce
+  (`GridView::debounce`, zero in tests); afterwards the missing thumbnails (current page first) are requested from
+  `Thumbnails` (skipped if already requested in the same epoch). `ThumbnailWorker` (2 threads, started lazily; `synchronous()` in tests)
+  replaces its queue per request, works on a `DicomData` snapshot (re-cloned only for a new prebuild generation) and per job reads the
+  file (`full_dataset`, files above 256 MiB fail with a placeholder text), decodes with the dataset window and the current overlay
+  setting and downscales to at most 256 px (`kitty_image::thumbnail`). `App::run` polls `thumbs.receive()`; results of an older
+  `epoch` are dropped. `ThumbnailCache` keeps results (also errors) with LRU eviction beyond 64 MiB. `refresh_after_batch` invalidates
+  the thumbnails of the changed files, the overlay toggle all of them (both bump the epoch and delete the uploads).
+  `kitty_image::grid_layout` picks the column count giving the largest thumbnails (cells at least 8 x 4 incl. a label row and a column
+  gap, at most 128 cells); if the series do not fit, a page holds one cell less and the last cell shows "+N more". `render_grid` draws
+  labels and placeholders ("…" pending, "no image", error text), `place_grid` uploads each thumbnail once (`UploadedThumbs`: ids from
+  1000, placement id 1, at most 128 uploaded, LRU entries not used in the current draw are deleted with `a=d,d=I`) and places the page in
+  one write; placements not drawn again are hidden (`a=d,d=i`). The thumbnails are deleted on exit. Image mode on a grid: `h/j/k/l` and
+  arrows move the cursor (label highlighted), PageUp/PageDown change the page, `Enter` selects the series node (`series_node`: the
+  highest node below the grid node holding only that series, else the file node of its middle image) and image mode continues on it;
+  other image keys show a hint.
 - Transfer syntaxes: native, Encapsulated Uncompressed, RLE Lossless, JPEG Baseline/Extended (8-bit only)/Lossless/Lossless SV1. Others
   report "Image not supported: <name> (<uid>)". `pixel_codec` maps frames to fragments (Extended Offset Table → Basic Offset Table → 1:1 →
   single frame → JPEG SOI split) and returns interleaved full-resolution samples, so 4:2:2 expansion and planar reordering only apply to
@@ -314,8 +337,9 @@ src/
   least 16 KiB raw. Zoom/pan only re-send the placement with a source rectangle (`compute_placement`), no re-upload; W/L changes re-window
   the cached `DecodedImage` and re-upload. Cell ratio and cell pixel size from `window_size()`.
 - The image is reloaded only when file or frame changes (`image_action`), after edits/undo/redo and sort changes.
-- The placement is hidden while the help overlay, edit popup, multi-edit, send or anonymize popup is open, and restored without re-upload.
-- Image mode (`Tab`, only when an image is shown): pan, zoom, W/L, frames, cine; keys see `README.md` / `help.rs`. A user-adjusted window
+- The placement (and the thumbnail placements) is hidden while `App::image_covered_by_overlay` (help overlay, edit popup, multi-edit, modifications overview,
+  send or anonymize popup), and restored without re-upload. New popup modes only need to be added there.
+- Image mode (`Tab`, only when an image or a grid is shown): pan, zoom, W/L, frames, cine; keys see `README.md` / `help.rs`. A user-adjusted window
   is kept for the same series (or the same file without SeriesInstanceUID) and across frames.
 - Multi-frame: `,`/`.` step frames (also in browse mode), "Frame n/N" in the panel title.
 - Cine: `Space` plays/stops (image mode, multi-frame only), `,`/`.` change the rate (1–60 fps, default 10). `App::run` calls

@@ -22,6 +22,13 @@ const UPLOAD_CHUNK_RAW: usize = UPLOAD_CHUNK_SIZE / 4 * 3;
 /// Smaller images are sent uncompressed, compressing them does not pay off.
 pub const MIN_COMPRESSED_UPLOAD_BYTES: usize = 16 * 1024;
 
+/// A frame of a loaded file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub file: String,
+    pub frame: u32,
+}
+
 /// How image data is sent to the terminal; `auto` currently means `zlib`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ImageTransport {
@@ -59,12 +66,27 @@ pub struct UploadBuffers {
 
 /// An uploaded image; `width`/`height` are the logical (source pixel) size that zoom, pan and placements refer to,
 /// the uploaded size is smaller for frames downscaled during playback.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct KittyImage {
     width: u32,
     height: u32,
     uploaded_width: u32,
     uploaded_height: u32,
+    image_id: u32,
+    placement_id: u32,
+}
+
+impl Default for KittyImage {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            uploaded_width: 0,
+            uploaded_height: 0,
+            image_id: IMAGE_ID,
+            placement_id: PLACEMENT_ID,
+        }
+    }
 }
 
 impl KittyImage {
@@ -74,7 +96,20 @@ impl KittyImage {
             height,
             uploaded_width: uploaded.width,
             uploaded_height: uploaded.height,
+            ..Self::default()
         }
+    }
+
+    pub fn with_ids(self, image_id: u32, placement_id: u32) -> Self {
+        Self {
+            image_id,
+            placement_id,
+            ..self
+        }
+    }
+
+    pub fn image_id(&self) -> u32 {
+        self.image_id
     }
 
     /// Transmits `rgb` with a single write; the Kitty graphics protocol limits each escape code's payload to 4096
@@ -105,8 +140,8 @@ impl KittyImage {
             if index == 0 {
                 write!(
                     stream,
-                    "\x1b_Ga=t,{format},s={},v={},i={IMAGE_ID},q=2,m={more};",
-                    rgb.width, rgb.height
+                    "\x1b_Ga=t,{format},s={},v={},i={},q=2,m={more};",
+                    rgb.width, rgb.height, self.image_id
                 )?;
             } else {
                 write!(stream, "\x1b_Gq=2,m={more};")?;
@@ -157,20 +192,20 @@ impl KittyImage {
         execute!(out, MoveTo(area.x + p.col, area.y + p.row))?;
         write!(
             out,
-            "\x1b_Ga=p,i={IMAGE_ID},p={PLACEMENT_ID},x={},y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
-            p.x, p.y, p.w, p.h, p.c, p.r,
+            "\x1b_Ga=p,i={},p={},x={},y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
+            self.image_id, self.placement_id, p.x, p.y, p.w, p.h, p.c, p.r,
         )?;
 
         out.flush()
     }
 
     pub fn hide(&self, out: &mut impl Write) -> io::Result<()> {
-        write!(out, "\x1b_Ga=d,d=i,i={},p={}\x1b\\", IMAGE_ID, PLACEMENT_ID,)?;
+        write!(out, "\x1b_Ga=d,d=i,i={},p={}\x1b\\", self.image_id, self.placement_id)?;
         out.flush()
     }
 
     pub fn delete(&self, out: &mut impl Write) -> io::Result<()> {
-        write!(out, "\x1b_Ga=d,d=I,i={}\x1b\\", IMAGE_ID)?;
+        write!(out, "\x1b_Ga=d,d=I,i={}\x1b\\", self.image_id)?;
 
         out.flush()
     }
@@ -337,6 +372,98 @@ pub fn compute_placement(img_w: u32, img_h: u32, area_cols: u16, area_rows: u16,
         r,
         pan_x,
         pan_y,
+    })
+}
+
+/// Smallest grid cell: 8 columns and 3 image rows plus the label row.
+pub const MIN_GRID_CELL: (u16, u16) = (8, 4);
+
+/// One cell of a thumbnail grid: the thumbnail is placed into `image`, its label goes into the row `label` below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridCell {
+    pub image: Rect,
+    pub label: Rect,
+}
+
+/// Cells of one grid page; if `cells` has one cell more than `per_page`, that last cell is the "+N more" cell.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GridLayout {
+    pub cells: Vec<GridCell>,
+    pub per_page: usize,
+    pub columns: usize,
+}
+
+impl GridLayout {
+    pub fn pages(&self, count: usize) -> usize {
+        if self.per_page == 0 {
+            0
+        } else {
+            count.div_ceil(self.per_page).max(1)
+        }
+    }
+}
+
+/// Lays out `count` thumbnails in `area`, choosing the column count that gives the largest thumbnails (in pixel units,
+/// using `cell_ratio`); ties prefer fewer empty cells. If they do not fit at the minimum cell size (or exceed
+/// `max_cells`), the page holds as many cells as fit and its last cell is the "+N more" cell.
+pub fn grid_layout(count: usize, area: Rect, cell_ratio: f64, max_cells: usize) -> GridLayout {
+    let cell_ratio = if cell_ratio.is_finite() && cell_ratio > 0.0 {
+        cell_ratio
+    } else {
+        DEFAULT_CELL_WIDTH_OVER_HEIGHT
+    };
+    let (min_w, min_h) = MIN_GRID_CELL;
+    let capacity = (usize::from(area.width / min_w) * usize::from(area.height / min_h)).min(max_cells);
+    if count == 0 || capacity == 0 {
+        return GridLayout::default();
+    }
+    let (cells, per_page) = if count <= capacity {
+        (count, count)
+    } else {
+        (capacity, (capacity - 1).max(1))
+    };
+    let mut best: Option<(f64, usize, usize)> = None;
+    for columns in 1..=cells {
+        let rows = cells.div_ceil(columns);
+        let (cell_w, cell_h) = (usize::from(area.width) / columns, usize::from(area.height) / rows);
+        if cell_w < usize::from(min_w) || cell_h < usize::from(min_h) {
+            continue;
+        }
+        let score = ((cell_w - 1) as f64 * cell_ratio).min((cell_h - 1) as f64);
+        let empty = columns * rows - cells;
+        let better = best.is_none_or(|(best_score, best_empty, _)| {
+            score > best_score + 1e-9 || ((score - best_score).abs() <= 1e-9 && empty < best_empty)
+        });
+        if better {
+            best = Some((score, empty, columns));
+        }
+    }
+    let Some((_, _, columns)) = best else {
+        return GridLayout::default();
+    };
+    let rows = cells.div_ceil(columns);
+    let (cell_w, cell_h) = (area.width / columns as u16, area.height / rows as u16);
+    let left = area.x + (area.width - cell_w * columns as u16) / 2;
+    let cells = (0..cells)
+        .map(|index| {
+            let (x, y) = (left + (index % columns) as u16 * cell_w, area.y + (index / columns) as u16 * cell_h);
+            GridCell {
+                image: Rect::new(x, y, cell_w - 1, cell_h - 1),
+                label: Rect::new(x, y + cell_h - 1, cell_w - 1, 1),
+            }
+        })
+        .collect();
+    GridLayout { cells, per_page, columns }
+}
+
+/// Frame `frame` of `source` with its default window, downscaled to at most `max_px` on the long side.
+pub fn thumbnail(source: PixelSource, frame: u32, max_px: u32, overlays: bool) -> Result<RgbImage, String> {
+    let rgb = DecodedImage::from_dataset_frame(source, frame)?.to_rgb_with(overlays);
+    let (width, height) = fit_size(rgb.width, rgb.height, f64::from(max_px), f64::from(max_px));
+    Ok(if (width, height) == (rgb.width, rgb.height) {
+        rgb
+    } else {
+        downscale_rgb(&rgb, width, height)
     })
 }
 
@@ -3884,6 +4011,98 @@ mod tests {
     fn jpeg_extended_12_bit_is_not_supported() {
         let file = compressed_test_file("jpeg-extended-12bit.dcm");
         assert_eq!(decode_file(&file, 0), Err("Image not supported: 12-bit JPEG Extended".to_string()));
+    }
+
+    fn area(width: u16, height: u16) -> Rect {
+        Rect::new(10, 5, width, height)
+    }
+
+    fn grid_shape(layout: &GridLayout) -> (usize, usize) {
+        let rows = layout.cells.len().div_ceil(layout.columns.max(1));
+        (layout.columns, rows)
+    }
+
+    #[test]
+    fn grid_layout_maximizes_the_thumbnail_size() {
+        let one = grid_layout(1, area(80, 40), 0.5, 128);
+        assert_eq!(
+            one.cells,
+            [GridCell {
+                image: Rect::new(10, 5, 79, 39),
+                label: Rect::new(10, 44, 79, 1)
+            }]
+        );
+        assert_eq!(one.per_page, 1);
+
+        assert_eq!(grid_shape(&grid_layout(2, area(80, 20), 0.5, 128)), (2, 1), "wide panel");
+        assert_eq!(grid_shape(&grid_layout(2, area(30, 60), 0.5, 128)), (1, 2), "tall panel");
+        assert_eq!(grid_shape(&grid_layout(3, area(90, 30), 0.5, 128)), (3, 1));
+        let seven = grid_layout(7, area(80, 40), 0.5, 128);
+        assert_eq!(grid_shape(&seven), (3, 3));
+        assert_eq!((seven.cells.len(), seven.per_page), (7, 7));
+        assert_eq!(seven.pages(7), 1);
+    }
+
+    #[test]
+    fn grid_layout_reserves_a_label_row_and_a_column_gap() {
+        let layout = grid_layout(4, area(40, 20), 0.5, 128);
+        for cell in &layout.cells {
+            assert_eq!(cell.label.y, cell.image.bottom());
+            assert_eq!(
+                (cell.label.x, cell.label.width, cell.label.height),
+                (cell.image.x, cell.image.width, 1)
+            );
+        }
+        let (first, second) = (layout.cells[0], layout.cells[1]);
+        assert_eq!(second.image.x, first.image.right() + 1);
+    }
+
+    #[test]
+    fn grid_layout_pages_series_that_do_not_fit() {
+        let layout = grid_layout(40, area(40, 20), 0.5, 128);
+        assert_eq!(layout.cells.len(), 25, "5 x 5 cells of at least 8 x 4");
+        assert_eq!(layout.per_page, 24, "the last cell is the +N more cell");
+        assert_eq!(layout.pages(40), 2);
+        assert!(layout.cells.iter().all(|cell| cell.image.width >= 7 && cell.image.height >= 3));
+
+        let capped = grid_layout(300, area(400, 200), 0.5, 128);
+        assert_eq!((capped.cells.len(), capped.per_page), (128, 127));
+    }
+
+    #[test]
+    fn grid_layout_is_empty_for_tiny_panels_and_uses_the_fallback_ratio() {
+        assert_eq!(grid_layout(3, area(7, 40), 0.5, 128), GridLayout::default());
+        assert_eq!(grid_layout(3, area(40, 3), 0.5, 128), GridLayout::default());
+        assert_eq!(grid_layout(0, area(40, 40), 0.5, 128), GridLayout::default());
+        let tiny = grid_layout(3, area(8, 4), 0.5, 128);
+        assert_eq!((tiny.cells.len(), tiny.per_page), (1, 1));
+        assert_eq!(
+            grid_layout(2, area(80, 20), f64::NAN, 128),
+            grid_layout(2, area(80, 20), DEFAULT_CELL_WIDTH_OVER_HEIGHT, 128)
+        );
+    }
+
+    #[test]
+    fn thumbnail_is_downscaled_to_the_maximum_size_keeping_the_aspect() {
+        let pixels: Vec<u16> = (0..512u32 * 256).map(|i| (i % 512) as u16).collect();
+        let mut obj = with_native_pixels(&image_dataset(256, 512, 16, "MONOCHROME2", 1), &pixels);
+        put_us(&mut obj, tags::BITS_STORED, 16);
+        put_us(&mut obj, tags::HIGH_BIT, 15);
+        let thumb = thumbnail(PixelSource::native(&obj), 0, 256, true).unwrap();
+        assert_eq!((thumb.width, thumb.height), (256, 128));
+        assert_eq!(thumb.rgb.len(), 256 * 128 * 3);
+
+        let small = rgb_dataset(1, 2, 0, &[255, 0, 10, 1, 2, 3]);
+        let thumb = thumbnail(PixelSource::native(&small), 0, 256, true).unwrap();
+        assert_eq!((thumb.width, thumb.height, thumb.rgb), (2, 1, vec![255, 0, 10, 1, 2, 3]));
+    }
+
+    #[test]
+    fn thumbnail_of_an_unsupported_image_is_an_error() {
+        let obj = image_dataset(2, 2, 8, "MONOCHROME2", 1);
+        let file = with_fragments(&obj, "1.2.840.10008.1.2.4.90", vec![], vec![vec![0; 4]]);
+        let err = thumbnail(PixelSource::file(&file, None), 0, 256, true).unwrap_err();
+        assert!(err.contains("not supported"), "{err}");
     }
 }
 

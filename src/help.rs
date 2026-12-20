@@ -222,7 +222,7 @@ Tree view browsing:
   n                    - Search for next occurrence if search text present
   N                    - Search for previous occurrence if search text present
 
-  Tab                  - Enter image mode (when an image is shown)
+  Tab                  - Enter image mode (when an image or a series grid is shown)
   ,/.                  - Previous/next frame of a multi-frame image
 
 Search:
@@ -284,6 +284,9 @@ Image:
   Space                - Play/stop a multi-frame image (loops)
   ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame
+  h/j/k/l/arrows       - Grid: move the cursor between the series
+  PageUp/PageDown      - Grid: previous/next page
+  Enter                - Grid: show the series under the cursor
   Tab/Esc              - Leave image mode
 
 Send:

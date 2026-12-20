@@ -31,8 +31,8 @@ use crate::modified_marks::{self, Modifications};
 use crate::move_files::{self, MoveKind};
 
 use crate::kitty_image::{
-    self, DecodedImage, FrameCache, ImageTransport, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, UploadBuffers, UploadStats,
-    Window,
+    self, DecodedImage, FrameCache, ImageKey, ImageTransport, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, UploadBuffers,
+    UploadStats, Window,
 };
 use crate::multi_edit::{self, MultiEdit};
 use crate::receivers::ConfigPaths;
@@ -41,6 +41,7 @@ use crate::status::{StatusLevel, StatusLine};
 use crate::tag_add::{self, TagAdd};
 use crate::tag_edit::{self, EditContext, TagEdit};
 use crate::theme;
+use crate::thumbnails::{self, GridSeries, GridTarget, Thumbnails};
 use crate::tree_widget::{self, SearchDirection};
 
 #[derive(Clone, Debug, Parser)]
@@ -369,20 +370,37 @@ pub struct HierarchyState {
     selected: Option<HierarchyKey>,
 }
 
+/// What the image panel shows for a node: one image, or a thumbnail grid for a node with several series.
 #[derive(Debug, Clone, PartialEq)]
-struct ImageKey {
-    file: String,
-    frame: u32,
+enum Preview {
+    Single(ImageKey),
+    Grid(Arc<GridTarget>),
 }
 
-/// The image chosen for a node of a tree at a data generation (`App::node_image`).
+/// The preview chosen for a node of a tree at a data generation (`App::node_preview`).
 #[derive(Debug)]
 struct NodeImage {
     tree: u64,
     generation: u64,
     node: tree_widget::Id,
-    key: Option<ImageKey>,
+    preview: Option<Preview>,
 }
+
+/// Grid state of the selected node with several series.
+#[derive(Debug, Default)]
+struct GridView {
+    /// Tree serial and node the cursor and `since` belong to.
+    node: Option<(u64, tree_widget::Id)>,
+    since: Option<Instant>,
+    /// Index of the series under the cursor (image mode), also selecting the page.
+    cursor: usize,
+    layout: kitty_image::GridLayout,
+    /// Thumbnails are only read once the selection stayed on a grid this long.
+    debounce: Duration,
+}
+
+const GRID_DEBOUNCE: Duration = Duration::from_millis(150);
+const GRID_KEY_INFO: &str = "Select a series with Enter";
 
 #[derive(Debug, PartialEq)]
 enum ImageAction {
@@ -553,8 +571,10 @@ pub struct App<'a> {
     /// File and frame the frame keys and `image_view` belong to; another file, or the same file after no image was
     /// shown, starts at frame 0 with the default view.
     current_frame: Option<ImageKey>,
-    /// Image of the last selected node, so the middle file below a hierarchy node is not searched on every draw.
+    /// Preview of the last selected node, so the files below a hierarchy node are not grouped on every draw.
     selected_node_image: Option<NodeImage>,
+    grid: GridView,
+    thumbs: Thumbnails,
     image: KittyImage,
     /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
@@ -623,6 +643,10 @@ impl<'a> App<'a> {
             show_image: true,
             tree_builds: 1,
             hierarchy_before_change: None,
+            grid: GridView {
+                debounce: GRID_DEBOUNCE,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -637,11 +661,13 @@ impl<'a> App<'a> {
             terminal.draw(|frame| self.draw(frame))?;
             self.receive_prebuilt_trees();
             self.receive_send_events();
+            self.thumbs.receive();
             self.handle_events()?;
         }
         if self.has_uploaded_image() {
             self.image.delete(&mut std::io::stdout())?;
         }
+        self.thumbs.uploaded.delete_all(&mut std::io::stdout())?;
 
         Ok(())
     }
@@ -726,6 +752,16 @@ impl<'a> App<'a> {
             Mode::Modifications(_) => &[("enter", "jump"), ("t", "group by file/tag"), ("/", "filter"), ("esc", "close")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
             Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
+            Mode::Image if self.shown_grid().is_some() => &[
+                ("h/j/k/l", "move"),
+                ("PgUp/PgDn", "page"),
+                ("enter", "show series"),
+                ("o", "overlays"),
+                ("tab/esc", "back"),
+                ("I", "image"),
+                ("?", "help"),
+                ("Q", "quit"),
+            ],
             Mode::Image => {
                 image_hints = [
                     ("h/j/k/l", "pan"),
@@ -807,6 +843,7 @@ impl<'a> App<'a> {
         if matches!(self.mode, Mode::Browse | Mode::Image) {
             self.status.clear();
         }
+        let grid_keys = matches!(self.mode, Mode::Image) && self.selected_grid().is_some();
         match self.mode {
             Mode::Browse => match key_event.code {
                 KeyCode::Char('1') => self.sort_by_filename(),
@@ -881,6 +918,24 @@ impl<'a> App<'a> {
                 KeyCode::Tab => self.enter_image_mode(),
                 KeyCode::Char(',') => self.step_frame(-1),
                 KeyCode::Char('.') => self.step_frame(1),
+                _ => {}
+            },
+            Mode::Image if grid_keys => match key_event.code {
+                KeyCode::Tab | KeyCode::Esc => self.mode = Mode::Browse,
+                KeyCode::Char('Q') => self.quit(quit_confirmed),
+                KeyCode::Char('?') => self.show_help(),
+                KeyCode::Char('I') => self.toggle_images(),
+                KeyCode::Char('o') => self.toggle_overlays(),
+                KeyCode::Left | KeyCode::Char('h') => self.move_grid_cursor(-1, 0),
+                KeyCode::Right | KeyCode::Char('l') => self.move_grid_cursor(1, 0),
+                KeyCode::Up | KeyCode::Char('k') => self.move_grid_cursor(0, -1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_grid_cursor(0, 1),
+                KeyCode::PageUp => self.change_grid_page(-1),
+                KeyCode::PageDown => self.change_grid_page(1),
+                KeyCode::Enter => self.show_grid_series(),
+                KeyCode::Char('+' | '=' | '-' | 'z' | 'H' | 'L' | 'J' | 'K' | 'a' | ',' | '.' | ' ') | KeyCode::Home | KeyCode::End => {
+                    self.info(GRID_KEY_INFO)
+                }
                 _ => {}
             },
             Mode::Image => match key_event.code {
@@ -1746,6 +1801,8 @@ impl<'a> App<'a> {
             return;
         }
         self.prebuild.generation.fetch_add(1, Ordering::SeqCst);
+        self.thumbs
+            .invalidate_files(&sources.iter().map(|source| &*source.filename).collect());
         let layout_tag = sources.iter().any(|source| dicom::STUDY_LAYOUT_TAGS.contains(&source.tag));
         self.refresh_cached_trees(sources, layout_tag, structural);
         self.refresh_active_tree(sources, layout_tag, structural);
@@ -2077,6 +2134,7 @@ impl<'a> App<'a> {
         self.hide_overlays = !self.hide_overlays;
         self.info(format!("Overlays toggled to: {}", !self.hide_overlays));
         self.reupload_image = self.decoded_image.as_ref().is_some_and(|decoded| !decoded.overlays.is_empty());
+        self.thumbs.invalidate_all();
     }
 
     fn invalidate_image(&mut self) {
@@ -2087,7 +2145,7 @@ impl<'a> App<'a> {
     }
 
     fn enter_image_mode(&mut self) {
-        if self.show_image && self.decoded_image.is_some() {
+        if self.show_image && (self.decoded_image.is_some() || self.selected_grid().is_some()) {
             self.mode = Mode::Image;
             self.debug("image mode");
         } else {
@@ -2164,6 +2222,10 @@ impl<'a> App<'a> {
 
     /// Moves the frame of the shown image by `delta`, clamped to the available frames.
     fn step_frame(&mut self, delta: i64) {
+        if self.selected_grid().is_some() {
+            self.info(GRID_KEY_INFO);
+            return;
+        }
         let Some(shown) = &self.shown_image else {
             self.warn("No image shown (toggle with I)");
             return;
@@ -2267,26 +2329,78 @@ impl<'a> App<'a> {
         self.current_frame.clone()
     }
 
-    fn selected_image(&mut self) -> Option<ImageKey> {
+    fn selected_preview(&mut self) -> Option<Preview> {
         let (tree, generation, node) = (self.tree_widget.serial(), self.prebuild.generation(), self.tree_widget.selected_id);
         match &self.selected_node_image {
-            Some(cached) if cached.tree == tree && cached.generation == generation && cached.node == node => cached.key.clone(),
+            Some(cached) if cached.tree == tree && cached.generation == generation && cached.node == node => cached.preview.clone(),
             _ => {
-                let key = self.node_image(node);
+                let preview = self.node_preview(node);
                 self.selected_node_image = Some(NodeImage {
                     tree,
                     generation,
                     node,
-                    key: key.clone(),
+                    preview: preview.clone(),
                 });
-                key
+                preview
             }
         }
     }
 
-    /// Image shown for a node: none for the root, frame 0 of the file a node inside a file belongs to, and for a node
-    /// above the files the middle file of the first series below it (the middle frame if that is the only file).
-    fn node_image(&self, node_id: tree_widget::Id) -> Option<ImageKey> {
+    fn selected_image(&mut self) -> Option<ImageKey> {
+        match self.selected_preview() {
+            Some(Preview::Single(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn selected_grid(&mut self) -> Option<Arc<GridTarget>> {
+        match self.selected_preview().filter(|_| self.show_image) {
+            Some(Preview::Grid(grid)) => Some(grid),
+            _ => None,
+        }
+    }
+
+    /// The grid of the selected node as chosen by the last `update_image`.
+    fn shown_grid(&self) -> Option<Arc<GridTarget>> {
+        let cached = self.selected_node_image.as_ref().filter(|cached| {
+            self.show_image
+                && cached.tree == self.tree_widget.serial()
+                && cached.node == self.tree_widget.selected_id
+                && cached.generation == self.prebuild.generation()
+        })?;
+        match &cached.preview {
+            Some(Preview::Grid(grid)) => Some(grid.clone()),
+            _ => None,
+        }
+    }
+
+    /// Files at or below `node_id` in tree order: the file nodes, and where there are none (tag order) the file of the
+    /// first element below each tag header, which stands for its series.
+    fn files_in_order_below(&self, node_id: tree_widget::Id) -> Vec<&str> {
+        let tree = &self.tree_widget;
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = tree.nodes.get(id) else { continue };
+            match node.file.as_deref().or(node.source.as_ref().map(|source| &*source.filename)) {
+                Some(file) => {
+                    if seen.insert(file) {
+                        files.push(file);
+                    }
+                }
+                None => match node.children.first() {
+                    Some(&first) if tree.nodes.get(first).is_some_and(|child| child.source.is_some()) => stack.push(first),
+                    _ => stack.extend(node.children.iter().rev()),
+                },
+            }
+        }
+        files
+    }
+
+    /// Preview of a node: none for the root, frame 0 of the file a node inside a file belongs to; for a node above the
+    /// files the middle image of its series, or a grid if it holds several series.
+    fn node_preview(&self, node_id: tree_widget::Id) -> Option<Preview> {
         let tree = &self.tree_widget;
         if node_id == tree.root_id {
             return None;
@@ -2298,30 +2412,30 @@ impl<'a> App<'a> {
         };
         let own_file = tree.ancestors_and_self(node_id).into_iter().find_map(|id| file_of(&tree.nodes[id]));
         if let Some(file) = own_file {
-            return Some(ImageKey {
+            return Some(Preview::Single(ImageKey {
                 file: file.to_string(),
                 frame: 0,
-            });
+            }));
         }
-        let mut stack = vec![node_id];
-        let first = loop {
-            let node = tree.nodes.get(stack.pop()?)?;
-            if let Some(file) = file_of(node) {
-                break file;
-            }
-            stack.extend(node.children.iter().rev());
-        };
-        let series = self.dicom_data.same_series_keys(&first);
+        let below = self.files_in_order_below(node_id);
+        let first = *below.first()?;
+        let mut series = self.dicom_data.series_summaries(&below);
         // Without file nodes (tag order) every hierarchy node holds whole series.
-        let files = if tree.file_node(&first).is_some() {
-            let series: HashSet<&str> = series.into_iter().collect();
-            let mut below = tree.file_nodes_below(node_id);
-            below.retain(|file| series.contains(file));
-            below
-        } else {
-            series
-        };
-        let file = self.dicom_data.middle_file(&files).unwrap_or(&first);
+        if tree.file_node(first).is_none() {
+            for summary in &mut series {
+                summary.files = self.dicom_data.same_series_keys(summary.files[0]);
+            }
+        }
+        match series.as_slice() {
+            [] => None,
+            [single] => Some(Preview::Single(self.series_image(&single.files))),
+            _ => Some(Preview::Grid(Arc::new(self.grid_target(&series)))),
+        }
+    }
+
+    /// The middle file of a series, or the middle frame if the series is a single file.
+    fn series_image(&self, files: &[&str]) -> ImageKey {
+        let file = self.dicom_data.middle_file(files).unwrap_or(files[0]);
         let frame = match files.len() {
             1 => self
                 .dicom_data
@@ -2329,10 +2443,58 @@ impl<'a> App<'a> {
                 .map_or(0, |dataset| kitty_image::number_of_frames(dataset) / 2),
             _ => 0,
         };
-        Some(ImageKey {
+        ImageKey {
             file: file.to_string(),
             frame,
-        })
+        }
+    }
+
+    fn grid_target(&self, series: &[dicom::SeriesSummary]) -> GridTarget {
+        let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let patients = series.iter().map(|summary| summary.patient).max().map_or(0, |max| max + 1);
+        let studies = series.iter().map(|summary| summary.study).max().map_or(0, |max| max + 1);
+        let series_text = count(series.len(), "series", "series");
+        let title = match (patients, studies) {
+            (_, 1) => format!("Study · {series_text}"),
+            (1, _) => format!("Patient · {} · {series_text}", count(studies, "study", "studies")),
+            _ => format!(
+                "{} · {} · {series_text}",
+                count(patients, "patient", "patients"),
+                count(studies, "study", "studies")
+            ),
+        };
+        let series = series
+            .iter()
+            .map(|summary| {
+                let key = self.series_image(&summary.files);
+                let header = self.dicom_data.dataset(&key.file);
+                let has_pixels = header.is_some_and(|dataset| {
+                    [tags::ROWS, tags::COLUMNS, tags::BITS_ALLOCATED]
+                        .into_iter()
+                        .all(|tag| dataset.element(tag).is_ok())
+                });
+                let images = match summary.files.len() {
+                    1 => header.map_or(1, |dataset| kitty_image::number_of_frames(dataset)) as usize,
+                    files => files,
+                };
+                let name = [
+                    summary.number.map(|number| format!("#{number}")),
+                    summary.modality.clone(),
+                    summary.description.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+                let images = format!("{images} img");
+                GridSeries {
+                    image: has_pixels.then_some(key),
+                    label: if name.is_empty() { images } else { format!("{name} · {images}") },
+                    files: summary.files.iter().map(|file| file.to_string()).collect(),
+                }
+            })
+            .collect();
+        GridTarget { title, series }
     }
 
     /// File the selected node belongs to; the root belongs to no file.
@@ -2345,6 +2507,13 @@ impl<'a> App<'a> {
     }
 
     fn update_image(&mut self, out: &mut impl io::Write) {
+        let grid = self.selected_grid();
+        self.update_grid(grid.as_deref(), Instant::now());
+        if grid.is_some() {
+            // The main image stays uploaded (its placement is hidden), so returning to it needs no reload.
+            self.stop_playback();
+            return;
+        }
         let wanted = self.wanted_image();
         match image_action(self.show_image, self.shown_image.as_ref(), wanted) {
             ImageAction::Keep => {}
@@ -2408,6 +2577,141 @@ impl<'a> App<'a> {
         if self.playback.is_none() && self.image.is_downscaled() && self.decoded_image.is_some() {
             self.upload_decoded_image(out);
         }
+    }
+
+    /// Follows the grid of the selected node: a new grid resets the cursor and the debounce; once the selection stayed
+    /// on it for `debounce`, the missing thumbnails are queued (current page first).
+    fn update_grid(&mut self, grid: Option<&GridTarget>, now: Instant) {
+        let Some(grid) = grid else {
+            if self.grid.node.take().is_some() {
+                self.thumbs.cancel();
+            }
+            return;
+        };
+        let node = (self.tree_widget.serial(), self.tree_widget.selected_id);
+        if self.grid.node != Some(node) {
+            self.grid.node = Some(node);
+            self.grid.since = Some(now);
+            self.grid.cursor = 0;
+            self.thumbs.cancel();
+        }
+        self.grid.cursor = self.grid.cursor.min(grid.series.len().saturating_sub(1));
+        if self.grid.since.is_some_and(|since| now.duration_since(since) < self.grid.debounce) {
+            return;
+        }
+        let (page_start, _) = self.grid_page(grid.series.len());
+        let missing = grid.series[page_start..]
+            .iter()
+            .chain(&grid.series[..page_start])
+            .filter_map(|series| series.image.clone())
+            .filter(|key| !self.thumbs.is_available(key))
+            .collect();
+        self.thumbs
+            .request(missing, !self.hide_overlays, self.prebuild.generation(), || self.dicom_data.clone());
+    }
+
+    /// Range of the series on the page of the grid cursor.
+    fn grid_page(&self, count: usize) -> (usize, usize) {
+        let per_page = self.grid.layout.per_page;
+        if per_page == 0 {
+            return (0, count);
+        }
+        let start = self.grid.cursor / per_page * per_page;
+        (start.min(count), (start + per_page).min(count))
+    }
+
+    fn layout_grid(&mut self, panel: Rect) {
+        let cell_ratio = self.cell_ratio.unwrap_or(kitty_image::DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+        self.grid.layout = match self.shown_grid() {
+            Some(grid) => kitty_image::grid_layout(
+                grid.series.len(),
+                Block::bordered().inner(panel),
+                cell_ratio,
+                thumbnails::MAX_UPLOADED_THUMBS,
+            ),
+            None => kitty_image::GridLayout::default(),
+        };
+    }
+
+    /// Uploads the decoded thumbnails of the current page that are not uploaded yet and places all of its thumbnails.
+    fn place_grid(&mut self, grid: &GridTarget, out: &mut impl io::Write) {
+        self.thumbs.uploaded.begin_draw();
+        let (start, end) = self.grid_page(grid.series.len());
+        let mut cells = Vec::new();
+        for (series, cell) in grid.series[start..end].iter().zip(&self.grid.layout.cells) {
+            let Some(key) = &series.image else { continue };
+            if !self.thumbs.uploaded.contains(key) {
+                let Some(Ok(rgb)) = self.thumbs.cache.get(key).cloned() else {
+                    continue;
+                };
+                let compress = self.image_transport.compress();
+                if !matches!(
+                    self.thumbs.uploaded.upload(key, &rgb, compress, &mut self.upload_buffers, out),
+                    Ok(true)
+                ) {
+                    continue;
+                }
+            }
+            cells.push((key.clone(), cell.image));
+        }
+        let cell_ratio = self.cell_ratio.unwrap_or(kitty_image::DEFAULT_CELL_WIDTH_OVER_HEIGHT);
+        let _ = self.thumbs.uploaded.place(&cells, cell_ratio, out);
+    }
+
+    fn move_grid_cursor(&mut self, dx: isize, dy: isize) {
+        let Some(grid) = self.selected_grid() else { return };
+        let columns = self.grid.layout.columns.max(1) as isize;
+        let cursor = self.grid.cursor as isize + dx + dy * columns;
+        if (0..grid.series.len() as isize).contains(&cursor) {
+            self.grid.cursor = cursor as usize;
+        }
+    }
+
+    fn change_grid_page(&mut self, delta: isize) {
+        let Some(grid) = self.selected_grid() else { return };
+        let per_page = self.grid.layout.per_page.max(1);
+        let pages = grid.series.len().div_ceil(per_page);
+        let page = (self.grid.cursor / per_page) as isize + delta;
+        if (0..pages as isize).contains(&page) {
+            self.grid.cursor = page as usize * per_page;
+        }
+    }
+
+    /// Selects the tree node of the series under the grid cursor, so the panel shows its middle image.
+    fn show_grid_series(&mut self) {
+        let Some(grid) = self.selected_grid() else { return };
+        let Some(series) = grid.series.get(self.grid.cursor) else { return };
+        match self.series_node(self.tree_widget.selected_id, series) {
+            Some(id) => self.select_node(id),
+            None => self.warn("Series not found in the tree"),
+        }
+    }
+
+    /// The highest node below `grid_node` holding only files of `series`; the file node of its middle image if the
+    /// series is split over several subtrees.
+    fn series_node(&self, grid_node: tree_widget::Id, series: &GridSeries) -> Option<tree_widget::Id> {
+        let files: HashSet<&str> = series.files.iter().map(String::as_str).collect();
+        let mut node = grid_node;
+        loop {
+            let children = &self.tree_widget.nodes.get(node)?.children;
+            let mut containing = children
+                .iter()
+                .filter(|&&child| self.files_in_order_below(child).iter().any(|file| files.contains(file)));
+            match (containing.next(), containing.next()) {
+                (Some(&child), None) => {
+                    node = child;
+                    if self.files_in_order_below(node).iter().all(|file| files.contains(file)) {
+                        return Some(node);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let file = series
+            .image
+            .as_ref()
+            .map_or(series.files.first()?.as_str(), |key| key.file.as_str());
+        self.tree_widget.file_node(file)
     }
 
     /// Makes `image_dataset` the whole dataset of `file`, reading it from disk only if another file is cached.
@@ -2885,6 +3189,17 @@ impl<'a> App<'a> {
     }
 
     fn image_title_at(&self, now: Instant) -> String {
+        if let Some(grid) = self.shown_grid() {
+            let pages = self.grid.layout.pages(grid.series.len());
+            let page = match self.grid.layout.per_page {
+                0 => 0,
+                per_page => self.grid.cursor / per_page,
+            };
+            return match pages {
+                0 | 1 => format!(" {} ", grid.title),
+                _ => format!(" {}  page {}/{pages} ", grid.title, page + 1),
+            };
+        }
         let mut title = " Image ".to_string();
         if let Some(shown) = &self.shown_image
             && self.shown_image_frames > 1
@@ -2939,7 +3254,20 @@ impl<'a> App<'a> {
     }
 
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
-        if self.show_image && self.shown_image.is_some() && self.image_status.is_none() && !self.image_covered_by_overlay() {
+        let _ = self.thumbs.uploaded.flush_deletes(out);
+        let grid = self.shown_grid().filter(|_| !self.image_covered_by_overlay());
+        match &grid {
+            Some(grid) => self.place_grid(grid, out),
+            None => {
+                let _ = self.thumbs.uploaded.hide_placed(out);
+            }
+        }
+        if grid.is_none()
+            && self.show_image
+            && self.shown_image.is_some()
+            && self.image_status.is_none()
+            && !self.image_covered_by_overlay()
+        {
             self.image_area = Rect {
                 x: image_area.x + 1,
                 y: image_area.y + 1,
@@ -2966,7 +3294,9 @@ impl<'a> App<'a> {
         let inner = image_block.inner(area);
         image_block.render(area, buf);
 
-        if let Some(status) = &self.image_status
+        if let Some(grid) = self.shown_grid() {
+            self.render_grid(&grid, buf);
+        } else if let Some(status) = &self.image_status
             && !inner.is_empty()
         {
             let height = (status.chars().count().div_ceil(usize::from(inner.width)) as u16).clamp(1, inner.height);
@@ -2987,6 +3317,51 @@ impl<'a> App<'a> {
             Paragraph::new(Span::styled(note.clone(), theme::muted()))
                 .centered()
                 .render(note_area, buf);
+        }
+    }
+}
+
+impl<'a> App<'a> {
+    /// Labels and placeholders of the grid cells; the thumbnails are placed over the image rects by `place_grid`.
+    fn render_grid(&self, grid: &GridTarget, buf: &mut Buffer) {
+        let (start, end) = self.grid_page(grid.series.len());
+        let centered = |text: &str, area: Rect, buf: &mut Buffer| {
+            if area.is_empty() {
+                return;
+            }
+            let height = (text.chars().count().div_ceil(usize::from(area.width)) as u16).clamp(1, area.height);
+            let [text_area] = Layout::vertical([Constraint::Length(height)]).flex(Flex::Center).areas(area);
+            Paragraph::new(Span::styled(text.to_string(), theme::muted()))
+                .centered()
+                .wrap(Wrap { trim: true })
+                .render(text_area, buf);
+        };
+        let cells = &self.grid.layout.cells;
+        for (index, (series, cell)) in grid.series[start..end].iter().zip(cells).enumerate() {
+            let style = if matches!(self.mode, Mode::Image) && start + index == self.grid.cursor {
+                theme::selection()
+            } else {
+                theme::muted()
+            };
+            let label = theme::truncate_with_ellipsis(&series.label, usize::from(cell.label.width));
+            Paragraph::new(label).style(style).centered().render(cell.label, buf);
+            let placeholder = match &series.image {
+                None => Some("no image"),
+                Some(key) if self.thumbs.uploaded.contains(key) => None,
+                Some(key) => match self.thumbs.cache.peek(key) {
+                    Some(Ok(_)) => None,
+                    Some(Err(message)) => Some(message.as_str()),
+                    None => Some("…"),
+                },
+            };
+            if let Some(text) = placeholder {
+                centered(text, cell.image, buf);
+            }
+        }
+        if end < grid.series.len()
+            && let Some(cell) = cells.get(end - start)
+        {
+            centered(&format!("+{} more", grid.series.len() - end), cell.image, buf);
         }
     }
 }
@@ -3075,6 +3450,10 @@ mod highlight_tests;
 #[path = "app_modifications_tests.rs"]
 mod modifications_tests;
 
+#[cfg(test)]
+#[path = "app_grid_tests.rs"]
+mod grid_tests;
+
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let window_size = crossterm::terminal::window_size().ok();
@@ -3125,6 +3504,7 @@ impl<'a> Widget for &mut App<'a> {
         StatefulWidget::render(tree_renderer, list_area, buf, &mut self.tree_widget);
 
         if self.show_image {
+            self.layout_grid(image_area);
             self.render_image_panel(image_area, buf);
         }
 
@@ -6499,7 +6879,7 @@ mod tests {
     #[test]
     fn nested_file_image_is_read_lazily_and_kept_across_edits() {
         let (mut app, dir) = nested_app("image");
-        let file_node = app.tree_widget.selected_id;
+        let file_node = app.tree_widget.file_node("a/sub/test2.dcm").unwrap();
         select_and_update(&mut app, file_node);
         assert!(app.decoded_image.is_some(), "{:?}", app.image_status);
         assert_eq!(
