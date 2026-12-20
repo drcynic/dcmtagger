@@ -78,6 +78,8 @@ src/
 ├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
 ├── tag_add.rs       Add popup: tag (hex or keyword) and VR of a new element, then the edit popup takes the value
+├── tag_search.rs    Fuzzy, case-insensitive keyword search for `m` and `a` (`lookup`: exact keyword, else best usable match + alternatives)
+├── tag_keywords.rs  Generated keyword list of dicom-dictionary-std by tools/gen_tag_keywords.py (the crate cannot iterate its entries); do not edit
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── person_name.rs   PN component fields (Family/Given/Middle/Prefix/Suffix): split/join, filtered typing and paste; used by both edit popups
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md

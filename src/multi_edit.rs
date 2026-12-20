@@ -17,6 +17,7 @@ use crate::app_cmd::{BatchEditCmd, ElementChange};
 use crate::dicom::{self, DicomData, TagElement};
 use crate::person_name::{self, PersonNameFields};
 use crate::tag_edit;
+use crate::tag_search;
 use crate::theme;
 use crate::tree_widget;
 
@@ -390,7 +391,22 @@ fn sort_files(data: &DicomData, files: &mut [&str], order: Order) {
     }
 }
 
-/// Resolves `gggg,eeee`, `(gggg,eeee)`, `ggggeeee` or a dictionary keyword; the VR comes from the dictionary (`None` for
+fn is_settable_entry(entry: tag_search::Entry) -> bool {
+    let group = entry.tag.inner().group();
+    group != 0x0002 && group != 0xFFFE && entry.vr.exact().is_some_and(is_editable_vr)
+}
+
+/// Other keywords matching a fuzzy tag input (empty for hex tags and exact keywords).
+pub fn tag_alternatives(text: &str) -> Vec<&'static str> {
+    if tag_edit::parse_tag(text.trim()).is_ok() {
+        return Vec::new();
+    }
+    tag_search::lookup(text, is_settable_entry)
+        .map(|(_, alternatives)| alternatives)
+        .unwrap_or_default()
+}
+
+/// Resolves `gggg,eeee`, `(gggg,eeee)`, `ggggeeee` or a dictionary keyword (case-insensitive and fuzzy, see `tag_search`); the VR comes from the dictionary (`None` for
 /// tags it does not know).
 pub fn resolve_tag(text: &str) -> Result<(Tag, Option<VR>, String), String> {
     let text = text.trim();
@@ -398,8 +414,7 @@ pub fn resolve_tag(text: &str) -> Result<(Tag, Option<VR>, String), String> {
     let (tag, entry) = match tag_edit::parse_tag(text) {
         Ok(tag) => (tag, dict.by_tag(tag)),
         Err(_) => {
-            let entry = dict
-                .by_name(text)
+            let (entry, _) = tag_search::lookup(text, is_settable_entry)
                 .ok_or_else(|| format!("unknown tag or keyword {text:?}, enter (gggg,eeee) or a keyword"))?;
             (entry.tag.inner(), Some(entry))
         }
@@ -466,6 +481,7 @@ pub struct MultiEdit {
     target: Result<TargetTag, String>,
     /// Only for a selection without a tag: the tag is typed in.
     tag_input: Option<TextArea<'static>>,
+    tag_alternatives: Vec<&'static str>,
     scopes: Vec<ScopeOption>,
     scope_index: usize,
     mode: ValueMode,
@@ -529,6 +545,7 @@ impl MultiEdit {
         };
         let mut multi_edit = Self {
             tag_input: element.is_none().then(|| text_area("")),
+            tag_alternatives: Vec::new(),
             focus: if element.is_none() { Field::Tag } else { Field::Mode },
             target,
             scopes: unique_scopes,
@@ -766,6 +783,7 @@ impl MultiEdit {
 
     fn update_target(&mut self, data: &DicomData) {
         let text = self.tag_input.as_ref().map(text_of).unwrap_or_default();
+        self.tag_alternatives = tag_alternatives(&text);
         self.target = resolve_tag(&text).and_then(|(tag, vr, name)| {
             let existing = self.files().iter().find_map(|file| data.dataset(file)?.element(tag).ok());
             if let Some(existing) = existing
@@ -946,7 +964,14 @@ impl MultiEdit {
                     });
                     input.render(input_area, buf);
                     if let Ok(target) = &self.target {
-                        target_line(target).render(info_area, buf);
+                        let mut line = target_line(target);
+                        if !self.tag_alternatives.is_empty() {
+                            line.push_span(Span::styled(
+                                format!("  · also {}", self.tag_alternatives.join(", ")),
+                                theme::muted(),
+                            ));
+                        }
+                        line.render(info_area, buf);
                     }
                 }
                 (None, Ok(target)) => target_line(target).render(value_area, buf),
@@ -1392,6 +1417,25 @@ mod tests {
         };
         assert_eq!(cmd.changes.len(), 4);
         assert!(cmd.changes.iter().all(|change| change.old.is_none() && change.is_structural()));
+    }
+
+    #[test]
+    fn typed_tag_is_found_case_insensitively_and_fuzzy_with_alternatives_shown() {
+        assert_eq!(resolve_tag("pat id").unwrap().2, "PatientID");
+        assert_eq!(resolve_tag("slicelocation").unwrap().2, "SliceLocation");
+        assert_eq!(resolve_tag("slice thick").unwrap().2, "SliceThickness");
+        assert!(tag_alternatives("SliceLocation").is_empty());
+        assert!(tag_alternatives("0020,1041").is_empty());
+        let mut edit = popup(None);
+        type_text(&mut edit, "pat id");
+        assert_eq!(edit.target.as_ref().unwrap().tag, tags::PATIENT_ID);
+        let area = Rect::new(0, 0, 160, 30);
+        let mut buf = Buffer::empty(area);
+        edit.render(area, &mut buf);
+        let text: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect();
+        assert!(text.contains("PatientID") && text.contains("· also "), "{text}");
     }
 
     #[test]

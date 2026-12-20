@@ -19,6 +19,8 @@ mod send_popup;
 mod status;
 mod tag_add;
 mod tag_edit;
+mod tag_keywords;
+mod tag_search;
 mod theme;
 mod tree_widget;
 mod uid;

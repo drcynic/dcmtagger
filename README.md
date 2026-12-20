@@ -114,7 +114,8 @@ Instance UID cannot be deleted.
 `m` sets one top-level tag in many files at once. On an element the tag comes from that element and the scope is the series
 of its file (switchable to its study or the directory/hierarchy node above the file); on a tag header (sort orders 2 and 3)
 it is the whole series; on any other node the tag is typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
-scope is the files below the node. Modes: the same value for all files, a sequence (start + step, ordered by
+scope is the files below the node. Keywords are found case-insensitively and fuzzy (`pat id` finds PatientID); the popup
+shows the match and up to three alternatives, the same applies to `a`. Modes: the same value for all files, a sequence (start + step, ordered by
 InstanceNumber, tree order or slice position; text VRs put `{n}` where the counter goes) or the slice position
 (ImagePositionPatient projected onto the normal of ImageOrientationPatient, for DS/FL/FD). For numeric elements with
 several values (e.g. ImagePositionPatient) start and step have one `\`-separated value each (start: the first file's

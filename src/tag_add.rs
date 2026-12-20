@@ -13,7 +13,7 @@ use ratatui::{
 };
 use ratatui_textarea::{Input, TextArea};
 
-use crate::{tag_edit, theme};
+use crate::{tag_edit, tag_search, theme};
 
 #[derive(Debug, PartialEq)]
 pub enum State {
@@ -29,6 +29,7 @@ pub struct TagAdd {
     location: String,
     text_area: TextArea<'static>,
     error_msg: Option<String>,
+    hint: Option<String>,
 }
 
 impl TagAdd {
@@ -40,6 +41,7 @@ impl TagAdd {
             location,
             text_area,
             error_msg: None,
+            hint: None,
         }
     }
 
@@ -56,6 +58,7 @@ impl TagAdd {
             _ => {
                 if self.text_area.input(Input::from(key_event)) {
                     self.error_msg = None;
+                    self.update_hint();
                 }
                 State::Editing
             }
@@ -65,6 +68,11 @@ impl TagAdd {
     pub fn handle_paste(&mut self, text: &str) {
         self.text_area.insert_str(text.lines().next().unwrap_or_default());
         self.error_msg = None;
+        self.update_hint();
+    }
+
+    fn update_hint(&mut self) {
+        self.hint = resolution_hint(&self.text_area.lines().join(" "));
     }
 
     fn confirm(&mut self) -> State {
@@ -79,7 +87,7 @@ impl TagAdd {
 
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         let error_rows = u16::from(self.error_msg.is_some());
-        let popup_height = 2 + 3 + error_rows;
+        let popup_height = 2 + 4 + error_rows;
         let popup_width = (area.width as f32 * 0.65) as u16;
         let popup_area = Rect {
             x: area.x + area.width.saturating_sub(popup_width) / 2,
@@ -103,6 +111,7 @@ impl TagAdd {
             Constraint::Length(1),
             Constraint::Length(error_rows),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(inner_area);
         let label = |text: &'static str| Span::styled(text, theme::muted());
@@ -118,19 +127,53 @@ impl TagAdd {
         let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[3]);
         label("Tag      ").render(label_col, buf);
         self.text_area.render(input_col, buf);
+        if let Some(hint) = &self.hint {
+            let [_, hint_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[4]);
+            Span::styled(hint.clone(), theme::muted()).render(hint_col, buf);
+        }
     }
 }
 
-/// Parses `<tag or keyword> [VR]`; without a VR the dictionary's VR is used.
+/// Splits a trailing VR off; a last word of two uppercase letters that is no VR (e.g. `pat ID`) stays part of the
+/// keyword text unless a hex tag precedes it.
+fn split_vr(text: &str) -> Result<(&str, Option<VR>), String> {
+    match text.rsplit_once(char::is_whitespace) {
+        Some((rest, last)) if last.len() == 2 && last.bytes().all(|b| b.is_ascii_uppercase()) => match VR::from_str(last) {
+            Ok(vr) => Ok((rest.trim(), Some(vr))),
+            Err(_) if tag_edit::parse_tag(rest.trim()).is_err() => Ok((text, None)),
+            Err(_) => Err(format!("unknown VR {last:?}")),
+        },
+        _ => Ok((text, None)),
+    }
+}
+
+fn is_addable_entry(entry: tag_search::Entry, explicit_vr: Option<VR>) -> bool {
+    let tag = entry.tag.inner();
+    !matches!(tag.group(), 0x0002 | 0x7FE0 | 0xFFFE) && tag.element() != 0 && (explicit_vr.is_some() || entry.vr.exact().is_some())
+}
+
+/// The keyword, tag and VR `text` resolves to, with other fuzzy matches, for the hint below the input.
+pub fn resolution_hint(text: &str) -> Option<String> {
+    let (tag, vr) = parse_tag_and_vr(text).ok()?;
+    let (tag_text, _) = split_vr(text.trim()).ok()?;
+    let alternatives = if tag_edit::parse_tag(tag_text).is_ok() {
+        Vec::new()
+    } else {
+        tag_search::lookup(tag_text, |entry| is_addable_entry(entry, None)).map_or_else(Vec::new, |(_, a)| a)
+    };
+    let name = StandardDataDictionary.by_tag(tag).map_or("<unknown>", |entry| entry.alias);
+    let mut hint = format!("→ {name} {tag} {vr}");
+    if !alternatives.is_empty() {
+        hint.push_str(&format!("  · also {}", alternatives.join(", ")));
+    }
+    Some(hint)
+}
+
+/// Parses `<tag or keyword> [VR]` (keywords case-insensitive and fuzzy, see `tag_search`); without a VR the
+/// dictionary's VR is used.
 pub fn parse_tag_and_vr(text: &str) -> Result<(Tag, VR), String> {
     let text = text.trim();
-    let (tag_text, explicit_vr) = match text.rsplit_once(char::is_whitespace) {
-        Some((rest, last)) if last.len() == 2 && last.bytes().all(|b| b.is_ascii_uppercase()) => {
-            let vr = VR::from_str(last).map_err(|_| format!("unknown VR {last:?}"))?;
-            (rest.trim(), Some(vr))
-        }
-        _ => (text, None),
-    };
+    let (tag_text, explicit_vr) = split_vr(text)?;
     if tag_text.is_empty() {
         return Err("enter a tag".to_string());
     }
@@ -138,8 +181,7 @@ pub fn parse_tag_and_vr(text: &str) -> Result<(Tag, VR), String> {
     let (tag, entry) = match tag_edit::parse_tag(tag_text) {
         Ok(tag) => (tag, dict.by_tag(tag)),
         Err(_) => {
-            let entry = dict
-                .by_name(tag_text)
+            let (entry, _) = tag_search::lookup(tag_text, |entry| is_addable_entry(entry, explicit_vr))
                 .ok_or_else(|| format!("unknown tag or keyword {tag_text:?}, enter (gggg,eeee) or a keyword"))?;
             (entry.tag.inner(), Some(entry))
         }
@@ -162,6 +204,19 @@ pub fn parse_tag_and_vr(text: &str) -> Result<(Tag, VR), String> {
 mod tests {
     use super::*;
     use dicom_dictionary_std::tags;
+
+    #[test]
+    fn keywords_are_found_case_insensitively_and_fuzzy() {
+        assert_eq!(parse_tag_and_vr("pat id"), Ok((tags::PATIENT_ID, VR::LO)));
+        assert_eq!(parse_tag_and_vr("pat ID"), Ok((tags::PATIENT_ID, VR::LO)));
+        assert_eq!(parse_tag_and_vr("patientname"), Ok((tags::PATIENT_NAME, VR::PN)));
+        assert_eq!(parse_tag_and_vr("series desc SH"), Ok((tags::SERIES_DESCRIPTION, VR::SH)));
+        assert!(parse_tag_and_vr("0010,0020 XX").unwrap_err().contains("unknown VR"));
+        let hint = resolution_hint("pat id").unwrap();
+        assert!(hint.starts_with("→ PatientID (0010,0020) LO  · also "), "{hint}");
+        assert_eq!(resolution_hint("PatientID").as_deref(), Some("→ PatientID (0010,0020) LO"));
+        assert_eq!(resolution_hint("zzzzqqq"), None);
+    }
 
     #[test]
     fn parses_keywords_and_hex_tags_with_optional_vr() {
