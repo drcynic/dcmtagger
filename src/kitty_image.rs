@@ -277,7 +277,6 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    /// The min/max fallback window always comes from frame 0 so it stays the same for every frame of a file.
     pub fn from_dataset_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
         let color = color_model(dataset)?;
         let frame = decode_frame_for(dataset, frame_index, &color)?;
@@ -300,20 +299,13 @@ impl DecodedImage {
         if has_items(dataset, tags::VOILUT_SEQUENCE) {
             notes.push("VOI LUT sequence not supported, using W/L".to_string());
         }
-        let voi_function = match optional_str(dataset, tags::VOILUT_FUNCTION).as_deref() {
-            None | Some("LINEAR") => VoiFunction::Linear,
-            Some("LINEAR_EXACT") => VoiFunction::LinearExact,
-            Some("SIGMOID") => VoiFunction::Sigmoid,
-            Some(other) => {
-                notes.push(format!("VOI LUT function {other} not supported, using LINEAR"));
-                VoiFunction::Linear
-            }
-        };
-
-        let (window, voi_function) = match window_from_dataset(dataset, voi_function) {
-            Some(window) => (window, voi_function),
-            None if frame_index == 0 => (window_from_min_max(&frame), VoiFunction::Linear),
-            None => (window_from_min_max(&decode_frame(dataset, 0)?), VoiFunction::Linear),
+        let (voi, _) = voi_source(dataset, frame_index);
+        let (window, voi_function) = match voi_from(voi, &mut notes) {
+            Some(voi) => voi,
+            None => (
+                min_max_fallback_window(frame_index, &frame, || decode_frame(dataset, 0)),
+                VoiFunction::Linear,
+            ),
         };
         Ok(Self {
             frame,
@@ -326,9 +318,11 @@ impl DecodedImage {
         })
     }
 
-    /// Decodes another frame of the same dataset and keeps the current and default window.
+    /// Decodes another frame of the same dataset and keeps the current and default window, unless the window comes
+    /// from the per-frame functional groups: then the frame's window becomes the default and, if the window was not
+    /// adjusted, also the current one.
     pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
-        Ok(Self {
+        let mut next = Self {
             frame: decode_frame_for(dataset, frame_index, &self.color)?,
             window: self.window,
             default_window: self.default_window,
@@ -336,7 +330,18 @@ impl DecodedImage {
             color: self.color.clone(),
             voi_function: self.voi_function,
             note: self.note.clone(),
-        })
+        };
+        if !self.color.is_color()
+            && let (voi, true) = voi_source(dataset, frame_index)
+            && let Some((window, voi_function)) = voi_from(voi, &mut Vec::new())
+        {
+            if self.window == self.default_window {
+                next.window = window;
+                next.voi_function = voi_function;
+            }
+            next.default_window = window;
+        }
+        Ok(next)
     }
 
     pub fn to_rgb(&self) -> RgbImage {
@@ -382,6 +387,57 @@ fn optional_str(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
 fn first_float(dataset: &InMemDicomObject, tag: Tag) -> Option<f64> {
     let text = dataset.element(tag).ok()?.to_str().ok()?;
     text.split('\\').next()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn first_item(dataset: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject> {
+    dataset.element(tag).ok()?.items()?.first()
+}
+
+/// Attributes that enhanced multi-frame objects keep in a functional group macro instead of the top level
+/// (PS3.3 C.7.6.16): top level first, then the shared functional groups, then the frame's per-frame group.
+/// Returns the item holding them and whether it is per-frame.
+fn attribute_source(dataset: &InMemDicomObject, top_level: [Tag; 2], macro_tag: Tag, frame_index: u32) -> (&InMemDicomObject, bool) {
+    if top_level.iter().any(|&tag| dataset.element(tag).is_ok()) {
+        return (dataset, false);
+    }
+    if let Some(item) = first_item(dataset, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).and_then(|group| first_item(group, macro_tag)) {
+        return (item, false);
+    }
+    dataset
+        .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+        .ok()
+        .and_then(|e| e.items())
+        .and_then(|groups| groups.get(frame_index as usize))
+        .and_then(|group| first_item(group, macro_tag))
+        .map_or((dataset, false), |item| (item, true))
+}
+
+fn voi_source(dataset: &InMemDicomObject, frame_index: u32) -> (&InMemDicomObject, bool) {
+    attribute_source(
+        dataset,
+        [tags::WINDOW_CENTER, tags::WINDOW_WIDTH],
+        tags::FRAME_VOILUT_SEQUENCE,
+        frame_index,
+    )
+}
+
+fn rescale_source(dataset: &InMemDicomObject, frame_index: u32) -> &InMemDicomObject {
+    let top_level = [tags::RESCALE_SLOPE, tags::RESCALE_INTERCEPT];
+    attribute_source(dataset, top_level, tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE, frame_index).0
+}
+
+/// Window and VOI LUT Function from `voi`; `None` if there is no valid window.
+fn voi_from(voi: &InMemDicomObject, notes: &mut Vec<String>) -> Option<(Window, VoiFunction)> {
+    let voi_function = match optional_str(voi, tags::VOILUT_FUNCTION).as_deref() {
+        None | Some("LINEAR") => VoiFunction::Linear,
+        Some("LINEAR_EXACT") => VoiFunction::LinearExact,
+        Some("SIGMOID") => VoiFunction::Sigmoid,
+        Some(other) => {
+            notes.push(format!("VOI LUT function {other} not supported, using LINEAR"));
+            VoiFunction::Linear
+        }
+    };
+    window_from_dataset(voi, voi_function).map(|window| (window, voi_function))
 }
 
 pub fn number_of_frames(dataset: &InMemDicomObject) -> u32 {
@@ -570,8 +626,9 @@ pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawF
     if stored.samples_per_pixel != 1 {
         return Err(format!("Image not supported: {} samples per pixel", stored.samples_per_pixel));
     }
-    let slope = optional_float(dataset, tags::RESCALE_SLOPE).unwrap_or(1.0);
-    let intercept = optional_float(dataset, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
+    let rescale = rescale_source(dataset, frame_index);
+    let slope = optional_float(rescale, tags::RESCALE_SLOPE).unwrap_or(1.0);
+    let intercept = optional_float(rescale, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
     let values = stored
         .values
         .into_iter()
@@ -718,6 +775,15 @@ pub fn window_from_dataset(dataset: &InMemDicomObject, function: VoiFunction) ->
         VoiFunction::LinearExact | VoiFunction::Sigmoid => width > 0.0,
     };
     valid.then_some(Window { center, width })
+}
+
+/// Taken from frame 0 so it stays the same for every frame of a file, or from the requested frame if frame 0 cannot be
+/// decoded (otherwise no frame of such a file could be shown).
+fn min_max_fallback_window(frame_index: u32, frame: &RawFrame, decode_frame_0: impl FnOnce() -> Result<RawFrame, String>) -> Window {
+    match frame_index {
+        0 => window_from_min_max(frame),
+        _ => decode_frame_0().map_or_else(|_| window_from_min_max(frame), |first| window_from_min_max(&first)),
+    }
 }
 
 /// Window that maps the frame's minimum to black and its maximum to white.
@@ -1342,6 +1408,22 @@ mod tests {
     }
 
     #[test]
+    fn min_max_window_comes_from_requested_frame_if_frame_0_fails() {
+        // Frame 0 cannot fail alone with uncompressed data (truncation hits later frames first), so the fallback is
+        // tested directly.
+        let frame_1 = frame(&[100.0, 200.0]);
+        let from_frame_1 = window_from_min_max(&frame_1);
+        let failed = || Err("Image not supported: frame 0".to_string());
+        assert_eq!(min_max_fallback_window(1, &frame_1, failed), from_frame_1);
+        let frame_0 = frame(&[10.0, 20.0]);
+        assert_eq!(
+            min_max_fallback_window(1, &frame_1, || Ok(frame_0.clone())),
+            window_from_min_max(&frame_0)
+        );
+        assert_eq!(min_max_fallback_window(0, &frame_1, failed), from_frame_1);
+    }
+
+    #[test]
     fn with_frame_keeps_window() {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
@@ -1547,6 +1629,158 @@ mod tests {
         ));
         obj.remove_element(tags::MODALITY_LUT_SEQUENCE);
         assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+    }
+
+    fn item(elements: &[(Tag, VR, &str)]) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(
+            elements
+                .iter()
+                .map(|&(tag, vr, value)| DataElement::new(tag, vr, PrimitiveValue::from(value))),
+        )
+    }
+
+    fn functional_group(macros: Vec<(Tag, InMemDicomObject)>) -> InMemDicomObject {
+        InMemDicomObject::from_element_iter(
+            macros
+                .into_iter()
+                .map(|(tag, item)| DataElement::new(tag, VR::SQ, DataSetSequence::from(vec![item]))),
+        )
+    }
+
+    fn put_groups(obj: &mut InMemDicomObject, tag: Tag, groups: Vec<InMemDicomObject>) {
+        obj.put(DataElement::new(tag, VR::SQ, DataSetSequence::from(groups)));
+    }
+
+    fn voi_group(center: &str, width: &str, function: Option<&str>) -> InMemDicomObject {
+        let mut voi = item(&[(tags::WINDOW_CENTER, VR::DS, center), (tags::WINDOW_WIDTH, VR::DS, width)]);
+        if let Some(function) = function {
+            put_str(&mut voi, tags::VOILUT_FUNCTION, VR::CS, function);
+        }
+        functional_group(vec![(tags::FRAME_VOILUT_SEQUENCE, voi)])
+    }
+
+    fn rescale_group(slope: &str, intercept: &str) -> InMemDicomObject {
+        let rescale = item(&[(tags::RESCALE_SLOPE, VR::DS, slope), (tags::RESCALE_INTERCEPT, VR::DS, intercept)]);
+        functional_group(vec![(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE, rescale)])
+    }
+
+    fn two_frames() -> InMemDicomObject {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        obj
+    }
+
+    #[test]
+    fn window_and_rescale_from_shared_functional_groups() {
+        let mut obj = two_frames();
+        let mut shared = voi_group("40\\400", "30\\2000", Some("SIGMOID"));
+        shared.put(DataElement::new(
+            tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![item(&[
+                (tags::RESCALE_SLOPE, VR::DS, "2"),
+                (tags::RESCALE_INTERCEPT, VR::DS, "-10"),
+            ])]),
+        ));
+        put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_group("1", "1", None), voi_group("2", "2", None)],
+        );
+
+        let image = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        assert_eq!(image.frame.values, vec![190.0, 390.0]);
+        assert_eq!(image.window, Window { center: 40.0, width: 30.0 });
+        assert_eq!((image.voi_function, image.note.clone()), (VoiFunction::Sigmoid, None));
+        assert_eq!(image.with_frame(&obj, 0).unwrap().window, image.window);
+    }
+
+    #[test]
+    fn window_from_per_frame_functional_groups() {
+        let mut obj = two_frames();
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_group("15", "10", None), voi_group("150", "100", Some("LINEAR_EXACT"))],
+        );
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(
+            (first.window, first.voi_function),
+            (Window { center: 15.0, width: 10.0 }, VoiFunction::Linear)
+        );
+        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        assert_eq!(
+            (second.window, second.voi_function),
+            (
+                Window {
+                    center: 150.0,
+                    width: 100.0
+                },
+                VoiFunction::LinearExact
+            )
+        );
+
+        let next = first.with_frame(&obj, 1).unwrap();
+        assert_eq!(
+            (next.window, next.default_window, next.voi_function),
+            (second.window, second.window, second.voi_function)
+        );
+
+        let mut adjusted = first.clone();
+        adjusted.window = Window { center: 50.0, width: 9.0 };
+        let next = adjusted.with_frame(&obj, 1).unwrap();
+        assert_eq!(
+            (next.window, next.default_window, next.voi_function),
+            (adjusted.window, second.window, VoiFunction::Linear)
+        );
+    }
+
+    #[test]
+    fn rescale_from_per_frame_functional_groups() {
+        let mut obj = two_frames();
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![rescale_group("1", "0"), rescale_group("0.5", "1")],
+        );
+        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![10.0, 20.0]);
+        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![51.0, 101.0]);
+    }
+
+    #[test]
+    fn top_level_attributes_take_precedence_over_functional_groups() {
+        let mut obj = two_frames();
+        put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "15");
+        put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "10");
+        put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+        let mut shared = voi_group("150", "100", Some("SIGMOID"));
+        shared.put(DataElement::new(
+            tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![item(&[(tags::RESCALE_SLOPE, VR::DS, "3")])]),
+        ));
+        put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.frame.values, vec![10.0, 20.0]);
+        assert_eq!(
+            (image.window, image.voi_function),
+            (Window { center: 15.0, width: 10.0 }, VoiFunction::Linear)
+        );
+    }
+
+    #[test]
+    fn missing_per_frame_group_falls_back_to_min_max() {
+        let mut obj = two_frames();
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_group("15", "10", None)],
+        );
+        let image = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        assert_eq!(image.window, window_from_min_max(&frame(&[10.0, 20.0])));
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(first.with_frame(&obj, 1).unwrap().default_window, first.default_window);
     }
 
     #[test]
