@@ -140,9 +140,6 @@ impl<'a> App<'a> {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let [list_area, _] = self.layouted_areas(frame.area());
-        self.page_size = list_area.height.saturating_sub(2) as usize;
-
         frame.render_widget(self, frame.area());
     }
 
@@ -526,9 +523,12 @@ impl<'a> App<'a> {
         self.tree_widget = self.dicom_data.tree_sorted_by_tag(min_diff);
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
-        let root_node = self.tree_widget.nodes.get(self.tree_widget.root_id).unwrap();
-        let children = root_node.children.clone();
-        for child_id in children {
+        let children = self
+            .tree_widget
+            .nodes
+            .get(self.tree_widget.root_id)
+            .map(|root| root.children.clone());
+        for child_id in children.unwrap_or_default() {
             self.tree_widget.open(child_id);
         }
 
@@ -578,8 +578,9 @@ impl<'a> App<'a> {
 
     fn move_to_last(&mut self) {
         self.handler_text = "G -> move to last".to_string();
-        let vn = self.tree_widget.visible_nodes();
-        self.tree_widget.selected_id = *vn.last().unwrap();
+        if let Some(&last_id) = self.tree_widget.visible_nodes().last() {
+            self.tree_widget.selected_id = last_id;
+        }
     }
 
     fn toggle_node(&mut self) {
@@ -776,6 +777,7 @@ impl<'a> Widget for &mut App<'a> {
 
         buf.set_style(area, theme::base());
         let [main_area, footer_area] = self.layouted_areas(area);
+        self.page_size = main_area.height.saturating_sub(2) as usize;
 
         let [mut list_area, image_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(main_area);
         if !self.show_image {
@@ -784,14 +786,7 @@ impl<'a> Widget for &mut App<'a> {
 
         // !todo: check if this is fast enough for very large tree with > 150k nodes all opened
         let visible = self.tree_widget.visible_nodes();
-        let start_idx = visible.iter().position(|&id| id == self.tree_widget.visible_start_id).unwrap();
-        let sel_idx = visible.iter().position(|&id| id == self.tree_widget.selected_id).unwrap();
-        if sel_idx < start_idx {
-            self.tree_widget.visible_start_id = self.tree_widget.selected_id;
-        } else if sel_idx - start_idx >= self.page_size {
-            // selection not visible, move start to ensure
-            self.tree_widget.visible_start_id = visible[sel_idx.saturating_sub(self.page_size - 1)];
-        }
+        let sel_idx = self.tree_widget.scroll_to_selection(&visible, self.page_size);
 
         let num_files = self.dicom_data.num_files();
         let files_label = format!(" {num_files} file{} ", if num_files == 1 { "" } else { "s" });
@@ -1574,5 +1569,71 @@ mod tests {
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
         let node_id = patient_name_node(&app, "test.dcm");
         assert!(!app.tree_widget.nodes[node_id].text.contains("Edited^Name"));
+    }
+
+    fn render_app(app: &mut App) -> Buffer {
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        app.render(area, &mut buf);
+        buf
+    }
+
+    #[test]
+    fn render_moves_selection_hidden_in_collapsed_node_to_its_visible_ancestor() {
+        let mut app = search_app();
+        let file_id = first_file_node(&app);
+        let group_id = app.tree_widget.nodes[file_id].children[0];
+        let element_id = app.tree_widget.nodes[group_id].children[0];
+        app.tree_widget.open(group_id);
+        app.tree_widget.close(file_id);
+        app.tree_widget.selected_id = element_id;
+        app.tree_widget.visible_start_id = group_id;
+
+        render_app(&mut app);
+
+        assert_eq!(app.tree_widget.selected_id, file_id);
+        assert_eq!(app.tree_widget.visible_start_id, file_id);
+    }
+
+    #[test]
+    fn render_falls_back_to_root_for_removed_ids() {
+        let mut app = search_app();
+        let file_id = first_file_node(&app);
+        let stale_id = app.tree_widget.add_child("stale", file_id, None);
+        app.tree_widget.nodes.remove(stale_id);
+        app.tree_widget.selected_id = stale_id;
+        app.tree_widget.visible_start_id = stale_id;
+
+        render_app(&mut app);
+
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
+        assert_eq!(app.tree_widget.visible_start_id, app.tree_widget.root_id);
+    }
+
+    #[test]
+    fn render_scrolls_selection_into_view() {
+        let mut app = search_app();
+        app.tree_widget.expand_recursive(app.tree_widget.root_id);
+        app.tree_widget.visible_start_id = app.tree_widget.root_id;
+        press(&mut app, KeyCode::Char('G'));
+        let last_id = app.tree_widget.selected_id;
+
+        let buf = render_app(&mut app);
+
+        let visible = app.tree_widget.visible_nodes();
+        let start_idx = visible.iter().position(|&id| id == app.tree_widget.visible_start_id).unwrap();
+        assert_eq!(app.tree_widget.selected_id, last_id);
+        assert_eq!(start_idx + app.page_size, visible.len());
+        let last_row: String = (0..buf.area.width).map(|x| buf[(x, app.page_size as u16)].symbol()).collect();
+        assert!(last_row.contains(app.tree_widget.nodes[last_id].text.trim()));
+    }
+
+    #[test]
+    fn render_of_empty_app_does_not_panic() {
+        let mut app = App::default();
+        render_app(&mut app);
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('2'));
+        render_app(&mut app);
     }
 }

@@ -57,15 +57,17 @@ impl TreeWidget {
         let mut child = TreeNode::new(text.to_string(), source);
         child.parent_id = Some(parent_id);
         let child_id = self.nodes.insert(child);
-        let parent = self.nodes.get_mut(parent_id).unwrap();
-        parent.children.push(child_id);
+        if let Some(parent) = self.nodes.get_mut(parent_id) {
+            parent.children.push(child_id);
+        }
         child_id
     }
 
     pub fn has_ancestor_with_source(&self, node_id: Id) -> bool {
         let mut parent_id = self.nodes.get(node_id).and_then(|node| node.parent_id);
-        while let Some(id) = parent_id {
-            let parent = &self.nodes[id];
+        while let Some(id) = parent_id
+            && let Some(parent) = self.nodes.get(id)
+        {
             if parent.source.is_some() {
                 return true;
             }
@@ -90,20 +92,15 @@ impl TreeWidget {
         }
     }
 
-    /// Opens the node and all its ancestors except the root; returns the ids that were closed before.
+    /// Opens the node and all its ancestors; returns the ids that were closed before.
     pub fn open(&mut self, node_id: Id) -> Vec<Id> {
         let mut newly_opened = Vec::new();
-        if self.open_nodes.insert(node_id) {
-            newly_opened.push(node_id);
-        }
-        let mut node_id = node_id;
-        while let Some(node) = self.nodes.get(node_id)
-            && let Some(parent_id) = node.parent_id
-        {
-            if self.open_nodes.insert(node_id) {
-                newly_opened.push(node_id);
+        let mut next_id = Some(node_id);
+        while let Some(id) = next_id {
+            if self.open_nodes.insert(id) {
+                newly_opened.push(id);
             }
-            node_id = parent_id;
+            next_id = self.nodes.get(id).and_then(|node| node.parent_id);
         }
         newly_opened
     }
@@ -130,6 +127,47 @@ impl TreeWidget {
                 break;
             }
         }
+    }
+
+    /// Returns the node itself if it is visible, otherwise its topmost collapsed ancestor; the root if the node or one of
+    /// its ancestors no longer exists.
+    pub fn nearest_visible(&self, node_id: Id) -> Id {
+        let mut candidate = node_id;
+        let mut id = node_id;
+        loop {
+            let Some(node) = self.nodes.get(id) else {
+                return self.root_id;
+            };
+            match node.parent_id {
+                Some(parent_id) => {
+                    if !self.open_nodes.contains(&parent_id) {
+                        candidate = parent_id;
+                    }
+                    id = parent_id;
+                }
+                None if id == self.root_id => return candidate,
+                None => return self.root_id,
+            }
+        }
+    }
+
+    /// Moves selection and scroll start onto visible nodes and scrolls so that the selection is within `page_size` rows.
+    /// `visible` must be the result of `visible_nodes()`; returns the index of the selection in it.
+    pub fn scroll_to_selection(&mut self, visible: &[Id], page_size: usize) -> usize {
+        self.selected_id = self.nearest_visible(self.selected_id);
+        self.visible_start_id = self.nearest_visible(self.visible_start_id);
+        let index_of = |node_id: Id| visible.iter().position(|&id| id == node_id).unwrap_or(0);
+        let sel_idx = index_of(self.selected_id);
+        let start_idx = index_of(self.visible_start_id);
+        let page_size = page_size.max(1);
+        if sel_idx < start_idx {
+            self.visible_start_id = self.selected_id;
+        } else if sel_idx - start_idx >= page_size
+            && let Some(&start_id) = visible.get(sel_idx + 1 - page_size)
+        {
+            self.visible_start_id = start_id;
+        }
+        sel_idx
     }
 
     pub fn visible_nodes(&self) -> Vec<Id> {
@@ -230,12 +268,10 @@ impl TreeWidget {
     }
 
     pub fn level(&self, node_id: Id) -> VecDeque<bool> {
-        let mut node = self.nodes.get(node_id).unwrap();
         let mut node_id = node_id;
         let mut level = VecDeque::new();
-        while let Some(parent_id) = node.parent_id {
+        while let Some(parent_id) = self.nodes.get(node_id).and_then(|node| node.parent_id) {
             level.push_front(self.is_last_siblings(node_id));
-            node = self.nodes.get(parent_id).unwrap();
             node_id = parent_id;
         }
         level.push_front(true); // root is handled differently
@@ -247,7 +283,7 @@ impl TreeWidget {
             && let Some(parent_id) = node.parent_id
             && let Some(parent) = self.nodes.get(parent_id)
         {
-            *parent.children.last().unwrap() == node_id
+            parent.children.last() == Some(&node_id)
         } else {
             false
         }
@@ -326,10 +362,12 @@ impl<'a> TreeWidgetRenderer<'a> {
     }
 
     fn render_node(&self, area: Rect, buf: &mut Buffer, node_id: Id, state: &TreeWidget, lvl: &mut VecDeque<bool>) {
-        let node = state.nodes.get(node_id).unwrap();
+        let Some(node) = state.nodes.get(node_id) else {
+            return;
+        };
         let lvl = lvl.make_contiguous();
-        let depth = lvl.len() - 1;
-        let tree = lvl[0..lvl.len() - 1]
+        let depth = lvl.len().saturating_sub(1);
+        let tree = lvl[..depth]
             .iter()
             .skip(1)
             .map(|b| if *b { "   " } else { "│  " })
@@ -337,7 +375,7 @@ impl<'a> TreeWidgetRenderer<'a> {
         let is_root = node.parent_id.is_none();
         let branch = if is_root {
             ""
-        } else if *lvl.last().unwrap() {
+        } else if lvl.last() == Some(&true) {
             "└─"
         } else {
             "├─"
@@ -676,5 +714,88 @@ mod tests {
         assert!(tree.has_ancestor_with_source(item_id));
         assert!(tree.has_ancestor_with_source(nested_id));
         assert!(!tree.has_ancestor_with_source(tree.root_id));
+    }
+
+    fn sample_tree() -> (TreeWidget, Id, Id, Id) {
+        let mut tree = TreeWidget::new("root".to_string());
+        let child_id = tree.add_child("child", tree.root_id, None);
+        let grandchild_id = tree.add_child("grandchild", child_id, None);
+        let leaf_id = tree.add_child("leaf", grandchild_id, None);
+        (tree, child_id, grandchild_id, leaf_id)
+    }
+
+    #[test]
+    fn open_also_opens_the_root() {
+        let (mut tree, child_id, grandchild_id, _) = sample_tree();
+        let newly_opened = tree.open(grandchild_id);
+        assert_eq!(newly_opened, [grandchild_id, child_id, tree.root_id]);
+        assert!(tree.open(grandchild_id).is_empty());
+    }
+
+    #[test]
+    fn nearest_visible_is_topmost_collapsed_ancestor() {
+        let (mut tree, child_id, grandchild_id, leaf_id) = sample_tree();
+        assert_eq!(tree.nearest_visible(leaf_id), tree.root_id);
+        tree.open(tree.root_id);
+        assert_eq!(tree.nearest_visible(leaf_id), child_id);
+        tree.open(grandchild_id);
+        tree.close(child_id);
+        assert_eq!(tree.nearest_visible(leaf_id), child_id);
+        tree.open(child_id);
+        assert_eq!(tree.nearest_visible(leaf_id), leaf_id);
+    }
+
+    #[test]
+    fn nearest_visible_of_removed_or_orphaned_node_is_root() {
+        let (mut tree, child_id, grandchild_id, leaf_id) = sample_tree();
+        tree.open(leaf_id);
+        tree.nodes.remove(child_id);
+        assert_eq!(tree.nearest_visible(child_id), tree.root_id);
+        assert_eq!(tree.nearest_visible(grandchild_id), tree.root_id);
+        let orphan_id = tree.add_child("orphan", child_id, None);
+        assert_eq!(tree.nearest_visible(orphan_id), tree.root_id);
+    }
+
+    #[test]
+    fn scroll_to_selection_keeps_selection_within_page() {
+        let mut tree = TreeWidget::new("root".to_string());
+        let ids: Vec<_> = (0..10).map(|i| tree.add_child(&format!("child{i}"), tree.root_id, None)).collect();
+        tree.open(tree.root_id);
+        let visible = tree.visible_nodes();
+
+        tree.selected_id = ids[9];
+        assert_eq!(tree.scroll_to_selection(&visible, 3), 10);
+        assert_eq!(tree.visible_start_id, ids[7]);
+
+        tree.selected_id = ids[2];
+        assert_eq!(tree.scroll_to_selection(&visible, 3), 3);
+        assert_eq!(tree.visible_start_id, ids[2]);
+
+        tree.selected_id = ids[4];
+        assert_eq!(tree.scroll_to_selection(&visible, 0), 5);
+        assert_eq!(tree.visible_start_id, ids[4]);
+    }
+
+    #[test]
+    fn missing_ids_do_not_panic() {
+        let (mut tree, child_id, _, leaf_id) = sample_tree();
+        tree.nodes.remove(child_id);
+        assert_eq!(tree.level(child_id), [true]);
+        assert!(!tree.is_last_siblings(child_id));
+        assert!(!tree.has_ancestor_with_source(leaf_id));
+        let orphan_id = tree.add_child("orphan", child_id, None);
+        assert_eq!(tree.nodes[orphan_id].parent_id, Some(child_id));
+    }
+
+    #[test]
+    fn renderer_skips_missing_nodes() {
+        let (mut tree, child_id, _, _) = sample_tree();
+        tree.open(child_id);
+        tree.visible_start_id = child_id;
+        tree.nodes.remove(child_id);
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        TreeWidgetRenderer::new().render(area, &mut buf, &mut tree);
+        assert_eq!(buf, Buffer::empty(area));
     }
 }

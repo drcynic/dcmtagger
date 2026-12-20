@@ -23,10 +23,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
-- [ ] Render path: `visible.iter().position(...).unwrap()` for `visible_start_id`/`selected_id` panics if the node is not visible or gone (in progress: dcmtagger-render-unwrap)
 
 ## Done
 
+- [x] Render path: `visible.iter().position(...).unwrap()` for `visible_start_id`/`selected_id` panics if the node is not visible or gone
 - [x] Distinct-value/length statistics (`num_values_and_max_length_by_tag`) are computed only at load; after edits/undo the field widths, the `(VR, len)` header and the sort order `3` filter are stale
 - [x] Edit popup: Ctrl shortcuts (Ctrl+A/E/K/Y) are blocked by the input filter in numeric and AT modes
 - [x] Edit popup: typing over a selection checks the input filter against the text around the cursor, not the text after deleting the selection
