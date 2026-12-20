@@ -1,7 +1,9 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -27,7 +29,7 @@ use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Pl
 use crate::status::{StatusLevel, StatusLine};
 use crate::tag_edit::{self, TagEdit};
 use crate::theme;
-use crate::tree_widget;
+use crate::tree_widget::{self, SearchDirection};
 
 #[derive(Clone, Debug, Parser)]
 #[clap(name = "DICOM Tagger", version = format!("v{}", env!("CARGO_PKG_VERSION")))]
@@ -56,7 +58,7 @@ const WINDOW_STEP_FRACTION: f64 = 0.04;
 const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 enum SortOrder {
     #[default]
     Filename,
@@ -68,9 +70,98 @@ enum SortOrder {
 }
 
 impl SortOrder {
+    /// In the order the background prebuild builds them.
+    const ALL: [SortOrder; 5] = [
+        SortOrder::Filename,
+        SortOrder::Study { all_levels: false },
+        SortOrder::Tag,
+        SortOrder::TagWithDiffs,
+        SortOrder::Study { all_levels: true },
+    ];
+
     fn has_file_subtrees(self) -> bool {
         matches!(self, SortOrder::Filename | SortOrder::Study { .. })
     }
+
+    fn is_tag_sorted(self) -> bool {
+        matches!(self, SortOrder::Tag | SortOrder::TagWithDiffs)
+    }
+
+    /// Builds the tree of this order; its open nodes become the state `TreeWidget::reset_view` returns to.
+    fn build_tree(self, dicom_data: &DicomData) -> tree_widget::TreeWidget {
+        let mut tree = match self {
+            SortOrder::Filename => dicom_data.tree_sorted_by_filename(),
+            SortOrder::Tag => dicom_data.tree_sorted_by_tag(0),
+            SortOrder::TagWithDiffs => dicom_data.tree_sorted_by_tag(1),
+            SortOrder::Study { all_levels } => dicom_data.tree_sorted_by_study(!all_levels),
+        };
+        tree.mark_initial_state();
+        tree
+    }
+}
+
+#[derive(Debug)]
+struct PrebuiltTree {
+    generation: u64,
+    order: SortOrder,
+    tree: tree_widget::TreeWidget,
+}
+
+/// Builds trees of sort orders in background threads. Every data change increments `generation`; results of an older
+/// generation are discarded, and a running build stops before its next tree.
+#[derive(Debug, Default)]
+struct Prebuild {
+    enabled: bool,
+    generation: Arc<AtomicU64>,
+    /// Orders already being built (or delivered) for `requested_generation`.
+    requested: HashSet<SortOrder>,
+    requested_generation: u64,
+    channel: Option<(mpsc::Sender<PrebuiltTree>, mpsc::Receiver<PrebuiltTree>)>,
+}
+
+impl Prebuild {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn start(&mut self, dicom_data: &DicomData, orders: Vec<SortOrder>) {
+        if !self.enabled {
+            return;
+        }
+        let generation = self.generation();
+        if self.requested_generation != generation {
+            self.requested.clear();
+            self.requested_generation = generation;
+        }
+        let orders: Vec<_> = orders.into_iter().filter(|&order| self.requested.insert(order)).collect();
+        if orders.is_empty() {
+            return;
+        }
+        let sender = self.channel.get_or_insert_with(mpsc::channel).0.clone();
+        let current_generation = self.generation.clone();
+        let dicom_data = dicom_data.clone();
+        thread::spawn(move || {
+            for order in orders {
+                if current_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let mut tree = order.build_tree(&dicom_data);
+                tree.build_search_index();
+                if sender.send(PrebuiltTree { generation, order, tree }).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn try_receive(&self) -> Option<PrebuiltTree> {
+        self.channel.as_ref()?.1.try_recv().ok()
+    }
+}
+
+/// Large trees take a noticeable time to free.
+fn drop_in_background<T: Send + 'static>(value: T) {
+    thread::spawn(move || drop(value));
 }
 
 /// Position of a node below the node of its file, valid across trees that contain the same file subtree.
@@ -86,12 +177,6 @@ struct TreeState {
     selected: Option<FileAnchor>,
     selected_path: Option<Vec<usize>>,
     open: Vec<FileAnchor>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum SearchDirection {
-    Forward,
-    Backward,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +272,14 @@ pub struct App<'a> {
     input_path: String,
     pub dicom_data: DicomData,
     pub tree_widget: tree_widget::TreeWidget,
+    /// Trees of the inactive sort orders, kept up to date with edits (or dropped if that is not possible in place).
+    tree_cache: HashMap<SortOrder, tree_widget::TreeWidget>,
+    /// The active tree may differ from a fresh build (a tag-sorted tree refreshed in place after an edit), so it is
+    /// rebuilt instead of reused or cached.
+    tree_needs_rebuild: bool,
+    /// Number of trees built in the foreground.
+    tree_builds: usize,
+    prebuild: Prebuild,
     text_area: TextArea<'a>,
     mode: Mode,
     sort_order: SortOrder,
@@ -235,7 +328,7 @@ impl<'a> App<'a> {
         let mut text_area = TextArea::new(Vec::new());
         text_area.set_cursor_style(Style::default());
 
-        let mut tree_widget = dicom_data.tree_sorted_by_filename();
+        let mut tree_widget = SortOrder::Filename.build_tree(&dicom_data);
         tree_widget.open(tree_widget.root_id);
         let first_file_or_child = tree_widget
             .first_file_node()
@@ -257,14 +350,19 @@ impl<'a> App<'a> {
             show_debug_info: param.debug,
             status,
             show_image: true,
+            tree_builds: 1,
             ..Default::default()
         }
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        terminal.draw(|frame| self.draw(frame))?;
+        self.prebuild.enabled = true;
+        self.start_prebuild();
         while !self.exit {
             self.advance_playback(Instant::now());
             terminal.draw(|frame| self.draw(frame))?;
+            self.receive_prebuilt_trees();
             self.handle_events()?;
         }
         if self.has_uploaded_image() {
@@ -512,7 +610,7 @@ impl<'a> App<'a> {
                 tag_edit::State::Updated(new_element) => {
                     if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
                         && let Some(source) = &node.source
-                        && let Some(dataset) = self.dicom_data.dicom_obj_for_source_mut(source)
+                        && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
                         && let Some(old_element) = dataset.element(source.tag).ok().cloned()
                     {
                         let filename = source.filename.to_string();
@@ -593,12 +691,21 @@ impl<'a> App<'a> {
         !tag_edit::is_binary_vr(vr) && vr != VR::SQ
     }
 
+    /// Updates all trees after the element of `source` changed.
     pub fn refresh_nodes_for(&mut self, source: &TagSource) {
-        let tag_sorted = matches!(self.sort_order, SortOrder::Tag | SortOrder::TagWithDiffs);
-        if dicom::STUDY_LAYOUT_TAGS.contains(&source.tag) {
-            if let SortOrder::Study { all_levels } = self.sort_order {
+        self.prebuild.generation.fetch_add(1, Ordering::SeqCst);
+        let layout_tag = dicom::STUDY_LAYOUT_TAGS.contains(&source.tag);
+        self.refresh_cached_trees(source, layout_tag);
+        self.refresh_active_tree(source, layout_tag);
+        self.start_prebuild();
+    }
+
+    fn refresh_active_tree(&mut self, source: &TagSource, layout_tag: bool) {
+        let tag_sorted = self.sort_order.is_tag_sorted();
+        if layout_tag {
+            if let SortOrder::Study { .. } = self.sort_order {
                 let state = self.tree_state();
-                self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
+                self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
                 self.restore_tree_state(&state, true);
                 return;
             }
@@ -608,11 +715,92 @@ impl<'a> App<'a> {
             }
         }
         self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
+        self.tree_needs_rebuild |= tag_sorted;
+    }
+
+    /// Element texts in file subtrees are refreshed in place; trees whose nodes may change are dropped. In the tag-sorted
+    /// orders any edit can change the per-series statistics and with them which tags and series are shown.
+    fn refresh_cached_trees(&mut self, source: &TagSource, layout_tag: bool) {
+        let mut dropped = Vec::new();
+        for order in SortOrder::ALL {
+            let Some(tree) = self.tree_cache.get_mut(&order) else { continue };
+            let keep = match order {
+                SortOrder::Filename => true,
+                SortOrder::Study { .. } => !layout_tag,
+                SortOrder::Tag | SortOrder::TagWithDiffs => false,
+            };
+            if keep {
+                self.dicom_data.refresh_nodes_for(tree, source, false);
+            } else {
+                dropped.extend(self.tree_cache.remove(&order));
+            }
+        }
+        if !dropped.is_empty() {
+            drop_in_background(dropped);
+        }
+    }
+
+    fn replace_tree(&mut self, tree: tree_widget::TreeWidget) {
+        self.tree_builds += 1;
+        self.tree_needs_rebuild = false;
+        drop_in_background(std::mem::replace(&mut self.tree_widget, tree));
+    }
+
+    /// Makes the tree of `order` the active one: the cached tree (with the open nodes of a fresh build and the root
+    /// selected) if there is one, else a newly built one. The previous tree is cached unless it is outdated.
+    fn activate_tree(&mut self, order: SortOrder) {
+        if order == self.sort_order && !self.tree_needs_rebuild {
+            self.tree_widget.reset_view();
+            return;
+        }
+        let cached = (order != self.sort_order).then(|| self.tree_cache.remove(&order)).flatten();
+        let tree = match cached {
+            Some(mut tree) => {
+                tree.reset_view();
+                tree
+            }
+            None => {
+                self.tree_builds += 1;
+                order.build_tree(&self.dicom_data)
+            }
+        };
+        let previous = std::mem::replace(&mut self.tree_widget, tree);
+        let previous_order = std::mem::replace(&mut self.sort_order, order);
+        if std::mem::take(&mut self.tree_needs_rebuild) || previous_order == order {
+            drop_in_background(previous);
+            self.start_prebuild();
+        } else {
+            self.tree_cache.insert(previous_order, previous);
+        }
+    }
+
+    fn start_prebuild(&mut self) {
+        let missing = SortOrder::ALL
+            .into_iter()
+            .filter(|order| *order != self.sort_order && !self.tree_cache.contains_key(order))
+            .collect();
+        self.prebuild.start(&self.dicom_data, missing);
+    }
+
+    fn receive_prebuilt_trees(&mut self) {
+        while let Some(prebuilt) = self.prebuild.try_receive() {
+            self.store_prebuilt_tree(prebuilt);
+        }
+    }
+
+    /// Caches a tree from the background prebuild unless it is outdated or its order already has a tree.
+    fn store_prebuilt_tree(&mut self, prebuilt: PrebuiltTree) -> bool {
+        let PrebuiltTree { generation, order, tree } = prebuilt;
+        if generation != self.prebuild.generation() || order == self.sort_order || self.tree_cache.contains_key(&order) {
+            drop_in_background(tree);
+            return false;
+        }
+        self.tree_cache.insert(order, tree);
+        true
     }
 
     /// Rebuilds the tag-sorted tree, keeping open nodes by index path and the selection by its source (else index path).
     fn rebuild_tag_tree(&mut self) {
-        let min_diff = usize::from(self.sort_order == SortOrder::TagWithDiffs);
         let tree = &self.tree_widget;
         let open: Vec<_> = tree.open_nodes.iter().filter_map(|&id| tree.index_path(tree.root_id, id)).collect();
         let selected_path = tree.index_path(tree.root_id, tree.selected_id);
@@ -623,7 +811,7 @@ impl<'a> App<'a> {
             .filter(|_| !tree.has_ancestor_with_source(tree.selected_id))
             .map(|source| (source.tag, source.filename.clone()));
 
-        self.tree_widget = self.dicom_data.tree_sorted_by_tag(min_diff);
+        self.replace_tree(self.sort_order.build_tree(&self.dicom_data));
         let tree = &mut self.tree_widget;
         let root_id = tree.root_id;
         let open_ids: Vec<_> = open.iter().filter_map(|path| tree.node_at_path(root_id, path)).collect();
@@ -651,13 +839,9 @@ impl<'a> App<'a> {
         Some(FileAnchor { filename, path })
     }
 
-    fn file_nodes(&self) -> HashMap<Arc<str>, tree_widget::Id> {
-        let tree = &self.tree_widget;
-        tree.nodes.iter().filter_map(|(id, node)| Some((node.file.clone()?, id))).collect()
-    }
-
-    fn node_for_anchor(&self, file_nodes: &HashMap<Arc<str>, tree_widget::Id>, anchor: &FileAnchor) -> Option<tree_widget::Id> {
-        self.tree_widget.node_at_path(*file_nodes.get(&anchor.filename)?, &anchor.path)
+    fn node_for_anchor(&self, anchor: &FileAnchor) -> Option<tree_widget::Id> {
+        self.tree_widget
+            .node_at_path(self.tree_widget.file_node(&anchor.filename)?, &anchor.path)
     }
 
     fn tree_state(&self) -> TreeState {
@@ -676,15 +860,14 @@ impl<'a> App<'a> {
     /// Restores open nodes and selection inside file subtrees; any other selection is restored by its index path only
     /// with `keep_other_selection`, else the root is selected.
     fn restore_tree_state(&mut self, state: &TreeState, keep_other_selection: bool) {
-        let file_nodes = self.file_nodes();
         for anchor in &state.open {
-            if let Some(id) = self.node_for_anchor(&file_nodes, anchor) {
+            if let Some(id) = self.node_for_anchor(anchor) {
                 self.tree_widget.open_nodes.insert(id);
             }
         }
         let root_id = self.tree_widget.root_id;
         let selected = match (&state.selected, &state.selected_path) {
-            (Some(anchor), _) => self.node_for_anchor(&file_nodes, anchor),
+            (Some(anchor), _) => self.node_for_anchor(anchor),
             (None, Some(path)) if keep_other_selection => self.tree_widget.node_at_path(root_id, path),
             _ => None,
         };
@@ -1100,8 +1283,7 @@ impl<'a> App<'a> {
 
     fn sort_by_filename(&mut self) {
         let state = self.sort_order.has_file_subtrees().then(|| self.tree_state());
-        self.sort_order = SortOrder::Filename;
-        self.tree_widget = self.dicom_data.tree_sorted_by_filename();
+        self.activate_tree(SortOrder::Filename);
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
         if let Some(state) = state {
@@ -1114,8 +1296,7 @@ impl<'a> App<'a> {
     fn sort_by_study(&mut self) {
         let state = self.sort_order.has_file_subtrees().then(|| self.tree_state());
         let all_levels = matches!(self.sort_order, SortOrder::Study { all_levels: false });
-        self.sort_order = SortOrder::Study { all_levels };
-        self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
+        self.activate_tree(SortOrder::Study { all_levels });
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
         if let Some(state) = state {
@@ -1128,7 +1309,7 @@ impl<'a> App<'a> {
     }
 
     fn sort_by_tag(&mut self, min_diff: usize) {
-        self.tree_widget = self.dicom_data.tree_sorted_by_tag(min_diff);
+        self.activate_tree(if min_diff == 0 { SortOrder::Tag } else { SortOrder::TagWithDiffs });
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
         let children = self
@@ -1141,10 +1322,8 @@ impl<'a> App<'a> {
         }
 
         if min_diff == 0 {
-            self.sort_order = SortOrder::Tag;
             self.debug("sorted by tag");
         } else {
-            self.sort_order = SortOrder::TagWithDiffs;
             self.debug("sorted by tag, displaying only different tags");
         }
     }
@@ -1341,40 +1520,22 @@ impl<'a> App<'a> {
     }
 
     fn find_node_with_text(&mut self, search_text: String, start_node_id: tree_widget::Id, dir: SearchDirection) {
-        let mut cur_id = start_node_id;
-
-        loop {
-            let next_result = match dir {
-                SearchDirection::Forward => self.tree_widget.next(cur_id, false),
-                SearchDirection::Backward => self.tree_widget.prev(cur_id, false),
-            };
-
-            if let Some(next_id) = next_result {
-                // If we've wrapped around to the starting position, we've searched everything
-                if next_id == start_node_id {
-                    break;
-                }
-
-                if let Some(next_node) = self.tree_widget.nodes.get(next_id)
-                    && next_node.text.to_lowercase().contains(&search_text)
-                {
-                    self.debug(format!("searchtext: {}, {:?} -> {}", search_text, next_id, next_node.text));
-                    self.tree_widget.selected_id = next_id;
-                    let newly_opened = self.tree_widget.open(next_id);
-                    if matches!(self.mode, Mode::Search) {
-                        self.search_opened_nodes.extend(newly_opened);
-                    }
-                    return;
-                }
-
-                cur_id = next_id;
-            } else {
-                self.warn(format!("No more matches for '{search_text}'"));
-                return;
-            }
+        let Some(found_id) = self.tree_widget.find_text(&search_text, start_node_id, dir) else {
+            self.warn(format!("No more matches for '{search_text}'"));
+            return;
+        };
+        let text = self
+            .tree_widget
+            .nodes
+            .get(found_id)
+            .map(|node| node.text.clone())
+            .unwrap_or_default();
+        self.debug(format!("searchtext: {search_text}, {found_id:?} -> {text}"));
+        self.tree_widget.selected_id = found_id;
+        let newly_opened = self.tree_widget.open(found_id);
+        if matches!(self.mode, Mode::Search) {
+            self.search_opened_nodes.extend(newly_opened);
         }
-
-        self.warn(format!("No match for '{search_text}'"));
     }
 
     fn image_title(&self) -> String {
@@ -2050,6 +2211,7 @@ mod tests {
             VR::UI,
             dicom_core::PrimitiveValue::from(uid),
         ));
+        mark_trees_outdated(app);
     }
 
     #[test]
@@ -2379,6 +2541,7 @@ mod tests {
             .dicom_obj_for_source_mut(&source)
             .unwrap()
             .remove_element(tags::SERIES_INSTANCE_UID);
+        mark_trees_outdated(app);
     }
 
     fn edit_without_change(app: &mut App, node_id: tree_widget::Id) {
@@ -3015,6 +3178,14 @@ mod tests {
         };
         let dataset = app.dicom_data.dicom_obj_for_source_mut(&source).unwrap();
         dataset.put(dicom_core::DataElement::new(tag, vr, dicom_core::PrimitiveValue::from(value)));
+        mark_trees_outdated(app);
+    }
+
+    /// For data changed directly in tests, bypassing `refresh_nodes_for`.
+    fn mark_trees_outdated(app: &mut App) {
+        app.tree_cache.clear();
+        app.tree_needs_rebuild = true;
+        app.prebuild.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn element_node(app: &App, filename: &str, tag: dicom_core::Tag) -> tree_widget::Id {
@@ -3332,6 +3503,183 @@ mod tests {
                 .all(|text| text.contains(" · Series 81 CT · Atlas (ID ") && text.ends_with("(1 file)")),
             "{top_level:?}"
         );
+    }
+
+    fn fresh_texts(app: &App) -> Vec<String> {
+        let tree = app.sort_order.build_tree(&app.dicom_data);
+        node_texts(&tree).into_iter().map(String::from).collect()
+    }
+
+    fn assert_matches_fresh_build(app: &App, context: &str) {
+        assert_eq!(node_texts(&app.tree_widget), fresh_texts(app), "{context} in {:?}", app.sort_order);
+    }
+
+    fn visit_all_orders(app: &mut App) {
+        for key in ['2', '3', '4', '4', '1'] {
+            press(app, KeyCode::Char(key));
+        }
+    }
+
+    #[test]
+    fn switching_to_a_visited_order_uses_the_cached_tree() {
+        let mut app = search_app();
+        visit_all_orders(&mut app);
+        assert_eq!(app.tree_cache.len(), 4);
+        let builds = app.tree_builds;
+
+        for key in ['2', '3', '4', '4', '1', '4', '2', '2', '1', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_matches_fresh_build(&app, &format!("after {key}"));
+        }
+        assert_eq!(app.tree_builds, builds);
+    }
+
+    #[test]
+    fn cached_tree_gets_the_view_of_a_fresh_build() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('2'));
+        let fresh_open = app.tree_widget.open_nodes.len();
+        app.tree_widget.expand_recursive(app.tree_widget.root_id);
+        app.tree_widget.selected_id = *app.tree_widget.nodes[app.tree_widget.root_id].children.last().unwrap();
+
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tree_widget.open_nodes.len(), fresh_open);
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
+    }
+
+    #[test]
+    fn edits_keep_cached_trees_equal_to_a_fresh_build() {
+        let mut app = search_app();
+        visit_all_orders(&mut app);
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+        assert!(app.tree_cache.contains_key(&SortOrder::Study { all_levels: false }));
+        assert!(!app.tree_cache.contains_key(&SortOrder::Tag), "tag-sorted trees are dropped");
+        edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
+        assert!(!app.tree_cache.contains_key(&SortOrder::Study { all_levels: false }), "layout tag");
+
+        for key in ['2', '3', '4', '4', '1', '4', '2', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_matches_fresh_build(&app, &format!("after {key}"));
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_across_cached_orders_match_a_fresh_build() {
+        let mut app = search_app();
+        visit_all_orders(&mut app);
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+        edit_element(&mut app, "test.dcm", tags::STUDY_DATE, VR::DA, "20260101");
+        visit_all_orders(&mut app);
+
+        let steps = [
+            "u", "4", "u", "2", "r", "1", "r", "3", "u", "4", "4", "u", "1", "r", "2", "4", "r", "1",
+        ];
+        for step in steps {
+            match step {
+                "u" => app.undo_cmd(),
+                "r" => app.redo_cmd(),
+                key => press(&mut app, KeyCode::Char(key.chars().next().unwrap())),
+            }
+            if !app.sort_order.is_tag_sorted() || !matches!(step, "u" | "r") {
+                assert_matches_fresh_build(&app, &format!("after {step}"));
+            }
+        }
+    }
+
+    #[test]
+    fn outdated_or_superfluous_prebuilt_trees_are_discarded() {
+        let mut app = search_app();
+        let prebuilt = |app: &App, generation, order: SortOrder| PrebuiltTree {
+            generation,
+            order,
+            tree: order.build_tree(&app.dicom_data),
+        };
+        let old_generation = app.prebuild.generation();
+        let outdated = prebuilt(&app, old_generation, SortOrder::Tag);
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+        let generation = app.prebuild.generation();
+        assert_ne!(generation, old_generation);
+
+        assert!(!app.store_prebuilt_tree(outdated));
+        assert!(app.tree_cache.is_empty());
+        assert!(
+            !app.store_prebuilt_tree(prebuilt(&app, generation, SortOrder::Filename)),
+            "active order"
+        );
+        assert!(app.store_prebuilt_tree(prebuilt(&app, generation, SortOrder::Tag)));
+        assert!(
+            !app.store_prebuilt_tree(prebuilt(&app, generation, SortOrder::Tag)),
+            "already cached"
+        );
+
+        let builds = app.tree_builds;
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tree_builds, builds);
+        assert_matches_fresh_build(&app, "prebuilt");
+    }
+
+    #[test]
+    fn background_prebuild_builds_all_other_orders_once_per_generation() {
+        let mut app = search_app();
+        app.start_prebuild();
+        assert!(app.prebuild.channel.is_none(), "disabled until the app runs");
+
+        app.prebuild.enabled = true;
+        app.start_prebuild();
+        let generation = app.prebuild.generation();
+        assert_eq!(app.prebuild.requested, SortOrder::ALL[1..].iter().copied().collect::<HashSet<_>>());
+        let receiver = &app.prebuild.channel.as_ref().unwrap().1;
+        let prebuilt: Vec<_> = (0..4).map(|_| receiver.recv().unwrap()).collect();
+        assert_eq!(prebuilt.iter().map(|p| p.order).collect::<Vec<_>>(), SortOrder::ALL[1..]);
+        for tree in prebuilt {
+            assert!(app.store_prebuilt_tree(tree));
+        }
+
+        app.start_prebuild();
+        assert!(app.prebuild.try_receive().is_none());
+        let builds = app.tree_builds;
+        visit_all_orders(&mut app);
+        assert_eq!(app.tree_builds, builds);
+
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+        assert_eq!(app.prebuild.requested_generation, generation + 1);
+        assert_eq!(
+            app.prebuild.requested,
+            HashSet::from([SortOrder::Tag, SortOrder::TagWithDiffs]),
+            "dropped tag-sorted trees are rebuilt"
+        );
+
+        press(&mut app, KeyCode::Char('2'));
+        app.undo_cmd();
+        assert!(app.tree_needs_rebuild);
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.tree_cache.contains_key(&SortOrder::Tag));
+        assert!(
+            app.prebuild.requested.contains(&SortOrder::Tag),
+            "the outdated tree of the left order is rebuilt in the background"
+        );
+    }
+
+    #[test]
+    fn search_in_a_cached_tree_finds_text_changed_by_an_edit() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        app.tree_widget.build_search_index();
+        press(&mut app, KeyCode::Char('1'));
+        edit_element(&mut app, "test2.dcm", tags::MANUFACTURER, VR::LO, "Zyxwv");
+
+        press(&mut app, KeyCode::Char('4'));
+        app.input_text = Some("/ZYXWV".to_string());
+        let root_id = app.tree_widget.root_id;
+        app.try_search(SearchDirection::Forward, root_id);
+        assert_eq!(selected_source(&app), Some((tags::MANUFACTURER, "test2.dcm".to_string())));
+        let selected = app.tree_widget.selected_id;
+        assert_eq!(app.tree_widget.nearest_visible(selected), selected);
+
+        app.try_search(SearchDirection::Forward, selected);
+        assert_eq!(app.tree_widget.selected_id, selected);
+        assert_eq!(status_text(&app), "No more matches for 'zyxwv'");
     }
 
     fn render_app(app: &mut App) -> Buffer {
@@ -3941,5 +4289,148 @@ mod tests {
         app.undo_cmd();
         press(&mut app, KeyCode::Char('w'));
         assert_eq!(status_text(&app), "Saved 1 file(s)");
+    }
+}
+
+#[cfg(test)]
+mod load_timing {
+    use super::*;
+    use std::path::Path;
+
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let start = Instant::now();
+        let result = f();
+        (result, start.elapsed())
+    }
+
+    fn press(app: &mut App, key: char) -> Duration {
+        timed(|| app.handle_key_event(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))).1
+    }
+
+    fn last_node_in_tree_order(tree: &tree_widget::TreeWidget) -> tree_widget::Id {
+        let mut id = tree.root_id;
+        while let Some(&last) = tree.nodes[id].children.last() {
+            id = last;
+        }
+        id
+    }
+
+    /// Prints switch, prebuild, search, sibling and edit times on the trees of a (large) directory, e.g.
+    /// `DCMTAGGER_BENCH_DIR=/path/to/data cargo test --release load_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a directory in DCMTAGGER_BENCH_DIR"]
+    fn tree_cache_timing() {
+        let Some(path) = std::env::var_os("DCMTAGGER_BENCH_DIR").filter(|p| Path::new(p).exists()) else {
+            println!("DCMTAGGER_BENCH_DIR not set or missing, skipping");
+            return;
+        };
+        let dicom_data = DicomData::load(Path::new(&path), None).unwrap();
+        let param = AppParameter {
+            input_path: path.to_string_lossy().into_owned(),
+            debug: false,
+        };
+        let (mut app, elapsed) = timed(|| App::new(param, dicom_data));
+        println!("initial tree (order 1): {elapsed:?}");
+
+        app.prebuild.enabled = true;
+        let start = Instant::now();
+        app.start_prebuild();
+        let receiver = &app.prebuild.channel.as_ref().unwrap().1;
+        let prebuilt: Vec<_> = (0..4).map(|_| receiver.recv().unwrap()).collect();
+        println!("background prebuild of the 4 other orders incl. search index: {:?}", start.elapsed());
+        for tree in prebuilt {
+            app.store_prebuilt_tree(tree);
+        }
+
+        let builds = app.tree_builds;
+        for key in ['4', '4', '1', '2', '3', '4', '1', '2', '1'] {
+            let elapsed = press(&mut app, key);
+            println!("switch with key {key} to cached {:?}: {elapsed:?}", app.sort_order);
+        }
+        assert_eq!(app.tree_builds, builds);
+
+        let query = app.tree_widget.nodes[last_node_in_tree_order(&app.tree_widget)].text.to_lowercase();
+        let root_id = app.tree_widget.root_id;
+        let (_, walk) = timed(|| {
+            let mut id = root_id;
+            while let Some(next) = app.tree_widget.next(id, false) {
+                if app.tree_widget.nodes[next].text.to_lowercase().contains(&query) {
+                    break;
+                }
+                id = next;
+            }
+        });
+        println!("search by tree walk with to_lowercase (before), hit at the end: {walk:?}");
+        let (_, index_build) = timed(|| app.tree_widget.build_search_index());
+        println!("search index build for the active tree (once, lazily): {index_build:?}");
+        let mut per_key = Vec::new();
+        for len in 1..=query.chars().count() {
+            app.input_text = Some(format!("/{}", query.chars().take(len).collect::<String>()));
+            per_key.push(timed(|| app.try_search(SearchDirection::Forward, root_id)).1);
+        }
+        println!(
+            "search per keystroke while typing the text of the last node ({} keys): max {:?}",
+            per_key.len(),
+            per_key.iter().max().unwrap()
+        );
+        app.input_text = Some("/no such text in any node".to_string());
+        let (_, no_hit) = timed(|| app.try_search(SearchDirection::Forward, root_id));
+        println!("search without a hit (whole tree): {no_hit:?}");
+
+        for key in ['1', '2'] {
+            press(&mut app, key);
+            let tree = &mut app.tree_widget;
+            let (parent, _) = tree.nodes.iter().max_by_key(|(_, node)| node.children.len()).unwrap();
+            let children = tree.nodes[parent].children.clone();
+            tree.selected_id = children[0];
+            let (_, elapsed) = timed(|| {
+                for _ in 1..children.len() {
+                    tree.select_next_sibling();
+                }
+            });
+            assert_eq!(tree.selected_id, *children.last().unwrap());
+            println!(
+                "next sibling in {:?} over {} siblings: {:?} per step",
+                app.sort_order,
+                children.len(),
+                elapsed / children.len() as u32
+            );
+        }
+
+        press(&mut app, '1');
+        app.receive_prebuilt_trees();
+        for tag in [tags::MANUFACTURER, tags::SERIES_DESCRIPTION] {
+            let file = app
+                .dicom_data
+                .dataset_keys()
+                .find(|&key| app.dicom_data.dataset(key).unwrap().element(tag).is_ok());
+            let Some(file) = file.map(str::to_string) else { continue };
+            let element = app.dicom_data.dataset(&file).unwrap().element(tag).unwrap().clone();
+            let cached = app.tree_cache.len();
+            let (_, elapsed) = timed(|| app.execute_cmd(Box::new(TagEditCmd::new(file, element.clone(), element))));
+            println!(
+                "edit {tag} in order 1 with {cached} cached trees: {elapsed:?}, {} trees still cached",
+                app.tree_cache.len()
+            );
+        }
+        let (_, elapsed) = timed(|| press(&mut app, '2'));
+        println!("switch to order 2 after an edit (built in the foreground): {elapsed:?}");
+        app.input_text = Some("/no such text in any node".to_string());
+        let root_id = app.tree_widget.root_id;
+        let (_, elapsed) = timed(|| app.try_search(SearchDirection::Forward, root_id));
+        println!("first search in a newly built or edited tree (builds the index): {elapsed:?}");
+
+        press(&mut app, '1');
+        let (_, expand) = timed(|| app.tree_widget.expand_recursive(root_id));
+        let root_id = app.tree_widget.root_id;
+        let (visible, elapsed) = timed(|| app.tree_widget.visible_nodes());
+        println!(
+            "E on the root: {expand:?}, then visible_nodes per render: {elapsed:?} for {} nodes",
+            visible.len()
+        );
+        app.tree_widget.selected_id = *visible.last().unwrap();
+        let (_, elapsed) = timed(|| app.tree_widget.scroll_to_selection(&visible, 40));
+        println!("scroll_to_selection per render with the last node selected: {elapsed:?}");
+        app.tree_widget.collapse_recursive(root_id);
     }
 }

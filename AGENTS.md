@@ -40,6 +40,8 @@ cargo test
 - `kitty_image::frame_timing::per_frame_timing` is `#[ignore]`d; it prints decode/RGB/upload timings for the multi-frame file in `DCMTAGGER_BENCH_FILE` (`cargo test --release frame_timing -- --ignored --nocapture`).
 - `dicom::load_timing::directory_load_timing` is `#[ignore]`d; it prints the load time, the build times of sort orders 1–4 and node counts
   (with a rough tree memory estimate) for the directory in `DCMTAGGER_BENCH_DIR` (`cargo test --release load_timing -- --ignored --nocapture`).
+  The same command runs `app::load_timing::tree_cache_timing`: background prebuild, switches to cached trees, search per keystroke, sibling
+  steps, edits with cached trees, `E` on the root.
 
 ## Formatting
 
@@ -67,22 +69,30 @@ src/
 
 ### Core Types
 
-- `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
+- `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
+  orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
 - `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
-  `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`).
-- `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`
+  `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
+- `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
   (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `skipped_files` (with reason).
+  `Clone` is cheap (shared headers, `dicom_obj_for_source_mut` copies a header on write via `Arc::make_mut`); used as snapshot for the prebuild.
   Tag statistics (distinct values / max length per tag) are not stored; they are computed per series while building the tag order.
 - File key: the path relative to `root_path` with `/` separators (`lung-ct/IM0001`; the bare file name for a flat directory or a single-file
   input). Used by `datasets_by_filename`, `TagSource.filename`, `TagEditCmd.filename`, `ImageKey.file` and `modified_files`; the file path is
   `DicomData::file_path(key)` (`root_path.join(key)`, or `root_path` for a single file).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
 - `TagSource { tag, filename: Arc<str> }`: links a tree node to its top-level element in a dataset (no path into sequences).
-- `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, `open_nodes: HashSet<Id>`.
-  `TreeNode { text, children, parent_id, source, file }`; `file: Option<Arc<str>>` marks the node a file subtree starts at (the root for a
-  single file). File nodes are identified only by this marker, never by their text.
+- `TreeWidget` (`tree_widget.rs`): `nodes: SlotMap<Id, TreeNode>`, `root_id`, `selected_id`, `visible_start_id`, `open_nodes: HashSet<Id>`,
+  plus `initial_open` (open nodes after building, restored by `reset_view`), `file_nodes` (file key → file node, set via `set_file`) and a lazy
+  `search_index`. `TreeNode { text, children, parent_id, source, file, sibling_index }`; `file: Option<Arc<str>>` marks the node a file subtree
+  starts at (the root for a single file). File nodes are identified only by this marker, never by their text. `sibling_index` is the position
+  in the parent's `children` (O(1) sibling navigation and index paths); children are only ever appended while building, trees are never
+  restructured afterwards. Change node texts only via `set_text` (drops the search index).
+- Search index: all lowercased node texts in pre-order (ignoring open state), each followed by `\0`, in one `String` with start offsets;
+  `find_text(query, start, dir)` is a single `find`/`rfind` after/before the start node (no wrap-around, as the former tree walk). Built
+  lazily on the first search (or by the prebuild), dropped by `add_child`/`set_text`.
 - Image state in `App`: `show_image` (on by default), `shown_image`/`current_frame: Option<ImageKey { file, frame }>`, `shown_image_frames`,
   `image_dataset` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
   `image_status` (error text shown in the panel), `user_window` with its
@@ -108,13 +118,23 @@ src/
    one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
    At startup the first file node is selected and its ancestors are opened. Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
    inside file subtrees (`FileAnchor`: filename + child index path below the file node); other switches select the root.
+   Tree cache (`App::activate_tree`): a switch takes the cached tree of the order (else builds it) and resets it to the view of a fresh build
+   (`reset_view`) before the state transfer above, so switches behave as before without rebuilding; the previous tree goes into the cache
+   unless `tree_needs_rebuild`. Pressing the key of the active order only resets the view (rebuilds if `tree_needs_rebuild`).
+   Background prebuild (`Prebuild`): `App::run` enables it after the first draw and builds all missing orders (with search index) in a
+   thread from a `DicomData` clone; `run` polls the channel each loop (`receive_prebuilt_trees`). Every data change increments the shared
+   `generation`; results of an older generation, of the active order or of an already cached order are dropped, an outdated build stops
+   before its next tree. Missing orders are requested again after invalidations. Large trees are freed in a background thread.
 3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
 4. `State::Updated(elem)` → `TagEditCmd { filename, old_element, new_element }` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
    `TagEditCmd::apply` writes the element (`put_element`), calls `App::refresh_nodes_for(source)`
    (updates node texts in place, in tag order the tag header and its element nodes from the statistics of their series; in study order a change
    of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping selection and open nodes; in tag order it rebuilds the tree, keeping open
-   nodes by index path and the selection by its source), marks the file as modified; the image is reloaded.
+   nodes by index path and the selection by its source), marks the file as modified; the image is reloaded. An in-place refresh of the active
+   tag-sorted tree sets `tree_needs_rebuild` (its nodes may differ from a fresh build). Cached trees: filename tree refreshed in place, study
+   trees refreshed in place unless a layout tag changed (then dropped), tag-sorted trees always dropped; dropped orders are prebuilt again.
+   In file subtrees the refresh only walks the subtree of the file (`TreeWidget::file_node`).
 5. `w` saves all modified files via `DicomData::save_file(key)`: canonicalizes the path (writes through symlinks), refuses with
    "changed on disk since loading" if mtime or size differ from `file_stamps`, builds the file with `full_dataset` (header from memory,
    PixelData and following elements from disk), writes `.<name>.dcmtagger-tmp` next to it, copies the permissions and renames it over the

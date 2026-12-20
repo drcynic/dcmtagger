@@ -27,13 +27,14 @@ pub struct TagSource {
 
 pub type ProgressFn<'a> = &'a (dyn Fn(usize, usize) + Sync);
 
-#[derive(Debug, Default)]
+/// Cloning is cheap (the headers are shared until one of them is changed), e.g. to build trees in another thread.
+#[derive(Debug, Default, Clone)]
 pub struct DicomData {
     root_path: PathBuf,
     root_is_dir: bool,
     /// Headers (all elements before PixelData) keyed by the path relative to `root_path` with `/` separators; the bare
     /// file name for a single-file input.
-    datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
+    datasets_by_filename: BTreeMap<String, Arc<Dataset>>,
     /// Modification time and size of each file at load (or last save), to detect changes on disk before saving.
     file_stamps: HashMap<String, FileStamp>,
     skipped_files: Vec<SkippedFile>,
@@ -230,7 +231,7 @@ impl DicomData {
                 match result {
                     Ok((dataset, stamp)) => {
                         file_stamps.insert(key.clone(), stamp);
-                        datasets_by_filename.insert(key.clone(), dataset);
+                        datasets_by_filename.insert(key.clone(), Arc::new(dataset));
                     }
                     Err(_) => skipped_files.push(SkippedFile {
                         name: key.clone(),
@@ -252,7 +253,7 @@ impl DicomData {
                 .with_context(|| format!("failed to read DICOM file {}", path.display()))?;
             let (filename, (dataset, stamp)) = filename;
             file_stamps.insert(filename.clone(), stamp);
-            datasets_by_filename.insert(filename, dataset);
+            datasets_by_filename.insert(filename, Arc::new(dataset));
             if let Some(progress) = progress {
                 progress(1, 1);
             }
@@ -296,9 +297,14 @@ impl DicomData {
         self.datasets_by_filename.len()
     }
 
+    #[cfg(test)]
+    pub fn dataset_keys(&self) -> impl Iterator<Item = &str> {
+        self.datasets_by_filename.keys().map(String::as_str)
+    }
+
     /// Header of the file `key`.
     pub fn dataset(&self, key: &str) -> Option<&FileDicomObject<InMemDicomObject>> {
-        self.datasets_by_filename.get(key)
+        self.datasets_by_filename.get(key).map(|dataset| &**dataset)
     }
 
     pub fn file_path(&self, key: &str) -> PathBuf {
@@ -344,11 +350,11 @@ impl DicomData {
     }
 
     pub fn dicom_obj_for_source(&self, source: &TagSource) -> Option<&FileDicomObject<InMemDicomObject>> {
-        self.datasets_by_filename.get(&*source.filename)
+        self.dataset(&source.filename)
     }
 
     pub fn dicom_obj_for_source_mut(&mut self, source: &TagSource) -> Option<&mut FileDicomObject<InMemDicomObject>> {
-        self.datasets_by_filename.get_mut(&*source.filename)
+        self.datasets_by_filename.get_mut(&*source.filename).map(Arc::make_mut)
     }
 
     /// Directory tree (directories first, chains of single subdirectories merged) with the file subtrees below; for a
@@ -365,7 +371,7 @@ impl DicomData {
             add_dir_children(&mut tree_widget, root_id, &root);
         } else if let Some((filename, dataset)) = self.datasets_by_filename.first_key_value() {
             let file: Arc<str> = Arc::from(filename.as_str());
-            tree_widget.nodes[root_id].file = Some(file.clone());
+            tree_widget.set_file(root_id, file.clone());
             read_data_into_tree(&mut tree_widget, &file, dataset, root_id);
         }
 
@@ -373,7 +379,7 @@ impl DicomData {
     }
 
     pub fn has_tag_sorted_layout(&self) -> bool {
-        self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(is_multi_frame)
+        self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(|dataset| is_multi_frame(dataset))
     }
 
     /// Updates the texts of the top-level element nodes of `source` (in the tag-sorted layout all element nodes of its
@@ -382,17 +388,33 @@ impl DicomData {
     /// values or the series of a file changed.
     pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
         let tag_sorted = tag_sorted && self.has_tag_sorted_layout();
-        let matching_ids: Vec<_> = tree_widget
-            .nodes
-            .iter()
-            .filter(|(_, node)| {
-                node.source
-                    .as_ref()
-                    .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
-            })
-            .map(|(id, _)| id)
-            .filter(|&id| !tree_widget.has_ancestor_with_source(id))
-            .collect();
+        let is_match = |node: &tree_widget::TreeNode| {
+            node.source
+                .as_ref()
+                .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
+        };
+        let matching_ids: Vec<_> = match tree_widget.file_node(&source.filename) {
+            Some(file_node) => {
+                let mut ids = Vec::new();
+                let mut stack = vec![file_node];
+                while let Some(id) = stack.pop() {
+                    let node = &tree_widget.nodes[id];
+                    if node.source.is_none() {
+                        stack.extend(&node.children);
+                    } else if is_match(node) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            }
+            None => tree_widget
+                .nodes
+                .iter()
+                .filter(|(_, node)| is_match(node))
+                .map(|(id, _)| id)
+                .filter(|&id| !tree_widget.has_ancestor_with_source(id))
+                .collect(),
+        };
         for id in matching_ids {
             if tag_sorted {
                 if let Some(header_id) = tree_widget.nodes[id].parent_id {
@@ -402,7 +424,7 @@ impl DicomData {
                 .dicom_obj_for_source(source)
                 .and_then(|dataset| dataset.element(source.tag).ok())
             {
-                tree_widget.nodes[id].text = element_text(elem, source.tag);
+                tree_widget.set_text(id, element_text(elem, source.tag));
             }
         }
     }
@@ -424,10 +446,10 @@ impl DicomData {
         }
         let max_length = accumulator.stats().and_then(|(_, max_length)| max_length);
         if let Some(&(_, _, first_elem)) = elements.first() {
-            tree_widget.nodes[header_id].text = tag_sorted_header_text(first_elem, max_length);
+            tree_widget.set_text(header_id, tag_sorted_header_text(first_elem, max_length));
         }
         for (id, filename, elem) in elements {
-            tree_widget.nodes[id].text = tag_sorted_element_text(elem, &filename, max_length);
+            tree_widget.set_text(id, tag_sorted_element_text(elem, &filename, max_length));
         }
     }
 
@@ -610,7 +632,7 @@ impl SeriesGroup<'_> {
     }
 }
 
-fn group_by_patient(datasets_by_filename: &BTreeMap<String, Dataset>) -> Vec<PatientGroup<'_>> {
+fn group_by_patient(datasets_by_filename: &BTreeMap<String, Arc<Dataset>>) -> Vec<PatientGroup<'_>> {
     type SeriesMap<'a> = BTreeMap<Option<String>, SeriesGroup<'a>>;
     type StudyMap<'a> = BTreeMap<Option<String>, (StudyGroup<'a>, SeriesMap<'a>)>;
     let mut patients: BTreeMap<Option<PatientKey>, (PatientGroup, StudyMap)> = BTreeMap::new();
@@ -656,7 +678,7 @@ fn group_by_patient(datasets_by_filename: &BTreeMap<String, Dataset>) -> Vec<Pat
                 tag_stats: HashMap::new(),
             })
             .files
-            .push((filename.as_str(), dataset));
+            .push((filename.as_str(), &**dataset));
     }
 
     let mut patients: Vec<PatientGroup> = patients
@@ -895,7 +917,7 @@ fn add_dir_children(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotma
 fn add_file_node(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, text: &str, key: &str, dataset: &Dataset) {
     let file: Arc<str> = Arc::from(key);
     let file_id = tree_widget.add_child(text, parent_id, None);
-    tree_widget.nodes[file_id].file = Some(file.clone());
+    tree_widget.set_file(file_id, file.clone());
     read_data_into_tree(tree_widget, &file, dataset, file_id);
 }
 
@@ -1625,7 +1647,7 @@ mod tests {
     }
 
     fn dicom_data_from(root_path: &str, datasets: Vec<(&str, FileDicomObject<InMemDicomObject>)>) -> DicomData {
-        let datasets_by_filename: BTreeMap<_, _> = datasets.into_iter().map(|(name, ds)| (name.to_string(), ds)).collect();
+        let datasets_by_filename: BTreeMap<_, _> = datasets.into_iter().map(|(name, ds)| (name.to_string(), Arc::new(ds))).collect();
         DicomData {
             root_path: PathBuf::from(root_path),
             root_is_dir: false,
@@ -2063,7 +2085,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            tag_stats(dicom_data.datasets_by_filename.values())[&dicom_dictionary_std::tags::INSTITUTION_ADDRESS],
+            tag_stats(dicom_data.datasets_by_filename.values().map(|dataset| &**dataset))[&dicom_dictionary_std::tags::INSTITUTION_ADDRESS],
             (2, Some(14))
         );
         let tree = dicom_data.tree_sorted_by_tag(1);
@@ -2343,7 +2365,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            tag_stats(dicom_data.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(dicom_data.datasets_by_filename.values().map(|dataset| &**dataset))[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(2))
         );
 
@@ -2367,7 +2389,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            tag_stats(same.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(same.datasets_by_filename.values().map(|dataset| &**dataset))[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, None)
         );
         let differ = dicom_data_from(
@@ -2378,7 +2400,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            tag_stats(differ.datasets_by_filename.values())[&dicom_dictionary_std::tags::PATIENT_NAME],
+            tag_stats(differ.datasets_by_filename.values().map(|dataset| &**dataset))[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(4))
         );
     }

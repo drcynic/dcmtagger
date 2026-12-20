@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::dicom::TagSource;
@@ -9,7 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{StatefulWidget, Widget},
 };
-use slotmap::SlotMap;
+use slotmap::{SecondaryMap, SlotMap};
 
 pub type Id = slotmap::DefaultKey;
 
@@ -21,6 +21,8 @@ pub struct TreeNode {
     pub source: Option<TagSource>,
     /// Key of the file whose subtree starts at this node (the root for a single-file input).
     pub file: Option<Arc<str>>,
+    /// Position in the parent's `children`.
+    pub sibling_index: usize,
 }
 
 impl TreeNode {
@@ -31,7 +33,32 @@ impl TreeNode {
             parent_id: None,
             source,
             file: None,
+            sibling_index: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SearchDirection {
+    Forward,
+    Backward,
+}
+
+/// Lowercased node texts in tree order (pre-order, ignoring open state), each followed by a `\0`, in one string, so
+/// that a search is a single substring search instead of a tree walk with one search per node.
+#[derive(Debug, Default)]
+struct SearchIndex {
+    text: String,
+    starts: Vec<usize>,
+    ids: Vec<Id>,
+    positions: SecondaryMap<Id, usize>,
+}
+
+impl SearchIndex {
+    const SEPARATOR: char = '\0';
+
+    fn position_at(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&start| start <= offset) - 1
     }
 }
 
@@ -42,6 +69,10 @@ pub struct TreeWidget {
     pub selected_id: Id,
     pub open_nodes: HashSet<Id>,
     pub nodes: SlotMap<Id, TreeNode>,
+    /// Open nodes right after building, restored by `reset_view`.
+    initial_open: HashSet<Id>,
+    file_nodes: HashMap<Arc<str>, Id>,
+    search_index: Option<SearchIndex>,
 }
 
 impl TreeWidget {
@@ -54,17 +85,90 @@ impl TreeWidget {
             selected_id: root_id,
             open_nodes: HashSet::new(),
             nodes,
+            ..Default::default()
         }
     }
 
+    /// Children are only ever appended, which keeps `sibling_index` valid.
     pub fn add_child(&mut self, text: &str, parent_id: Id, source: Option<TagSource>) -> Id {
         let mut child = TreeNode::new(text.to_string(), source);
         child.parent_id = Some(parent_id);
+        child.sibling_index = self.nodes.get(parent_id).map_or(0, |parent| parent.children.len());
         let child_id = self.nodes.insert(child);
         if let Some(parent) = self.nodes.get_mut(parent_id) {
             parent.children.push(child_id);
         }
+        self.search_index = None;
         child_id
+    }
+
+    /// Marks `node_id` as the node of the file `file`.
+    pub fn set_file(&mut self, node_id: Id, file: Arc<str>) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.file = Some(file.clone());
+            self.file_nodes.insert(file, node_id);
+        }
+    }
+
+    pub fn file_node(&self, file: &str) -> Option<Id> {
+        self.file_nodes.get(file).copied()
+    }
+
+    /// Changes the text of a node; the search index is rebuilt on the next search.
+    pub fn set_text(&mut self, node_id: Id, text: String) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.text = text;
+            self.search_index = None;
+        }
+    }
+
+    /// Remembers the current open nodes as the state `reset_view` returns to.
+    pub fn mark_initial_state(&mut self) {
+        self.initial_open = self.open_nodes.clone();
+    }
+
+    /// Restores the open nodes of `mark_initial_state` and selects the root, as in a freshly built tree.
+    pub fn reset_view(&mut self) {
+        self.open_nodes = self.initial_open.clone();
+        self.selected_id = self.root_id;
+        self.visible_start_id = self.root_id;
+    }
+
+    pub fn build_search_index(&mut self) {
+        if self.search_index.is_some() {
+            return;
+        }
+        let mut index = SearchIndex::default();
+        let mut stack = vec![self.root_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            index.positions.insert(id, index.ids.len());
+            index.ids.push(id);
+            index.starts.push(index.text.len());
+            index.text.push_str(&node.text.to_lowercase());
+            index.text.push(SearchIndex::SEPARATOR);
+            stack.extend(node.children.iter().rev());
+        }
+        self.search_index = Some(index);
+    }
+
+    /// The first node after (or before) `start_id` in tree order whose text contains the lowercase `query`, not
+    /// wrapping around at the end of the tree.
+    pub fn find_text(&mut self, query: &str, start_id: Id, dir: SearchDirection) -> Option<Id> {
+        if query.contains(SearchIndex::SEPARATOR) {
+            return None;
+        }
+        self.build_search_index();
+        let index = self.search_index.as_ref()?;
+        let start = *index.positions.get(start_id)?;
+        let offset = match dir {
+            SearchDirection::Forward => {
+                let from = *index.starts.get(start + 1)?;
+                from + index.text[from..].find(query)?
+            }
+            SearchDirection::Backward => index.text[..index.starts[start]].rfind(query)?,
+        };
+        Some(index.ids[index.position_at(offset)])
     }
 
     /// The first file node below the root in tree order, not descending into file subtrees.
@@ -141,7 +245,7 @@ impl TreeWidget {
         let mut id = node_id;
         while id != ancestor {
             let parent_id = self.nodes.get(id)?.parent_id?;
-            path.push(self.nodes.get(parent_id)?.children.iter().position(|&child| child == id)?);
+            path.push(self.child_index(parent_id, id)?);
             id = parent_id;
         }
         path.reverse();
@@ -329,20 +433,19 @@ impl TreeWidget {
         }
     }
 
+    fn child_index(&self, parent_id: Id, child_id: Id) -> Option<usize> {
+        let index = self.nodes.get(child_id)?.sibling_index;
+        (self.nodes.get(parent_id)?.children.get(index) == Some(&child_id)).then_some(index)
+    }
+
     fn next_sibling(&self, parent_id: Id, cur_id: Id) -> Option<Id> {
-        let parent = self.nodes.get(parent_id)?;
-        let index = parent.children.iter().position(|&id| id == cur_id)?;
-        if index + 1 < parent.children.len() {
-            Some(parent.children[index + 1])
-        } else {
-            None
-        }
+        let index = self.child_index(parent_id, cur_id)?;
+        self.nodes[parent_id].children.get(index + 1).copied()
     }
 
     fn prev_sibling(&self, parent_id: Id, cur_id: Id) -> Option<Id> {
-        let parent = self.nodes.get(parent_id)?;
-        let index = parent.children.iter().position(|&id| id == cur_id)?;
-        if index > 0 { Some(parent.children[index - 1]) } else { None }
+        let index = self.child_index(parent_id, cur_id)?.checked_sub(1)?;
+        self.nodes[parent_id].children.get(index).copied()
     }
 
     pub fn level(&self, node_id: Id) -> VecDeque<bool> {
@@ -905,6 +1008,126 @@ mod tests {
         assert!(!tree.has_ancestor_with_source(leaf_id));
         let orphan_id = tree.add_child("orphan", child_id, None);
         assert_eq!(tree.nodes[orphan_id].parent_id, Some(child_id));
+    }
+
+    /// The tree walk the search used before the search index.
+    fn walk_find(tree: &TreeWidget, query: &str, start_id: Id, dir: SearchDirection) -> Option<Id> {
+        let mut cur_id = start_id;
+        loop {
+            cur_id = match dir {
+                SearchDirection::Forward => tree.next(cur_id, false),
+                SearchDirection::Backward => tree.prev(cur_id, false),
+            }?;
+            if tree.nodes[cur_id].text.to_lowercase().contains(query) {
+                return Some(cur_id);
+            }
+        }
+    }
+
+    fn search_tree() -> TreeWidget {
+        let mut tree = TreeWidget::new("Root".to_string());
+        let a = tree.add_child("Alpha", tree.root_id, None);
+        let b = tree.add_child("beta ALPHA", a, None);
+        tree.add_child("gamma", b, None);
+        tree.add_child("Delta alpha", a, None);
+        let e = tree.add_child("epsilon", tree.root_id, None);
+        tree.add_child("ALPHA zeta", e, None);
+        tree.add_child("eta", tree.root_id, None);
+        tree
+    }
+
+    #[test]
+    fn find_text_matches_the_tree_walk_from_every_node_in_both_directions() {
+        let mut tree = search_tree();
+        let ids: Vec<Id> = tree.nodes.keys().collect();
+        for query in ["alpha", "a", "eta", "root", "missing", "e"] {
+            for &start in &ids {
+                for dir in [SearchDirection::Forward, SearchDirection::Backward] {
+                    let expected = walk_find(&tree, query, start, dir);
+                    assert_eq!(
+                        tree.find_text(query, start, dir),
+                        expected,
+                        "{query} from {} {dir:?}",
+                        tree.nodes[start].text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_text_does_not_wrap_and_ignores_missing_start_nodes() {
+        let mut tree = search_tree();
+        let last = *tree.nodes[tree.root_id].children.last().unwrap();
+        assert_eq!(tree.find_text("alpha", last, SearchDirection::Forward), None);
+        assert_eq!(tree.find_text("alpha", tree.root_id, SearchDirection::Backward), None);
+        let (mut other, _, _, leaf_id) = sample_tree();
+        other.nodes.remove(leaf_id);
+        assert_eq!(other.find_text("root", leaf_id, SearchDirection::Backward), None);
+    }
+
+    #[test]
+    fn search_index_follows_set_text_and_add_child() {
+        let mut tree = search_tree();
+        let eta = *tree.nodes[tree.root_id].children.last().unwrap();
+        assert_eq!(tree.find_text("theta", tree.root_id, SearchDirection::Forward), None);
+        tree.set_text(eta, "THETA".to_string());
+        assert_eq!(tree.nodes[eta].text, "THETA");
+        assert_eq!(tree.find_text("theta", tree.root_id, SearchDirection::Forward), Some(eta));
+
+        let iota = tree.add_child("iota", eta, None);
+        assert_eq!(tree.find_text("iota", tree.root_id, SearchDirection::Forward), Some(iota));
+    }
+
+    #[test]
+    fn sibling_index_drives_sibling_navigation_and_index_paths() {
+        let mut tree = TreeWidget::new("root".to_string());
+        let ids: Vec<_> = (0..5).map(|i| tree.add_child(&format!("child{i}"), tree.root_id, None)).collect();
+        let grandchild = tree.add_child("grandchild", ids[2], None);
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(tree.nodes[id].sibling_index, index);
+            assert_eq!(tree.next_sibling(tree.root_id, id), ids.get(index + 1).copied());
+            assert_eq!(tree.prev_sibling(tree.root_id, id), index.checked_sub(1).map(|i| ids[i]));
+            assert_eq!(tree.is_last_siblings(id), index == 4);
+        }
+        assert_eq!(tree.nodes[grandchild].sibling_index, 0);
+        assert_eq!(tree.next_sibling(ids[2], grandchild), None);
+        assert_eq!(tree.prev_sibling(ids[2], grandchild), None);
+        assert_eq!(tree.index_path(tree.root_id, grandchild), Some(vec![2, 0]));
+        assert_eq!(tree.next_sibling(ids[1], ids[2]), None, "not a child of that parent");
+
+        tree.selected_id = ids[0];
+        for &id in &ids[1..] {
+            tree.select_next_sibling();
+            assert_eq!(tree.selected_id, id);
+        }
+        tree.select_next_sibling();
+        assert_eq!(tree.selected_id, ids[4]);
+        tree.select_prev_sibling();
+        assert_eq!(tree.selected_id, ids[3]);
+    }
+
+    #[test]
+    fn reset_view_restores_the_marked_open_nodes_and_selects_the_root() {
+        let (mut tree, child_id, grandchild_id, leaf_id) = sample_tree();
+        tree.open(child_id);
+        tree.mark_initial_state();
+        tree.open(leaf_id);
+        tree.selected_id = leaf_id;
+        tree.visible_start_id = grandchild_id;
+        tree.reset_view();
+        assert_eq!(tree.open_nodes, HashSet::from([tree.root_id, child_id]));
+        assert_eq!(tree.selected_id, tree.root_id);
+        assert_eq!(tree.visible_start_id, tree.root_id);
+    }
+
+    #[test]
+    fn file_nodes_are_found_by_file_key() {
+        let (mut tree, child_id, _, _) = sample_tree();
+        tree.set_file(child_id, "a/b.dcm".into());
+        assert_eq!(tree.file_node("a/b.dcm"), Some(child_id));
+        assert_eq!(tree.nodes[child_id].file.as_deref(), Some("a/b.dcm"));
+        assert_eq!(tree.file_node("b.dcm"), None);
     }
 
     #[test]
