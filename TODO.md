@@ -22,6 +22,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
+- [ ] Manual check of cine playback (release build, enhanced CT data): smoothness at 10/30/60 fps, keys responsive, W/L and zoom/pan during
+      playback, title updates, help hides image and stops playback
+- [ ] Cine: `space play` footer hint is also shown for single-frame images
+- [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
 
 ## Done
 
