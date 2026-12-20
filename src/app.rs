@@ -586,7 +586,7 @@ impl<'a> App<'a> {
 
     fn try_search(&mut self, dir: SearchDirection, start_node_id: tree_widget::Id) {
         if let Some(text) = &self.input_text {
-            self.find_node_with_text(text[1..].to_lowercase(), start_node_id, dir);
+            self.find_node_with_text(text.strip_prefix('/').unwrap_or(text).to_lowercase(), start_node_id, dir);
         } else {
             self.handler_text = "nothing to search for".to_string();
         }

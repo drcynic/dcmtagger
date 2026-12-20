@@ -260,6 +260,19 @@ pub fn get_tag_name(elem: &TagElement) -> &str {
     }
 }
 
+const MAX_VALUE_CHARS: usize = 80;
+const ELLIPSIS: &str = "...";
+
+fn truncate_with_ellipsis(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value;
+    }
+    let keep = max_chars.saturating_sub(ELLIPSIS.len());
+    let mut truncated: String = value.chars().take(keep).collect();
+    truncated.push_str(ELLIPSIS);
+    truncated
+}
+
 pub fn get_value_string(elem: &TagElement) -> String {
     match elem.value() {
         dicom_core::DicomValue::Primitive(primitive_value) => match elem.vr() {
@@ -269,14 +282,7 @@ pub fn get_value_string(elem: &TagElement) -> String {
                 let ellipsis = if bytes.len() > 30 { " ..." } else { "" };
                 format!("{}{}", hex_bytes.join(" "), ellipsis)
             }
-            _ => {
-                let value_str = primitive_value.to_string();
-                if value_str.len() > 80 {
-                    format!("{}...", &value_str[..77])
-                } else {
-                    value_str
-                }
-            }
+            _ => truncate_with_ellipsis(primitive_value.to_string(), MAX_VALUE_CHARS),
         },
         dicom_core::DicomValue::Sequence(seq) => {
             format!(
@@ -329,8 +335,66 @@ pub fn num_distinct_values_and_max_length_by_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom_core::{DataElement, PrimitiveValue, VR};
     use std::path::Path;
     use std::time::Instant;
+
+    fn text_element(value: &str) -> TagElement {
+        DataElement::new(dicom_dictionary_std::tags::PATIENT_NAME, VR::PN, PrimitiveValue::from(value))
+    }
+
+    #[test]
+    fn test_truncate_short_ascii_unchanged() {
+        assert_eq!(truncate_with_ellipsis("abc".to_string(), 80), "abc");
+    }
+
+    #[test]
+    fn test_truncate_exactly_at_limit_unchanged() {
+        let value = "a".repeat(80);
+        assert_eq!(truncate_with_ellipsis(value.clone(), 80), value);
+    }
+
+    #[test]
+    fn test_truncate_one_over_limit_ascii() {
+        let result = truncate_with_ellipsis("a".repeat(81), 80);
+        assert_eq!(result, format!("{}...", "a".repeat(77)));
+        assert_eq!(result.chars().count(), 80);
+    }
+
+    #[test]
+    fn test_truncate_multibyte_at_byte_77() {
+        let value = format!("{}äöü{}", "a".repeat(76), "b".repeat(10));
+        let result = truncate_with_ellipsis(value, 80);
+        assert_eq!(result, format!("{}ä...", "a".repeat(76)));
+        assert_eq!(result.chars().count(), 80);
+    }
+
+    #[test]
+    fn test_truncate_multibyte_at_limit_unchanged() {
+        let value = "ä".repeat(80);
+        assert_eq!(truncate_with_ellipsis(value.clone(), 80), value);
+    }
+
+    #[test]
+    fn test_truncate_multibyte_over_limit() {
+        let result = truncate_with_ellipsis("山田太郎".repeat(21), 80);
+        assert_eq!(result.chars().count(), 80);
+        assert!(result.ends_with("..."));
+        assert!(result.starts_with("山田太郎"));
+    }
+
+    #[test]
+    fn test_get_value_string_short_unchanged() {
+        assert_eq!(get_value_string(&text_element("Müller^Jürgen")), "Müller^Jürgen");
+    }
+
+    #[test]
+    fn test_get_value_string_long_multibyte_does_not_panic() {
+        let value = format!("{}Müller", "x".repeat(76));
+        let elem = text_element(&format!("{}{}", value, "ü".repeat(20)));
+        let result = get_value_string(&elem);
+        assert_eq!(result, format!("{}M...", "x".repeat(76)));
+    }
 
     #[test]
     fn test_tree_sorted_by_tag_timing() {
