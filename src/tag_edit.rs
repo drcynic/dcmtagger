@@ -1,4 +1,4 @@
-use dicom_core::{DataElement, PrimitiveValue, VR, header::Header, value::C};
+use dicom_core::{DataElement, PrimitiveValue, Tag, VR, header::Header, value::C};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -25,6 +25,8 @@ enum EditMode {
     SignedInt { min: i64, max: i64 },
     /// Floating-point number (FL → f32, FD → f64, DS)
     Float { is_f32: bool },
+    /// Attribute tags (AT) in hex
+    AttributeTag,
 }
 
 #[derive(Debug)]
@@ -99,6 +101,7 @@ impl TagEdit {
                     EditMode::UnsignedInt { .. } => is_unsigned_char(c),
                     EditMode::SignedInt { .. } => is_signed_char(c, &component, col_in_component),
                     EditMode::Float { .. } => is_float_char(c, &component),
+                    EditMode::AttributeTag => is_tag_char(c),
                     _ => true,
                 };
 
@@ -228,6 +231,7 @@ impl TagEdit {
             EditMode::SignedInt { min, max } => format!("(signed integer, {min} – {max}; \\ separates values)"),
             EditMode::Float { is_f32: true } => "(32-bit float; \\ separates values)".to_string(),
             EditMode::Float { is_f32: false } => "(64-bit float / decimal string; \\ separates values)".to_string(),
+            EditMode::AttributeTag => "(tag as (gggg,eeee), gggg,eeee or ggggeeee in hex; \\ separates values)".to_string(),
         }
     }
 }
@@ -267,6 +271,8 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
         VR::FD => EditMode::Float { is_f32: false },
         VR::DS => EditMode::Float { is_f32: false },
 
+        VR::AT => EditMode::AttributeTag,
+
         // Everything else is treated as single-line text
         _ => EditMode::SingleLine,
     }
@@ -291,7 +297,7 @@ const IS_MAX: i64 = i32::MAX as i64;
 const IS_MAX_LEN: usize = 12;
 const DS_MAX_LEN: usize = 16;
 
-/// Builds the value to store for `vr` from the editor lines. Numeric binary VRs get their native
+/// Builds the value to store for `vr` from the editor lines. Numeric binary VRs and AT get their native
 /// representation, since writing a string value for them produces a corrupt file.
 fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
     let text = lines.first().map_or("", String::as_str);
@@ -311,6 +317,7 @@ fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
         VR::FD => PrimitiveValue::F64(parse_values(text, parse_f64)?),
         VR::IS => PrimitiveValue::Strs(parse_values(text, |s| validate_is(s).map(|()| s.to_string()))?),
         VR::DS => PrimitiveValue::Strs(parse_values(text, |s| validate_ds(s).map(|()| s.to_string()))?),
+        VR::AT => PrimitiveValue::Tags(parse_values(text, parse_tag)?),
         _ => PrimitiveValue::from(text),
     };
     Ok(value)
@@ -384,6 +391,27 @@ fn validate_ds(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Accepts `(gggg,eeee)` as shown by the editor, `gggg,eeee` and `ggggeeee`, all in hex.
+fn parse_tag(text: &str) -> Result<Tag, String> {
+    let invalid = || "Enter a tag as (gggg,eeee), gggg,eeee or ggggeeee in hex".to_string();
+    let inner = match text.strip_prefix('(') {
+        Some(rest) => rest.strip_suffix(')').ok_or_else(invalid)?,
+        None => text,
+    };
+    let (group, element) = match inner.split_once(',') {
+        Some((group, element)) => (group.trim(), element.trim()),
+        None if inner.len() == 8 && inner.is_ascii() => inner.split_at(4),
+        None => return Err(invalid()),
+    };
+    let parse_hex = |part: &str| {
+        (part.len() == 4 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u16::from_str_radix(part, 16).ok())
+            .flatten()
+            .ok_or_else(invalid)
+    };
+    Ok(Tag(parse_hex(group)?, parse_hex(element)?))
+}
+
 /// Returns the backslash-separated value around `cursor_col` and the cursor position within it.
 fn component_at(line: &str, cursor_col: usize) -> (String, usize) {
     let chars: Vec<char> = line.chars().collect();
@@ -421,6 +449,11 @@ fn is_float_char(c: char, current_text: &str) -> bool {
         'e' | 'E' => !current_text.to_lowercase().contains('e'),
         _ => false,
     }
+}
+
+/// Is this character admissible while typing an attribute tag?
+fn is_tag_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || matches!(c, '(' | ')' | ',' | ' ' | VALUE_SEPARATOR)
 }
 
 #[cfg(test)]
@@ -637,9 +670,77 @@ mod tests {
 
     #[test]
     fn test_build_empty_numeric_is_empty_value() {
-        for vr in [VR::US, VR::UL, VR::UV, VR::SS, VR::SL, VR::SV, VR::FL, VR::FD, VR::IS, VR::DS] {
+        for vr in [
+            VR::US,
+            VR::UL,
+            VR::UV,
+            VR::SS,
+            VR::SL,
+            VR::SV,
+            VR::FL,
+            VR::FD,
+            VR::IS,
+            VR::DS,
+            VR::AT,
+        ] {
             assert_eq!(build(vr, " ").unwrap().multiplicity(), 0, "{vr}");
         }
+    }
+
+    fn at_value(tags: &[(u16, u16)]) -> PrimitiveValue {
+        PrimitiveValue::Tags(tags.iter().map(|&(g, e)| Tag(g, e)).collect())
+    }
+
+    #[test]
+    fn test_build_attribute_tag_formats() {
+        assert_eq!(build(VR::AT, "(0008,0020)"), Ok(at_value(&[(0x0008, 0x0020)])));
+        assert_eq!(build(VR::AT, "7fe0,0010"), Ok(at_value(&[(0x7FE0, 0x0010)])));
+        assert_eq!(build(VR::AT, "0028 , 0009"), Ok(at_value(&[(0x0028, 0x0009)])));
+        assert_eq!(build(VR::AT, "FFFFFFFF"), Ok(at_value(&[(0xFFFF, 0xFFFF)])));
+        assert_eq!(
+            build(VR::AT, "(0008,0020)\\00100010\\0018,1063"),
+            Ok(at_value(&[(0x0008, 0x0020), (0x0010, 0x0010), (0x0018, 0x1063)]))
+        );
+        assert_eq!(build(VR::AT, " ").unwrap().multiplicity(), 0);
+    }
+
+    #[test]
+    fn test_build_attribute_tag_rejects_invalid() {
+        for text in [
+            "8,20",
+            "(0008,0020",
+            "0008,0020)",
+            "0008002",
+            "000800200",
+            "00G8,0020",
+            "(0008,0020,0030)",
+            "+008,0020",
+            "0008,",
+        ] {
+            assert!(build(VR::AT, text).is_err(), "{text}");
+        }
+        assert_eq!(
+            build(VR::AT, "(0008,0020)\\xyz"),
+            Err("Value 2: Enter a tag as (gggg,eeee), gggg,eeee or ggggeeee in hex".to_string())
+        );
+    }
+
+    #[test]
+    fn test_edit_attribute_tag_initial_text_is_accepted_unchanged() {
+        let elem = DataElement::new(
+            tags::FRAME_INCREMENT_POINTER,
+            VR::AT,
+            at_value(&[(0x0018, 0x1063), (0x0018, 0x1065)]),
+        );
+        let mut edit = TagEdit::new(&elem);
+        assert_eq!(edit.text_area.lines(), ["(0018,1063)\\(0018,1065)"]);
+        type_text(&mut edit, "x\\(0054,0080)");
+        assert_eq!(edit.text_area.lines(), ["(0018,1063)\\(0018,1065)\\(0054,0080)"]);
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(
+            updated.value().primitive(),
+            Some(&at_value(&[(0x0018, 0x1063), (0x0018, 0x1065), (0x0054, 0x0080)]))
+        );
     }
 
     #[test]
@@ -726,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn test_all_numeric_vrs_write_read_round_trip() {
+    fn test_all_binary_and_numeric_vrs_write_read_round_trip() {
         let cases = [
             (tags::SELECTOR_US_VALUE, VR::US, "0\\65535"),
             (tags::SELECTOR_UL_VALUE, VR::UL, "0\\4294967295"),
@@ -738,18 +839,20 @@ mod tests {
             (tags::SELECTOR_FD_VALUE, VR::FD, "0.556980311870575\\-1.7976931348623157e308"),
             (tags::SELECTOR_IS_VALUE, VR::IS, "-2147483648\\2147483647"),
             (tags::SELECTOR_DS_VALUE, VR::DS, "-66.6\\1e5"),
+            (tags::SELECTOR_AT_VALUE, VR::AT, "(0008,0020)\\7FE00010"),
         ];
         let elements: Vec<TagElement> = cases
             .iter()
             .map(|&(tag, vr, text)| DataElement::new(tag, vr, build(vr, text).unwrap()))
             .collect();
 
-        let read_back = write_and_read_back("all_numeric_vrs_round_trip", elements.clone());
+        let read_back = write_and_read_back("all_binary_and_numeric_vrs_round_trip", elements.clone());
         for expected in &elements {
             let actual = read_back.element(expected.tag()).unwrap();
             assert_eq!(actual.vr(), expected.vr());
             assert_eq!(actual.value().multiplicity(), 2, "{}", expected.vr());
             assert_eq!(actual.to_multi_str().unwrap(), expected.to_multi_str().unwrap(), "{}", expected.vr());
+            assert_eq!(actual.value().primitive(), expected.value().primitive(), "{}", expected.vr());
         }
     }
 }
