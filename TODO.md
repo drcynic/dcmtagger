@@ -27,6 +27,9 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Compressed decode phase 3 (optional): JPEG-LS (CharLS) and JPEG XL (`jxl-oxide`); 12-bit JPEG Extended needs another decoder
 - [ ] Edit all tag types, phases B, D, E: editing in orders 2/3, elements inside sequence items, add/delete elements and items (`docs/plans/edit-all-tag-types.md`) (in progress: dcmtagger-edit-tags-bde)
 - [ ] DICOM send phases 2 + 3: receiver management in the TUI, TLS/mTLS (`docs/plans/dicom-send.md`) (in progress: dcmtagger-send-p23)
+- [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
+      shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
+      sharp full-resolution image after stop, no downscaling/errors inside tmux
 
 ## Done
 
