@@ -26,6 +26,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or
       without TLS / mutual TLS; larger task, needs a plan
 - [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan
+- [ ] Load directories recursively (e.g. a whole data folder with ~11k files / 7 GB) and show subdirectories in sort order 1; needs a plan (memory: lazy pixel data) (in progress: dcmtagger-recursive-load)
 
 ## Done
 
