@@ -26,6 +26,13 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Browse footer hints do not mention how to quit (`q`/`Esc`)
 - [ ] Search mode is left silently when the search text is deleted completely
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
+- [ ] `AT` (attribute tag) values are edited and saved as strings (same corruption risk as numeric VRs had); parse `(gggg,eeee)` or block editing
+- [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies)
+- [ ] Distinct-value counting (`num_distinct_values_and_max_length_by_tag`) uses the display string, so values differing only after
+      77 chars or in line-break style count as equal
+- [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
+- [ ] Help overlay lines do not wrap and are cut off in narrow terminals
+- [ ] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name)
 
 ## Done
 
