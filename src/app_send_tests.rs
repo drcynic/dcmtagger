@@ -10,6 +10,7 @@ fn app() -> App<'static> {
     let param = AppParameter {
         input_path: "testdata".to_string(),
         debug: false,
+        image_transport: crate::kitty_image::ImageTransport::Auto,
     };
     App::new(param, DicomData::load(Path::new("testdata"), None).unwrap())
 }

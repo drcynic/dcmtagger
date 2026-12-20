@@ -11,10 +11,14 @@ Hidden files and directories (name starting with `.`) and `DICOMDIR` files are i
 and reported. Only the headers are kept in memory; the pixel data of a file is read when its image is shown or it is saved.
 
 ```
-  -d, --debug            Enable debug mode (also shows debug messages in the footer)
-  -h, --help             Print help
-  -V, --version          Print version
+  -d, --debug                   Enable debug mode (also shows debug messages in the footer and upload stats in the image title)
+      --image-transport <MODE>  Image upload: zlib-compressed (auto) or direct [default: auto] [possible values: auto, direct, zlib]
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
+
+Images are sent zlib-compressed by default. If a terminal shows no image, try `--image-transport direct`. During cine playback, frames
+are downscaled to the pixel size they are shown at (if the terminal reports its pixel size).
 
 ## Key bindings
 

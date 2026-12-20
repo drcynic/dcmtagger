@@ -8,6 +8,7 @@ fn parameter(input_path: &str) -> AppParameter {
     AppParameter {
         input_path: input_path.to_string(),
         debug: false,
+        image_transport: crate::kitty_image::ImageTransport::Auto,
     }
 }
 

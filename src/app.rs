@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,10 @@ use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
 use crate::move_files::{self, MoveKind};
 
-use crate::kitty_image::{self, DecodedImage, FrameCache, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, Window};
+use crate::kitty_image::{
+    self, DecodedImage, FrameCache, ImageTransport, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, UploadBuffers, UploadStats,
+    Window,
+};
 use crate::multi_edit::{self, MultiEdit};
 use crate::receivers::ConfigPaths;
 use crate::send_popup::{self, SendAction, SendPopup, SendState};
@@ -43,6 +46,9 @@ pub struct AppParameter {
 
     #[clap(default_value_t = false, long, short, help = "Enable debug mode")]
     pub debug: bool,
+
+    #[clap(long, value_enum, default_value_t = ImageTransport::Auto, value_name = "MODE", help = "Image upload: zlib-compressed (auto) or direct")]
+    pub image_transport: ImageTransport,
 }
 
 #[derive(Debug, Default)]
@@ -306,6 +312,52 @@ struct Playback {
     last_frame: Instant,
 }
 
+/// Frame rate actually shown during playback, from the times the frames were uploaded.
+#[derive(Debug, Default)]
+struct FpsMeter {
+    shown: VecDeque<Instant>,
+}
+
+impl FpsMeter {
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    fn record(&mut self, now: Instant) {
+        self.shown.push_back(now);
+        while self
+            .shown
+            .front()
+            .is_some_and(|&first| now.saturating_duration_since(first) > Self::WINDOW)
+        {
+            self.shown.pop_front();
+        }
+    }
+
+    /// Mean rate over the frames of the last second; `None` with fewer than two of them.
+    fn fps(&self, now: Instant) -> Option<f64> {
+        let mut recent = self.shown.iter().filter(|&&t| now.saturating_duration_since(t) <= Self::WINDOW);
+        let first = *recent.next()?;
+        let (count, last) = recent.fold((0u32, first), |(count, _), &t| (count + 1, t));
+        let span = last.saturating_duration_since(first).as_secs_f64();
+        (count > 0 && span > 0.0).then(|| f64::from(count) / span)
+    }
+}
+
+/// Achieved rates below this share of the target are shown in the title even without debug mode.
+const SLOW_PLAYBACK_RATIO: f64 = 0.9;
+
+fn format_upload(stats: &UploadStats) -> String {
+    format!(
+        "{}x{}{} {}→{} KB {:.1}+{:.1} ms",
+        stats.width,
+        stats.height,
+        if stats.compressed { " zlib" } else { "" },
+        stats.raw_bytes.div_ceil(1024),
+        stats.sent_bytes.div_ceil(1024),
+        stats.prepare.as_secs_f64() * 1000.0,
+        stats.write.as_secs_f64() * 1000.0,
+    )
+}
+
 fn image_action(show_image: bool, shown: Option<&ImageKey>, wanted: Option<ImageKey>) -> ImageAction {
     match wanted.filter(|_| show_image) {
         None if shown.is_some() => ImageAction::Clear,
@@ -366,6 +418,12 @@ pub struct App<'a> {
     /// Cell area of the last image placement, used to clamp the pan.
     image_area: Rect,
     cell_ratio: Option<f64>,
+    /// Width and height of one terminal cell in pixels, if the terminal reports them.
+    cell_pixel_size: Option<(f64, f64)>,
+    image_transport: ImageTransport,
+    upload_buffers: UploadBuffers,
+    last_upload: Option<UploadStats>,
+    fps_meter: FpsMeter,
     help_returns_to_image: bool,
     playback: Option<Playback>,
     /// Kept across playbacks.
@@ -401,6 +459,7 @@ impl<'a> App<'a> {
             tree_widget,
             text_area,
             show_debug_info: param.debug,
+            image_transport: param.image_transport,
             status,
             show_image: true,
             tree_builds: 1,
@@ -1300,6 +1359,7 @@ impl<'a> App<'a> {
             self.playback = Some(Playback {
                 last_frame: Instant::now(),
             });
+            self.fps_meter = FpsMeter::default();
             self.debug(format!("playing at {} fps", self.cine_rate.fps()));
         }
     }
@@ -1435,6 +1495,9 @@ impl<'a> App<'a> {
         if let Some(window) = self.pending_window.take() {
             self.set_window(window, out);
         }
+        if self.playback.is_none() && self.image.is_downscaled() && self.decoded_image.is_some() {
+            self.upload_decoded_image(out);
+        }
     }
 
     /// Makes `image_dataset` the whole dataset of `file`, reading it from disk only if another file is cached.
@@ -1482,13 +1545,39 @@ impl<'a> App<'a> {
         self.image.width() > 0
     }
 
+    /// During playback the frame is downscaled to the pixel size it is shown at; `update_image` re-uploads it at
+    /// full resolution once playback stops, so zoom and pan work without re-uploads again.
     fn upload_decoded_image(&mut self, out: &mut impl io::Write) {
-        if let Some(decoded) = &self.decoded_image {
-            let rgb_image = decoded.to_rgb();
-            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
-            let _ = image.upload(out);
-            self.image = image;
+        let Some(decoded) = &self.decoded_image else { return };
+        let full = decoded.to_rgb();
+        let (width, height) = (full.width, full.height);
+        let rgb = match self.playback.and_then(|_| self.cine_upload_size(width, height)) {
+            Some((w, h)) => kitty_image::downscale_rgb(&full, w, h),
+            None => full,
+        };
+        let image = KittyImage::new(width, height, &rgb);
+        let result = image.upload(&rgb, self.image_transport.compress(), &mut self.upload_buffers, out);
+        self.image = image;
+        let Ok(stats) = result else { return };
+        self.last_upload = Some(stats);
+        if self.playback.is_some() {
+            self.fps_meter.record(Instant::now());
+        } else if self.show_debug_info {
+            self.debug(format!("upload {}", format_upload(&stats)));
         }
+    }
+
+    /// Size of the shown image in screen pixels (at the current zoom) if that is smaller than the frame.
+    fn cine_upload_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let (cell_width, cell_height) = self.cell_pixel_size?;
+        let zoom = self.image_view.zoom.clamp(1.0, MAX_ZOOM);
+        let size = kitty_image::fit_size(
+            width,
+            height,
+            f64::from(self.image_area.width) * cell_width * zoom,
+            f64::from(self.image_area.height) * cell_height * zoom,
+        );
+        (size != (width, height)).then_some(size)
     }
 
     fn quit(&mut self, confirmed: bool) {
@@ -1818,13 +1907,29 @@ impl<'a> App<'a> {
     }
 
     fn image_title(&self) -> String {
+        self.image_title_at(Instant::now())
+    }
+
+    fn image_title_at(&self, now: Instant) -> String {
         let mut title = " Image ".to_string();
         if let Some(shown) = &self.shown_image
             && self.shown_image_frames > 1
         {
             title += &format!(" Frame {}/{} ", shown.frame + 1, self.shown_image_frames);
             if self.playback.is_some() {
-                title += &format!(" ▶ {} fps ", self.cine_rate.fps());
+                let target = self.cine_rate.fps();
+                title += &format!(" ▶ {target} fps");
+                match self.fps_meter.fps(now) {
+                    Some(fps) if self.show_debug_info => title += &format!(" ({fps:.1})"),
+                    Some(fps) if fps < f64::from(target) * SLOW_PLAYBACK_RATIO => title += &format!(" ({fps:.0})"),
+                    _ => {}
+                }
+                if self.show_debug_info
+                    && let Some(stats) = &self.last_upload
+                {
+                    title += &format!(" · {}", format_upload(stats));
+                }
+                title += " ";
             }
         }
         if let Some(decoded) = &self.decoded_image {
@@ -1966,7 +2071,9 @@ mod move_tests;
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        self.cell_ratio = Some(kitty_image::cell_ratio(crossterm::terminal::window_size().ok()));
+        let window_size = crossterm::terminal::window_size().ok();
+        self.cell_pixel_size = kitty_image::cell_pixel_size(window_size.as_ref());
+        self.cell_ratio = Some(kitty_image::cell_ratio(window_size));
         self.update_image(&mut io::stdout());
 
         buf.set_style(area, theme::base());
@@ -2038,6 +2145,7 @@ mod tests {
         let param = AppParameter {
             input_path: input_path.to_string(),
             debug: false,
+            image_transport: ImageTransport::Auto,
         };
         App::new(param, DicomData::load(Path::new(input_path), None).unwrap())
     }
@@ -4718,6 +4826,121 @@ mod tests {
         assert!(app.image_title().contains("▶ 15 fps"), "{}", app.image_title());
     }
 
+    fn meter_with_frames(base: Instant, frames: u32, interval: Duration) -> FpsMeter {
+        let mut meter = FpsMeter::default();
+        for n in 0..frames {
+            meter.record(base + interval * n);
+        }
+        meter
+    }
+
+    #[test]
+    fn fps_meter_measures_the_last_second() {
+        let base = Instant::now();
+        let meter = meter_with_frames(base, 31, Duration::from_secs(1) / 30);
+        let last = base + Duration::from_secs(1);
+        assert!((meter.fps(last).unwrap() - 30.0).abs() < 0.01, "{:?}", meter.fps(last));
+
+        let meter = meter_with_frames(base, 200, Duration::from_millis(25));
+        let last = base + Duration::from_millis(25) * 199;
+        assert!((meter.fps(last).unwrap() - 40.0).abs() < 0.01, "{:?}", meter.fps(last));
+        assert!(meter.shown.len() <= 41, "old frames are dropped");
+
+        assert_eq!(meter.fps(last + Duration::from_secs(2)), None, "stalled playback");
+        assert_eq!(meter_with_frames(base, 1, Duration::ZERO).fps(base), None);
+        assert_eq!(FpsMeter::default().fps(base), None);
+    }
+
+    #[test]
+    fn title_shows_achieved_fps_only_when_clearly_below_the_target() {
+        let (mut app, _dir) = playing_frames_app();
+        let base = Instant::now();
+        let interval = Duration::from_millis(100);
+        app.fps_meter = meter_with_frames(base, 11, interval);
+        let now = base + interval * 10;
+        assert!(app.image_title_at(now).contains(" ▶ 10 fps  "), "{}", app.image_title_at(now));
+
+        app.fps_meter = meter_with_frames(base, 6, interval * 2);
+        assert!(app.image_title_at(now).contains(" ▶ 10 fps (5)  "), "{}", app.image_title_at(now));
+        assert!(!app.image_title_at(now).contains(" · "), "{}", app.image_title_at(now));
+    }
+
+    #[test]
+    fn debug_title_shows_achieved_fps_and_upload_stats() {
+        let (mut app, _dir) = playing_frames_app();
+        app.show_debug_info = true;
+        let base = Instant::now();
+        let interval = Duration::from_millis(100);
+        app.fps_meter = meter_with_frames(base, 11, interval);
+        app.last_upload = Some(UploadStats {
+            width: 256,
+            height: 128,
+            raw_bytes: 98304,
+            sent_bytes: 10000,
+            compressed: true,
+            prepare: Duration::from_micros(1500),
+            write: Duration::from_millis(4),
+        });
+        let title = app.image_title_at(base + interval * 10);
+        assert!(title.contains(" ▶ 10 fps (10.0) · 256x128 zlib 96→10 KB 1.5+4.0 ms "), "{title}");
+    }
+
+    fn upload_header(out: &str) -> &str {
+        let start = out.find("\x1b_Ga=t,").unwrap_or_else(|| panic!("no upload in {out:?}"));
+        let header = &out[start..];
+        &header[..header.find(';').unwrap()]
+    }
+
+    #[test]
+    fn playback_uploads_downscaled_frames_and_the_full_size_after_stopping() {
+        let (mut app, _dir) = playing_frames_app();
+        app.image_area = Rect::new(0, 0, 1, 1);
+        app.cell_pixel_size = Some((1.0, 1.0));
+        let last_frame = app.playback.unwrap().last_frame;
+        app.advance_playback(last_frame + Duration::from_millis(100));
+        let out = update_frames_image(&mut app);
+        assert!(upload_header(&out).contains(",s=1,v=1,"), "{out:?}");
+        assert!(app.image.is_downscaled());
+        assert_eq!((app.image.width(), app.image.height()), (2, 1));
+        assert_eq!(app.fps_meter.shown.len(), 1);
+        assert!(update_frames_image(&mut app).is_empty());
+
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.playback, None);
+        let out = update_frames_image(&mut app);
+        assert!(upload_header(&out).contains(",s=2,v=1,"), "{out:?}");
+        assert!(!app.image.is_downscaled());
+        assert!(update_frames_image(&mut app).is_empty(), "the full size is uploaded once");
+    }
+
+    #[test]
+    fn playback_does_not_downscale_without_pixel_size_or_when_zoomed_in() {
+        let (mut app, _dir) = playing_frames_app();
+        app.image_area = Rect::new(0, 0, 1, 1);
+        for (cell_pixel_size, zoom) in [(None, 1.0), (Some((1.0, 1.0)), 2.0)] {
+            app.cell_pixel_size = cell_pixel_size;
+            app.image_view.zoom = zoom;
+            let last_frame = app.playback.unwrap().last_frame;
+            app.advance_playback(last_frame + Duration::from_millis(100));
+            let out = update_frames_image(&mut app);
+            assert!(upload_header(&out).contains(",s=2,v=1,"), "{cell_pixel_size:?} {zoom}: {out:?}");
+            assert!(!app.image.is_downscaled());
+        }
+    }
+
+    #[test]
+    fn image_transport_selects_zlib_or_direct_upload() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        let out = String::from_utf8(select_and_update(&mut app, node_id)).unwrap();
+        assert!(upload_header(&out).starts_with("\x1b_Ga=t,f=24,o=z,"), "{}", upload_header(&out));
+
+        let mut app = image_app();
+        app.image_transport = ImageTransport::Direct;
+        let out = String::from_utf8(select_and_update(&mut app, node_id)).unwrap();
+        assert!(upload_header(&out).starts_with("\x1b_Ga=t,f=24,s="), "{}", upload_header(&out));
+    }
+
     /// `a/test.dcm`, `a/sub/test2.dcm` and `z/test.dcm`; the first file in directory order is `a/sub/test2.dcm`.
     fn nested_app(name: &str) -> (App<'static>, TempDir) {
         let dir = temp_copy_of_testdata(&format!("nested-{name}"));
@@ -4841,6 +5064,7 @@ mod tests {
         let param = AppParameter {
             input_path: "dir".to_string(),
             debug: false,
+            image_transport: ImageTransport::Auto,
         };
         App::new(param, data)
     }
@@ -5086,6 +5310,7 @@ mod load_timing {
         let param = AppParameter {
             input_path: path.to_string_lossy().into_owned(),
             debug: false,
+            image_transport: ImageTransport::Auto,
         };
         let (mut app, elapsed) = timed(|| App::new(param, dicom_data));
         println!("initial tree (order 1): {elapsed:?}");

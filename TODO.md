@@ -17,7 +17,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory (concept: `docs/plans/cine-upload.md`) (in progress: dcmtagger-cine-upload)
 - [ ] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus (concept: `docs/plans/anonymization.md`) (in progress: dcmtagger-anonymization)
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or (concept: `docs/plans/dicom-send.md`)
@@ -31,6 +30,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory (concept: `docs/plans/cine-upload.md`)
 - [x] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [x] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)
 - [x] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`)

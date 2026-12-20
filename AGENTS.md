@@ -53,7 +53,7 @@ cargo test
 
 `ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
 `jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
-boundary), `serde` + `toml` (receiver config and state file), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`); dev: `jpeg-encoder 0.6` (JPEG test data).
+boundary), `serde` + `toml` (receiver config and state file), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`), `flate2` (zlib for image uploads, miniz_oxide backend); dev: `jpeg-encoder 0.6` (JPEG test data).
 
 ## Architecture
 
@@ -216,8 +216,10 @@ src/
   MONOCHROME1 is inverted. Unsupported features are reported as a `note` under the image instead of failing.
 - Color models: `Monochrome`, `Palette` (palette color LUTs), `Rgb`, `YbrFull` (incl. 4:2:2); W/L only applies to monochrome.
 - Enhanced multi-frame: rescale and VOI attributes are looked up top level → shared → per-frame functional groups.
-- Upload: RGB via Kitty graphics protocol in 4096-byte chunks (`KittyImage::upload`). Zoom/pan only re-send the placement with a source
-  rectangle (`compute_placement`), no re-upload; W/L changes re-window the cached `DecodedImage` and re-upload. Cell ratio from `window_size()`.
+- Upload: RGB via Kitty graphics protocol in 4096-byte chunks (`KittyImage::upload`), built in the reused `UploadBuffers` and written with a
+  single `write_all`. `--image-transport auto|direct|zlib` (`ImageTransport`, default `auto` = zlib): zlib level 1 (`o=z`) for images of at
+  least 16 KiB raw. Zoom/pan only re-send the placement with a source rectangle (`compute_placement`), no re-upload; W/L changes re-window
+  the cached `DecodedImage` and re-upload. Cell ratio and cell pixel size from `window_size()`.
 - The image is reloaded only when file or frame changes (`image_action`), after edits/undo/redo and sort changes.
 - The placement is hidden while the help overlay, edit popup or multi-edit popup is open, and restored without re-upload.
 - Image mode (`Tab`, only when an image is shown): pan, zoom, W/L, frames, cine; keys see `README.md` / `help.rs`. A user-adjusted window
@@ -226,6 +228,10 @@ src/
 - Cine: `Space` plays/stops (image mode, multi-frame only), `,`/`.` change the rate (1–60 fps, default 10). `App::run` calls
   `advance_playback` each loop; `cine_tick` computes due frames (overdue frames are skipped) and the poll timeout. Playback stops when
   leaving image mode, opening help or toggling images off.
+- Cine upload: during playback frames are downscaled (`downscale_rgb`, box filter) to the panel's pixel size times zoom (needs the
+  terminal's pixel size). `KittyImage` keeps the logical (source) size for placements and scales the source rect to the uploaded size
+  (`scale_source_rect`); `update_image` re-uploads at full resolution once playback stops. `FpsMeter` measures the achieved rate, shown in
+  the title when below 90 % of the target; with `-d` the title also shows it always plus the last `UploadStats` (size, prepare + write ms).
 
 ## Open Tasks / Known Issues
 

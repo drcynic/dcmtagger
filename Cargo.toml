@@ -15,6 +15,7 @@ dicom-encoding = "0.8.2"
 dicom-object = "0.8.2"
 dicom-transfer-syntax-registry = "0.8.2"
 dicom-ul = "0.10"
+flate2 = "1"
 jpeg-decoder = "0.3"
 ratatui = "0.29.0"
 serde = { version = "1", features = ["derive"] }

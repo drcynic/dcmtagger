@@ -2,12 +2,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{cursor::MoveTo, execute};
 use dicom_core::{PrimitiveValue, Tag, VR, value::Value};
 use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
+use flate2::{Compression, write::ZlibEncoder};
 use ratatui::layout::Rect;
 
 use crate::pixel_codec::{self, Codec, DecodedFrame, FrameColor, FrameLayout};
@@ -15,46 +17,121 @@ use crate::pixel_codec::{self, Codec, DecodedFrame, FrameColor, FrameLayout};
 const IMAGE_ID: u32 = 100;
 const PLACEMENT_ID: u32 = 100;
 const UPLOAD_CHUNK_SIZE: usize = 4096;
+/// Raw bytes per chunk; a multiple of 3, so only the last chunk's base64 has padding.
+const UPLOAD_CHUNK_RAW: usize = UPLOAD_CHUNK_SIZE / 4 * 3;
+/// Smaller images are sent uncompressed, compressing them does not pay off.
+pub const MIN_COMPRESSED_UPLOAD_BYTES: usize = 16 * 1024;
 
+/// How image data is sent to the terminal; `auto` currently means `zlib`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ImageTransport {
+    #[default]
+    Auto,
+    Direct,
+    Zlib,
+}
+
+impl ImageTransport {
+    pub fn compress(self) -> bool {
+        matches!(self, Self::Auto | Self::Zlib)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UploadStats {
+    pub width: u32,
+    pub height: u32,
+    pub raw_bytes: usize,
+    /// Escape-sequence bytes written to the terminal.
+    pub sent_bytes: usize,
+    pub compressed: bool,
+    /// Compression, base64 and building the escape sequences.
+    pub prepare: Duration,
+    pub write: Duration,
+}
+
+/// Reused between uploads so a playing cine allocates nothing per frame.
+#[derive(Debug, Default)]
+pub struct UploadBuffers {
+    compressed: Vec<u8>,
+    out: Vec<u8>,
+}
+
+/// An uploaded image; `width`/`height` are the logical (source pixel) size that zoom, pan and placements refer to,
+/// the uploaded size is smaller for frames downscaled during playback.
 #[derive(Debug, Default)]
 pub struct KittyImage {
-    data: String,
     width: u32,
     height: u32,
+    uploaded_width: u32,
+    uploaded_height: u32,
 }
 
 impl KittyImage {
-    pub fn new(width: u32, height: u32, buffer: &[u8]) -> Self {
-        assert!(buffer.len() == (width * height * 3) as usize);
+    pub fn new(width: u32, height: u32, uploaded: &RgbImage) -> Self {
         Self {
-            data: STANDARD.encode(buffer),
             width,
             height,
+            uploaded_width: uploaded.width,
+            uploaded_height: uploaded.height,
         }
     }
 
-    /// Transmits the image in chunks; the Kitty graphics protocol limits each escape code's payload to 4096 bytes
-    /// and allows only the `m` and `q` keys after the first chunk.
-    pub fn upload(&self, out: &mut impl Write) -> io::Result<()> {
-        let mut chunks = self.data.as_bytes().chunks(UPLOAD_CHUNK_SIZE).peekable();
-        let mut first = true;
-        loop {
-            let chunk = chunks.next().unwrap_or_default();
-            let more = u8::from(chunks.peek().is_some());
-            if first {
-                write!(out, "\x1b_Ga=t,f=24,s={},v={},i={},q=2,m={more};", self.width, self.height, IMAGE_ID)?;
-                first = false;
-            } else {
-                write!(out, "\x1b_Gq=2,m={more};")?;
-            }
-            out.write_all(chunk)?;
-            out.write_all(b"\x1b\\")?;
-            if more == 0 {
-                break;
-            }
-        }
+    /// Transmits `rgb` with a single write; the Kitty graphics protocol limits each escape code's payload to 4096
+    /// bytes and allows only the `m` and `q` keys after the first chunk.
+    pub fn upload(&self, rgb: &RgbImage, compress: bool, buffers: &mut UploadBuffers, out: &mut impl Write) -> io::Result<UploadStats> {
+        assert!(rgb.width == self.uploaded_width && rgb.height == self.uploaded_height);
+        assert!(rgb.rgb.len() == (rgb.width * rgb.height * 3) as usize);
+        let start = Instant::now();
+        let compressed = compress && rgb.rgb.len() >= MIN_COMPRESSED_UPLOAD_BYTES;
+        let payload = if compressed {
+            buffers.compressed.clear();
+            let mut encoder = ZlibEncoder::new(&mut buffers.compressed, Compression::fast());
+            encoder.write_all(&rgb.rgb)?;
+            encoder.finish()?;
+            &buffers.compressed[..]
+        } else {
+            &rgb.rgb[..]
+        };
 
-        out.flush()
+        let stream = &mut buffers.out;
+        stream.clear();
+        let chunks = payload.len().div_ceil(UPLOAD_CHUNK_RAW).max(1);
+        stream.reserve(base64::encoded_len(payload.len(), true).unwrap_or(0) + chunks * 32);
+        let format = if compressed { "f=24,o=z" } else { "f=24" };
+        let mut raw_chunks = payload.chunks(UPLOAD_CHUNK_RAW);
+        for index in 0..chunks {
+            let more = u8::from(index + 1 < chunks);
+            if index == 0 {
+                write!(
+                    stream,
+                    "\x1b_Ga=t,{format},s={},v={},i={IMAGE_ID},q=2,m={more};",
+                    rgb.width, rgb.height
+                )?;
+            } else {
+                write!(stream, "\x1b_Gq=2,m={more};")?;
+            }
+            let chunk = raw_chunks.next().unwrap_or_default();
+            let start = stream.len();
+            stream.resize(start + base64::encoded_len(chunk.len(), true).unwrap_or(0), 0);
+            STANDARD
+                .encode_slice(chunk, &mut stream[start..])
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            stream.extend_from_slice(b"\x1b\\");
+        }
+        let prepared = Instant::now();
+
+        out.write_all(stream)?;
+        out.flush()?;
+        Ok(UploadStats {
+            width: rgb.width,
+            height: rgb.height,
+            raw_bytes: rgb.rgb.len(),
+            sent_bytes: stream.len(),
+            compressed,
+            prepare: prepared - start,
+            write: prepared.elapsed(),
+        })
     }
 
     pub fn width(&self) -> u32 {
@@ -65,12 +142,17 @@ impl KittyImage {
         self.height
     }
 
+    pub fn is_downscaled(&self) -> bool {
+        (self.uploaded_width, self.uploaded_height) != (self.width, self.height)
+    }
+
     /// Re-sending a placement with the same image and placement id replaces the previous one, so zoom and pan
     /// only need a new source rectangle and no re-upload.
     pub fn place(&self, out: &mut impl Write, area: Rect, cell_ratio: f64, view: ImageView) -> io::Result<()> {
         let Some(p) = compute_placement(self.width, self.height, area.width, area.height, cell_ratio, view) else {
             return Ok(());
         };
+        let p = scale_source_rect(p, (self.width, self.height), (self.uploaded_width, self.uploaded_height));
 
         execute!(out, MoveTo(area.x + p.col, area.y + p.row))?;
         write!(
@@ -94,16 +176,99 @@ impl KittyImage {
     }
 }
 
+/// Maps the source rectangle of a placement from logical to uploaded pixels, keeping it inside the uploaded image.
+pub fn scale_source_rect(p: Placement, logical: (u32, u32), uploaded: (u32, u32)) -> Placement {
+    if logical == uploaded || logical.0 == 0 || logical.1 == 0 || uploaded.0 == 0 || uploaded.1 == 0 {
+        return p;
+    }
+    let axis = |offset: u32, len: u32, logical: u32, uploaded: u32| {
+        let scale = f64::from(uploaded) / f64::from(logical);
+        let start = ((f64::from(offset) * scale).round() as u32).min(uploaded - 1);
+        let end = ((f64::from(offset + len) * scale).round() as u32).clamp(start + 1, uploaded);
+        (start, end - start)
+    };
+    let (x, w) = axis(p.x, p.w, logical.0, uploaded.0);
+    let (y, h) = axis(p.y, p.h, logical.1, uploaded.1);
+    Placement { x, y, w, h, ..p }
+}
+
+/// Largest size with the aspect ratio of `width` x `height` that fits into `max_width` x `max_height`, never larger
+/// than the source.
+pub fn fit_size(width: u32, height: u32, max_width: f64, max_height: f64) -> (u32, u32) {
+    if width == 0 || height == 0 || !(max_width >= 1.0 && max_height >= 1.0) {
+        return (width, height);
+    }
+    let scale = (max_width / f64::from(width)).min(max_height / f64::from(height));
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    let scaled = |len: u32| ((f64::from(len) * scale).round() as u32).clamp(1, len);
+    (scaled(width), scaled(height))
+}
+
+/// Area-average (box filter) downscale to `width` x `height` (at most the source size per axis).
+pub fn downscale_rgb(image: &RgbImage, width: u32, height: u32) -> RgbImage {
+    let (src_w, src_h) = (image.width as usize, image.height as usize);
+    let (dst_w, dst_h) = (
+        width.clamp(1, image.width.max(1)) as usize,
+        height.clamp(1, image.height.max(1)) as usize,
+    );
+    if src_w == 0 || src_h == 0 || (dst_w, dst_h) == (src_w, src_h) {
+        return RgbImage {
+            width: image.width,
+            height: image.height,
+            rgb: image.rgb.clone(),
+        };
+    }
+    let span = |index: usize, src: usize, dst: usize| {
+        let start = index * src / dst;
+        (start, ((index + 1) * src / dst).max(start + 1))
+    };
+    let columns: Vec<(usize, usize)> = (0..dst_w).map(|x| span(x, src_w, dst_w)).collect();
+    let mut rgb = Vec::with_capacity(dst_w * dst_h * 3);
+    let mut sums = vec![[0u32; 3]; dst_w];
+    for y in 0..dst_h {
+        let (row_start, row_end) = span(y, src_h, dst_h);
+        sums.fill([0; 3]);
+        for row in image.rgb[row_start * src_w * 3..row_end * src_w * 3].chunks_exact(src_w * 3) {
+            let pixels = row.as_chunks::<3>().0;
+            for (sum, &(start, end)) in sums.iter_mut().zip(&columns) {
+                for pixel in &pixels[start..end] {
+                    for (s, &p) in sum.iter_mut().zip(pixel) {
+                        *s += u32::from(p);
+                    }
+                }
+            }
+        }
+        let rows = (row_end - row_start) as u32;
+        for (sum, &(start, end)) in sums.iter().zip(&columns) {
+            let count = rows * (end - start) as u32;
+            rgb.extend(sum.map(|s| ((s + count / 2) / count) as u8));
+        }
+    }
+    RgbImage {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        rgb,
+    }
+}
+
 /// Terminal cells are taller than wide; used when the terminal does not report its pixel size.
 pub const DEFAULT_CELL_WIDTH_OVER_HEIGHT: f64 = 0.5;
 pub const MAX_ZOOM: f64 = 32.0;
 
 /// Width over height of one terminal cell, from the reported window pixel size if available.
 pub fn cell_ratio(size: Option<crossterm::terminal::WindowSize>) -> f64 {
-    size.filter(|s| s.width > 0 && s.height > 0 && s.columns > 0 && s.rows > 0)
-        .map(|s| (f64::from(s.width) / f64::from(s.columns)) / (f64::from(s.height) / f64::from(s.rows)))
+    cell_pixel_size(size.as_ref())
+        .map(|(width, height)| width / height)
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
         .unwrap_or(DEFAULT_CELL_WIDTH_OVER_HEIGHT)
+}
+
+/// Width and height of one terminal cell in pixels; `None` if the terminal does not report its pixel size.
+pub fn cell_pixel_size(size: Option<&crossterm::terminal::WindowSize>) -> Option<(f64, f64)> {
+    size.filter(|s| s.width > 0 && s.height > 0 && s.columns > 0 && s.rows > 0)
+        .map(|s| (f64::from(s.width) / f64::from(s.columns), f64::from(s.height) / f64::from(s.rows)))
 }
 
 /// Zoom 1 fits the whole image into the area; `pan_x`/`pan_y` move the center of the shown part away from the
@@ -2627,43 +2792,249 @@ mod tests {
         assert_eq!(image.to_rgb().rgb, vec![255, 255, 255, 127, 127, 127, 0, 0, 0]);
     }
 
-    fn upload_chunks(image: &KittyImage) -> Vec<(String, String)> {
+    fn rgb_image(width: u32, height: u32, rgb: Vec<u8>) -> RgbImage {
+        RgbImage { width, height, rgb }
+    }
+
+    fn upload_chunks_with(rgb: &RgbImage, compress: bool) -> (Vec<(String, String)>, UploadStats) {
         let mut out = Vec::new();
-        image.upload(&mut out).unwrap();
+        let stats = KittyImage::new(rgb.width, rgb.height, rgb)
+            .upload(rgb, compress, &mut UploadBuffers::default(), &mut out)
+            .unwrap();
+        assert_eq!(stats.sent_bytes, out.len());
+        assert_eq!(stats.raw_bytes, rgb.rgb.len());
         let out = String::from_utf8(out).unwrap();
-        out.strip_suffix("\x1b\\")
+        let chunks = out
+            .strip_suffix("\x1b\\")
             .unwrap()
             .split("\x1b\\")
             .map(|code| {
                 let (control, payload) = code.strip_prefix("\x1b_G").unwrap().split_once(';').unwrap();
                 (control.to_string(), payload.to_string())
             })
-            .collect()
+            .collect();
+        (chunks, stats)
+    }
+
+    fn upload_chunks(rgb: &RgbImage) -> Vec<(String, String)> {
+        upload_chunks_with(rgb, false).0
+    }
+
+    fn joined_payload(chunks: &[(String, String)]) -> Vec<u8> {
+        assert!(chunks.iter().all(|(_, payload)| payload.len() <= UPLOAD_CHUNK_SIZE));
+        let (last, rest) = chunks.split_last().unwrap();
+        assert!(last.0.ends_with("m=0"), "{:?}", last.0);
+        assert!(rest.iter().all(|(control, _)| control.ends_with("m=1")));
+        assert!(chunks[1..].iter().all(|(control, _)| control.starts_with("q=2,m=")));
+        let payload: String = chunks.iter().map(|(_, payload)| payload.as_str()).collect();
+        STANDARD.decode(payload).unwrap()
     }
 
     #[test]
     fn upload_is_chunked() {
         let buffer: Vec<u8> = (0..60u32 * 40 * 3).map(|i| (i % 251) as u8).collect();
-        let image = KittyImage::new(60, 40, &buffer);
-        let chunks = upload_chunks(&image);
+        let chunks = upload_chunks(&rgb_image(60, 40, buffer.clone()));
 
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].0, format!("a=t,f=24,s=60,v=40,i={IMAGE_ID},q=2,m=1"));
         assert_eq!(chunks[1].0, "q=2,m=1");
         assert_eq!(chunks[2].0, "q=2,m=0");
-        assert!(chunks.iter().all(|(_, payload)| payload.len() <= UPLOAD_CHUNK_SIZE));
-        let payload: String = chunks.iter().map(|(_, payload)| payload.as_str()).collect();
-        assert_eq!(STANDARD.decode(payload).unwrap(), buffer);
+        assert_eq!(joined_payload(&chunks), buffer);
     }
 
     #[test]
     fn small_upload_is_a_single_chunk() {
-        let image = KittyImage::new(1, 1, &[1, 2, 3]);
-        let chunks = upload_chunks(&image);
+        let chunks = upload_chunks(&rgb_image(1, 1, vec![1, 2, 3]));
         assert_eq!(
             chunks,
             vec![(format!("a=t,f=24,s=1,v=1,i={IMAGE_ID},q=2,m=0"), STANDARD.encode([1, 2, 3]))]
         );
+    }
+
+    #[test]
+    fn upload_payload_round_trips_for_all_chunk_boundaries() {
+        for len in [
+            UPLOAD_CHUNK_RAW - 3,
+            UPLOAD_CHUNK_RAW,
+            UPLOAD_CHUNK_RAW + 3,
+            2 * UPLOAD_CHUNK_RAW,
+            5000 * 3,
+        ] {
+            let pixels = (len / 3) as u32;
+            let buffer: Vec<u8> = (0..len).map(|i| (i * 7 % 256) as u8).collect();
+            let chunks = upload_chunks(&rgb_image(pixels, 1, buffer.clone()));
+            assert_eq!(chunks.len(), len.div_ceil(UPLOAD_CHUNK_RAW), "{len}");
+            assert_eq!(joined_payload(&chunks), buffer, "{len}");
+        }
+    }
+
+    fn zlib_decode(data: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(data).read_to_end(&mut decoded).unwrap();
+        decoded
+    }
+
+    fn ct_like_rgb(width: u32, height: u32) -> RgbImage {
+        let rgb = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                let inside = x.abs_diff(width / 2).pow(2) + y.abs_diff(height / 2).pow(2) < (width / 3).pow(2);
+                let gray = if inside { (100 + (x * 3 + y * 5) % 50) as u8 } else { 0 };
+                [gray; 3]
+            })
+            .collect();
+        rgb_image(width, height, rgb)
+    }
+
+    #[test]
+    fn compressed_upload_round_trips() {
+        let image = ct_like_rgb(128, 96);
+        let (chunks, stats) = upload_chunks_with(&image, true);
+        assert!(stats.compressed);
+        assert!(chunks[0].0.starts_with("a=t,f=24,o=z,s=128,v=96,"), "{}", chunks[0].0);
+        assert_eq!(zlib_decode(&joined_payload(&chunks)), image.rgb);
+        assert!(stats.sent_bytes * 3 < image.rgb.len(), "{stats:?}");
+    }
+
+    #[test]
+    fn small_images_are_not_compressed() {
+        let image = ct_like_rgb(60, 40);
+        assert!(image.rgb.len() < MIN_COMPRESSED_UPLOAD_BYTES);
+        let (chunks, stats) = upload_chunks_with(&image, true);
+        assert!(!stats.compressed);
+        assert!(!chunks[0].0.contains("o=z"), "{}", chunks[0].0);
+        assert_eq!(joined_payload(&chunks), image.rgb);
+    }
+
+    #[test]
+    fn upload_buffers_are_reused() {
+        let mut buffers = UploadBuffers::default();
+        for (image, compress) in [
+            (ct_like_rgb(128, 96), true),
+            (ct_like_rgb(64, 64), false),
+            (ct_like_rgb(100, 90), true),
+        ] {
+            let mut out = Vec::new();
+            KittyImage::new(image.width, image.height, &image)
+                .upload(&image, compress, &mut buffers, &mut out)
+                .unwrap();
+            let mut fresh = Vec::new();
+            KittyImage::new(image.width, image.height, &image)
+                .upload(&image, compress, &mut UploadBuffers::default(), &mut fresh)
+                .unwrap();
+            assert_eq!(out, fresh);
+        }
+    }
+
+    #[test]
+    fn image_transport_compression() {
+        assert!(ImageTransport::default().compress());
+        assert!(ImageTransport::Zlib.compress());
+        assert!(!ImageTransport::Direct.compress());
+    }
+
+    #[test]
+    fn fit_size_keeps_the_aspect_ratio_and_never_upscales() {
+        assert_eq!(fit_size(512, 512, 256.0, 1000.0), (256, 256));
+        assert_eq!(fit_size(1024, 512, 300.0, 300.0), (300, 150));
+        assert_eq!(fit_size(512, 1024, 300.0, 300.0), (150, 300));
+        assert_eq!(fit_size(512, 512, 2000.0, 2000.0), (512, 512));
+        assert_eq!(fit_size(3000, 10, 100.0, 100.0), (100, 1));
+        assert_eq!(fit_size(512, 512, 0.0, 0.0), (512, 512));
+        assert_eq!(fit_size(512, 512, f64::NAN, 100.0), (512, 512));
+    }
+
+    #[test]
+    fn downscale_averages_boxes() {
+        let image = rgb_image(2, 2, vec![0, 0, 0, 100, 10, 0, 200, 20, 0, 100, 10, 3]);
+        assert_eq!(downscale_rgb(&image, 1, 1).rgb, vec![100, 10, 1]);
+
+        let image = rgb_image(4, 1, vec![0, 0, 0, 10, 10, 10, 100, 100, 100, 200, 200, 200]);
+        assert_eq!(downscale_rgb(&image, 2, 1), rgb_image(2, 1, vec![5, 5, 5, 150, 150, 150]));
+    }
+
+    #[test]
+    fn downscale_sizes_and_edge_cases() {
+        let uniform = rgb_image(7, 5, [9, 99, 199].repeat(35));
+        let small = downscale_rgb(&uniform, 3, 2);
+        assert_eq!((small.width, small.height), (3, 2));
+        assert_eq!(small.rgb, [9, 99, 199].repeat(6));
+
+        assert_eq!(downscale_rgb(&uniform, 10, 10), uniform, "no upscaling");
+        assert_eq!(downscale_rgb(&uniform, 0, 0), rgb_image(1, 1, vec![9, 99, 199]));
+        let column = downscale_rgb(&rgb_image(1, 5, [1, 2, 3].repeat(5)), 1, 2);
+        assert_eq!(column, rgb_image(1, 2, [1, 2, 3].repeat(2)));
+
+        let image = ct_like_rgb(512, 384);
+        let (w, h) = fit_size(512, 384, 200.0, 200.0);
+        let scaled = downscale_rgb(&image, w, h);
+        assert_eq!((scaled.width, scaled.height, scaled.rgb.len()), (200, 150, 200 * 150 * 3));
+    }
+
+    #[test]
+    fn scaled_source_rect_stays_inside_the_uploaded_image() {
+        for (logical, uploaded) in [
+            ((512, 512), (200, 200)),
+            ((640, 480), (333, 250)),
+            ((3000, 10), (100, 1)),
+            ((7, 5), (3, 2)),
+        ] {
+            for zoom in [1.0, 1.3, 2.0, 5.5, MAX_ZOOM] {
+                for pan in [-1e6, -37.0, 0.0, 11.0, 1e6] {
+                    let view = ImageView {
+                        zoom,
+                        pan_x: pan,
+                        pan_y: -pan,
+                    };
+                    let p = compute_placement(logical.0, logical.1, 80, 40, 0.5, view).unwrap();
+                    let scaled = scale_source_rect(p, logical, uploaded);
+                    assert_eq!((scaled.col, scaled.row, scaled.c, scaled.r), (p.col, p.row, p.c, p.r));
+                    assert!(scaled.w >= 1 && scaled.h >= 1, "{scaled:?}");
+                    assert!(
+                        scaled.x + scaled.w <= uploaded.0 && scaled.y + scaled.h <= uploaded.1,
+                        "{logical:?} {view:?} {scaled:?}"
+                    );
+                }
+            }
+        }
+        let p = compute_placement(
+            512,
+            512,
+            80,
+            40,
+            0.5,
+            ImageView {
+                zoom: 2.0,
+                ..ImageView::default()
+            },
+        )
+        .unwrap();
+        let scaled = scale_source_rect(p, (512, 512), (256, 256));
+        assert_eq!((scaled.x, scaled.y, scaled.w, scaled.h), (64, 64, 128, 128));
+        assert_eq!(scale_source_rect(p, (512, 512), (512, 512)), p);
+    }
+
+    #[test]
+    fn downscaled_image_is_placed_with_the_logical_size() {
+        let uploaded = rgb_image(256, 256, vec![0; 256 * 256 * 3]);
+        let image = KittyImage::new(512, 512, &uploaded);
+        assert!(image.is_downscaled());
+        assert_eq!((image.width(), image.height()), (512, 512));
+        let mut out = Vec::new();
+        image
+            .place(
+                &mut out,
+                Rect::new(0, 0, 80, 40),
+                0.5,
+                ImageView {
+                    zoom: 2.0,
+                    ..ImageView::default()
+                },
+            )
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("x=64,y=64,w=128,h=128,c=80,r=40"), "{out:?}");
     }
 
     /// Fit logic of `KittyImage::place` before zoom and pan were added: (col, row, columns, rows).
@@ -2772,7 +3143,7 @@ mod tests {
 
     #[test]
     fn placement_uses_source_rect_and_cells() {
-        let image = KittyImage::new(2, 2, &[0; 12]);
+        let image = KittyImage::new(2, 2, &rgb_image(2, 2, vec![0; 12]));
         let mut out = Vec::new();
         image.place(&mut out, Rect::new(10, 5, 4, 2), 0.5, ImageView::default()).unwrap();
         let out = String::from_utf8(out).unwrap();
@@ -3189,34 +3560,97 @@ mod frame_timing {
         println!("{frames} frames of {}x{}", first.frame.width, first.frame.height);
 
         let measured = frames.min(50);
+        let per_frame = |d: Duration| d / measured;
+        let mut rgb_frames = Vec::new();
         for pass in ["uncached", "cached"] {
-            let (mut decode, mut rgb, mut encode, mut upload) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let (mut decode, mut rgb, mut upload) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let mut buffers = UploadBuffers::default();
             let mut out = Vec::new();
+            rgb_frames.clear();
             for frame in 0..measured {
                 let t = Instant::now();
                 let decoded = first.with_frame(source, frame).unwrap();
                 let t_rgb = Instant::now();
                 let rgb_image = decoded.to_rgb();
-                let t_encode = Instant::now();
-                let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
                 let t_upload = Instant::now();
                 out.clear();
-                image.upload(&mut out).unwrap();
+                KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image)
+                    .upload(&rgb_image, false, &mut buffers, &mut out)
+                    .unwrap();
                 let end = Instant::now();
                 decode += t_rgb - t;
-                rgb += t_encode - t_rgb;
-                encode += t_upload - t_encode;
+                rgb += t_upload - t_rgb;
                 upload += end - t_upload;
+                rgb_frames.push(rgb_image);
             }
-            let per_frame = |d: Duration| d / measured;
             println!(
-                "{pass} per frame: decode {:?}, rgb {:?}, base64 {:?}, upload (to memory, {} bytes) {:?}, total {:?}",
+                "{pass} per frame: decode {:?}, rgb {:?}, direct upload (base64 + escapes to memory, {} bytes) {:?}, total {:?}",
                 per_frame(decode),
                 per_frame(rgb),
-                per_frame(encode),
                 out.len(),
                 per_frame(upload),
-                per_frame(decode + rgb + encode + upload)
+                per_frame(decode + rgb + upload)
+            );
+        }
+
+        let raw: usize = rgb_frames.iter().map(|image| image.rgb.len()).sum();
+        println!("raw RGB per frame: {} bytes", raw / rgb_frames.len());
+        for level in [1, 6] {
+            let (mut bytes, mut elapsed) = (0, Duration::ZERO);
+            for image in &rgb_frames {
+                let t = Instant::now();
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
+                encoder.write_all(&image.rgb).unwrap();
+                bytes += encoder.finish().unwrap().len();
+                elapsed += t.elapsed();
+            }
+            println!(
+                "zlib level {level} per frame: {} bytes ({:.1}x smaller), {:?}",
+                bytes / rgb_frames.len(),
+                raw as f64 / bytes as f64,
+                per_frame(elapsed)
+            );
+        }
+        let (mut buffers, mut out, mut upload, mut sent) = (UploadBuffers::default(), Vec::new(), Duration::ZERO, 0);
+        for image in &rgb_frames {
+            out.clear();
+            let stats = KittyImage::new(image.width, image.height, image)
+                .upload(image, true, &mut buffers, &mut out)
+                .unwrap();
+            upload += stats.prepare;
+            sent += stats.sent_bytes;
+        }
+        println!(
+            "zlib upload (level 1 + base64 + escapes) per frame: {} bytes, {:?}",
+            sent / rgb_frames.len(),
+            per_frame(upload)
+        );
+
+        for target in [1024.0, 512.0, 256.0] {
+            let (mut bytes, mut sent, mut scale, mut compress) = (0, 0, Duration::ZERO, Duration::ZERO);
+            let mut size = (0, 0);
+            for image in &rgb_frames {
+                let t = Instant::now();
+                size = fit_size(image.width, image.height, target, target);
+                let scaled = downscale_rgb(image, size.0, size.1);
+                let t_upload = Instant::now();
+                out.clear();
+                let stats = KittyImage::new(image.width, image.height, &scaled)
+                    .upload(&scaled, true, &mut buffers, &mut out)
+                    .unwrap();
+                scale += t_upload - t;
+                compress += stats.prepare;
+                bytes += stats.raw_bytes;
+                sent += stats.sent_bytes;
+            }
+            println!(
+                "downscale to {target} px ({}x{}) per frame: {} raw bytes in {:?}, zlib upload {} bytes in {:?}",
+                size.0,
+                size.1,
+                bytes / rgb_frames.len(),
+                per_frame(scale),
+                sent / rgb_frames.len(),
+                per_frame(compress)
             );
         }
     }
