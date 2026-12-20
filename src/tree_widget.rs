@@ -90,16 +90,22 @@ impl TreeWidget {
         }
     }
 
-    pub fn open(&mut self, node_id: Id) {
-        self.open_nodes.insert(node_id);
-        // climb up hierarchy and open all parents
+    /// Opens the node and all its ancestors except the root; returns the ids that were closed before.
+    pub fn open(&mut self, node_id: Id) -> Vec<Id> {
+        let mut newly_opened = Vec::new();
+        if self.open_nodes.insert(node_id) {
+            newly_opened.push(node_id);
+        }
         let mut node_id = node_id;
         while let Some(node) = self.nodes.get(node_id)
             && let Some(parent_id) = node.parent_id
         {
-            self.open_nodes.insert(node_id);
+            if self.open_nodes.insert(node_id) {
+                newly_opened.push(node_id);
+            }
             node_id = parent_id;
         }
+        newly_opened
     }
 
     pub fn close(&mut self, node_id: Id) {
@@ -144,7 +150,7 @@ impl TreeWidget {
     }
 
     pub fn next(&self, cur_id: Id, only_opened: bool) -> Option<Id> {
-        let cur = self.nodes.get(cur_id).unwrap();
+        let cur = self.nodes.get(cur_id)?;
         if !cur.children.is_empty() && (self.open_nodes.contains(&cur_id) || !only_opened) {
             Some(cur.children[0])
         } else {
@@ -157,7 +163,7 @@ impl TreeWidget {
                         return Some(sibling_id);
                     }
                     cur_id = parent_id;
-                    parent_id_opt = self.nodes.get(parent_id).unwrap().parent_id;
+                    parent_id_opt = self.nodes.get(parent_id)?.parent_id;
                 }
             }
         }
@@ -168,17 +174,16 @@ impl TreeWidget {
     }
 
     pub fn prev(&self, cur_id: Id, only_opened: bool) -> Option<Id> {
-        let cur = self.nodes.get(cur_id).unwrap();
+        let cur = self.nodes.get(cur_id)?;
 
         let parent_id = cur.parent_id?;
         if let Some(sibling_id) = self.prev_sibling(parent_id, cur_id) {
             let mut cur_id = sibling_id;
             loop {
-                let cur = self.nodes.get(cur_id).unwrap();
-                if !cur.children.is_empty() && (self.open_nodes.contains(&cur_id) || !only_opened) {
-                    cur_id = *cur.children.last().unwrap();
-                } else {
-                    return Some(cur_id);
+                let cur = self.nodes.get(cur_id)?;
+                match cur.children.last() {
+                    Some(&last_child) if self.open_nodes.contains(&cur_id) || !only_opened => cur_id = last_child,
+                    _ => return Some(cur_id),
                 }
             }
         } else {
@@ -191,8 +196,8 @@ impl TreeWidget {
     }
 
     pub fn select_next_sibling(&mut self) {
-        let sel_node = self.nodes.get(self.selected_id).unwrap();
-        if let Some(parent_id) = sel_node.parent_id
+        if let Some(sel_node) = self.nodes.get(self.selected_id)
+            && let Some(parent_id) = sel_node.parent_id
             && let Some(sibling) = self.next_sibling(parent_id, self.selected_id)
         {
             self.selected_id = sibling;
@@ -200,8 +205,8 @@ impl TreeWidget {
     }
 
     pub fn select_prev_sibling(&mut self) {
-        let sel_node = self.nodes.get(self.selected_id).unwrap();
-        if let Some(parent_id) = sel_node.parent_id
+        if let Some(sel_node) = self.nodes.get(self.selected_id)
+            && let Some(parent_id) = sel_node.parent_id
             && let Some(sibling) = self.prev_sibling(parent_id, self.selected_id)
         {
             self.selected_id = sibling;
@@ -209,7 +214,7 @@ impl TreeWidget {
     }
 
     fn next_sibling(&self, parent_id: Id, cur_id: Id) -> Option<Id> {
-        let parent = self.nodes.get(parent_id).unwrap();
+        let parent = self.nodes.get(parent_id)?;
         let index = parent.children.iter().position(|&id| id == cur_id)?;
         if index + 1 < parent.children.len() {
             Some(parent.children[index + 1])
@@ -219,8 +224,8 @@ impl TreeWidget {
     }
 
     fn prev_sibling(&self, parent_id: Id, cur_id: Id) -> Option<Id> {
-        let parent = self.nodes.get(parent_id).unwrap();
-        let index = parent.children.iter().position(|&id| id == cur_id).unwrap();
+        let parent = self.nodes.get(parent_id)?;
+        let index = parent.children.iter().position(|&id| id == cur_id)?;
         if index > 0 { Some(parent.children[index - 1]) } else { None }
     }
 

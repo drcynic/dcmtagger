@@ -23,13 +23,13 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
-- [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node (in progress: dcmtagger-search-cleanup)
 - [ ] Edit popup: typing over a selection checks the input filter against the text around the cursor, not the text after deleting the selection
 - [ ] Edit popup: Ctrl shortcuts (Ctrl+A/E/K/Y) are blocked by the input filter in numeric and AT modes
 - [ ] Distinct-value/length statistics (`num_values_and_max_length_by_tag`) are computed only at load; after edits/undo the field widths, the `(VR, len)` header and the sort order `3` filter are stale
 
 ## Done
 
+- [x] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node
 - [x] Bracketed paste is not disabled again when the app panics (ratatui's panic hook only restores the terminal)
 - [x] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree)
 - [x] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now

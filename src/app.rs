@@ -89,6 +89,8 @@ pub struct App<'a> {
     page_size: usize,
     input_text: Option<String>,
     search_start_node_id: tree_widget::Id,
+    /// Nodes opened by the incremental search of the current search session, closed again when the query is emptied.
+    search_opened_nodes: Vec<tree_widget::Id>,
     pub handler_text: String,
     exit: bool,
     show_debug_info: bool,
@@ -258,6 +260,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('/') => {
                     self.mode = Mode::Search;
                     self.search_start_node_id = self.tree_widget.selected_id;
+                    self.search_opened_nodes.clear();
                     self.setup_input_edit("/");
                 }
                 KeyCode::Char('i') => {
@@ -311,6 +314,7 @@ impl<'a> App<'a> {
                 KeyCode::Enter if self.text_area.lines() == ["/"] => self.cancel_search(),
                 KeyCode::Enter => {
                     self.mode = Mode::Browse;
+                    self.search_opened_nodes.clear();
                     self.text_area.set_cursor_style(Style::default());
                 }
                 _ => self.edit_search_text(key_event),
@@ -606,7 +610,7 @@ impl<'a> App<'a> {
     fn move_up_tree(&mut self) {
         self.handler_text = "h/← -> move up tree".to_string();
         let cur_id = self.tree_widget.selected_id;
-        let cur = self.tree_widget.nodes.get(cur_id).unwrap();
+        let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() && self.tree_widget.open_nodes.contains(&cur_id) {
             self.tree_widget.open_nodes.remove(&cur_id);
         } else if let Some(parent_id) = cur.parent_id {
@@ -617,7 +621,7 @@ impl<'a> App<'a> {
     fn move_into_tree(&mut self) {
         self.handler_text = "l/→ -> move into tree".to_string();
         let cur_id = self.tree_widget.selected_id;
-        let cur = self.tree_widget.nodes.get(cur_id).unwrap();
+        let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
             if self.tree_widget.open_nodes.contains(&cur_id) {
                 self.tree_widget.selected_id = cur.children[0];
@@ -629,8 +633,9 @@ impl<'a> App<'a> {
 
     fn move_to_parent(&mut self) {
         self.handler_text = "shift+H/shift+← -> move to parent".to_string();
-        let cur = self.tree_widget.nodes.get(self.tree_widget.selected_id).unwrap();
-        if let Some(parent_id) = cur.parent_id {
+        if let Some(cur) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
+            && let Some(parent_id) = cur.parent_id
+        {
             self.tree_widget.selected_id = parent_id;
         }
     }
@@ -638,7 +643,7 @@ impl<'a> App<'a> {
     fn move_to_first_child(&mut self) {
         self.handler_text = "shift+L/shift+→ -> move to first child".to_string();
         let cur_id = self.tree_widget.selected_id;
-        let cur = self.tree_widget.nodes.get(cur_id).unwrap();
+        let Some(cur) = self.tree_widget.nodes.get(cur_id) else { return };
         if !cur.children.is_empty() {
             self.tree_widget.open_nodes.insert(cur_id);
             self.tree_widget.selected_id = cur.children[0];
@@ -679,6 +684,7 @@ impl<'a> App<'a> {
 
     fn cancel_search(&mut self) {
         self.mode = Mode::Browse;
+        self.search_opened_nodes.clear();
         self.text_area.move_cursor(tui_textarea::CursorMove::Head);
         self.text_area.delete_line_by_end();
         self.text_area.set_cursor_style(Style::default());
@@ -697,6 +703,9 @@ impl<'a> App<'a> {
         if self.text_area.lines() == ["/"] {
             self.input_text = None;
             self.tree_widget.selected_id = self.search_start_node_id;
+            for node_id in self.search_opened_nodes.drain(..) {
+                self.tree_widget.close(node_id);
+            }
             self.handler_text = "nothing to search for".to_string();
         } else if let [text] = self.text_area.lines()
             && text.starts_with('/')
@@ -742,14 +751,17 @@ impl<'a> App<'a> {
                 {
                     self.handler_text = format!("searchtext: {}, {:?} -> {}", search_text, next_id, next_node.text);
                     self.tree_widget.selected_id = next_id;
-                    self.tree_widget.open(next_id);
+                    let newly_opened = self.tree_widget.open(next_id);
+                    if matches!(self.mode, Mode::Search) {
+                        self.search_opened_nodes.extend(newly_opened);
+                    }
                     return;
                 }
 
                 cur_id = next_id;
             } else {
-                let cur_node = self.tree_widget.nodes.get(cur_id).unwrap();
-                self.handler_text = format!("no more nodes, searchtext: {}, {:?} -> {}", search_text, cur_id, cur_node.text);
+                let cur_text = self.tree_widget.nodes.get(cur_id).map_or("", |node| node.text.as_str());
+                self.handler_text = format!("no more nodes, searchtext: {}, {:?} -> {}", search_text, cur_id, cur_text);
                 return;
             }
         }
@@ -1265,6 +1277,86 @@ mod tests {
         assert_eq!(app.input_text, None);
         assert_eq!(app.tree_widget.selected_id, start_id);
         assert_eq!(app.handler_text, "nothing to search for");
+    }
+
+    fn open_nodes_sorted(app: &App) -> Vec<tree_widget::Id> {
+        let mut ids: Vec<_> = app.tree_widget.open_nodes.iter().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    fn first_file_node(app: &App) -> tree_widget::Id {
+        app.tree_widget.nodes[app.tree_widget.root_id].children[0]
+    }
+
+    #[test]
+    fn emptied_query_closes_nodes_opened_by_search_but_keeps_user_opened_nodes() {
+        let mut app = search_app();
+        let file_id = first_file_node(&app);
+        app.tree_widget.open(file_id);
+        let open_before = open_nodes_sorted(&app);
+
+        type_text(&mut app, "/0010");
+        let found_id = app.tree_widget.selected_id;
+        assert_ne!(found_id, app.tree_widget.root_id);
+        assert_ne!(open_nodes_sorted(&app), open_before);
+
+        (0..4).for_each(|_| press(&mut app, KeyCode::Backspace));
+
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
+        assert_eq!(open_nodes_sorted(&app), open_before);
+        assert!(app.tree_widget.is_open(&file_id));
+    }
+
+    #[test]
+    fn enter_keeps_nodes_opened_by_search() {
+        let mut app = search_app();
+        type_text(&mut app, "/0010");
+        let found_id = app.tree_widget.selected_id;
+        let open_after_search = open_nodes_sorted(&app);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search_opened_nodes.is_empty());
+
+        assert_eq!(app.tree_widget.selected_id, found_id);
+        assert_eq!(open_nodes_sorted(&app), open_after_search);
+
+        type_text(&mut app, "/");
+        assert_eq!(search_line(&app), "/0010");
+        (0..4).for_each(|_| press(&mut app, KeyCode::Backspace));
+        assert_eq!(app.tree_widget.selected_id, found_id);
+        assert_eq!(open_nodes_sorted(&app), open_after_search);
+    }
+
+    #[test]
+    fn next_in_browse_mode_does_not_track_opened_nodes() {
+        let mut app = search_app();
+        app.input_text = Some("/0010".to_string());
+
+        press(&mut app, KeyCode::Char('n'));
+
+        assert_ne!(app.tree_widget.selected_id, app.tree_widget.root_id);
+        assert!(app.search_opened_nodes.is_empty());
+    }
+
+    #[test]
+    fn stale_selection_does_not_panic_in_search_and_navigation() {
+        let mut app = search_app();
+        let file_id = first_file_node(&app);
+        let stale_id = app.tree_widget.add_child("stale", file_id, None);
+        app.tree_widget.nodes.remove(stale_id);
+        app.tree_widget.selected_id = stale_id;
+        app.input_text = Some("/0010".to_string());
+
+        for code in [KeyCode::Char('n'), KeyCode::Char('N'), KeyCode::Char('h'), KeyCode::Char('l')] {
+            press(&mut app, code);
+        }
+        for code in [KeyCode::Char('H'), KeyCode::Char('L'), KeyCode::Char('J'), KeyCode::Char('K')] {
+            press(&mut app, code);
+        }
+
+        assert_eq!(app.tree_widget.selected_id, stale_id);
+        assert!(app.handler_text.starts_with("K/shift+"));
     }
 
     #[test]
