@@ -17,6 +17,14 @@ fn app() -> App<'static> {
     let mut app = App::new(parameter("dir"), move_files::tests::sample());
     app.show_image = false;
     press(&mut app, KeyCode::Char('4'));
+    let tree = &mut app.tree_widget;
+    let mut stack = tree.nodes[tree.root_id].children.clone();
+    while let Some(id) = stack.pop() {
+        if tree.nodes[id].file.is_none() {
+            tree.set_open(id, true);
+            stack.extend_from_slice(&tree.nodes[id].children);
+        }
+    }
     app
 }
 
@@ -339,7 +347,10 @@ fn move_keeps_collapsed_nodes_and_the_screen_row_of_the_selection() {
     assert!(!is_open_containing(&app, "Series 1.1.1"), "collapsed series stays collapsed");
     assert!(!is_open_containing(&app, "Series 2.1.1"), "collapsed target series stays collapsed");
     assert!(is_open_containing(&app, "Series 1.1.2"), "moved series keeps its open state");
-    assert!(is_open_containing(&app, "(2 series)"), "new study node opens like in a fresh build");
+    assert!(
+        is_open_containing(&app, "(2 series)"),
+        "target study opens to reveal the moved series"
+    );
 
     let row = app.selection_row();
     press(&mut app, KeyCode::Char('u'));

@@ -16,10 +16,10 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
-- [ ] Sort order 4: only the top level expanded after building (patient/study/series nodes start closed) (in progress: dcmtagger-study-collapsed)
 
 ## Done
 
+- [x] Sort order 4: only the top level expanded after building (patient/study/series nodes start closed)
 - [x] Move: select several nodes with `v` (toggle) and `V` (block start/end), then `x` marks all their files
 - [x] Sort order 4: after a move (or any rebuild) keep collapsed/expanded patient/study/series nodes and the screen row of the selection
 - [x] Send: default port 11112 (port optional in config.toml and the receiver form)

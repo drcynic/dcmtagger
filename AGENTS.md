@@ -146,7 +146,7 @@ src/
    omitted in order 3. A single series (whole data set) has no hierarchy nodes; falls back to filename order for a single single-frame file. Study order: patient (PatientID, else
    PatientName) → study (StudyInstanceUID) → series (SeriesInstanceUID) → file subtree exactly as in filename order; missing values go to
    "Unknown …" buckets sorted last; files by InstanceNumber. Compact layout merges a patient with one study into the study node and a study with
-   one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
+   one series into the series node (labels combined with ` · `); hierarchy nodes start closed (only the root open; in orders 2/3 they start open). Falls back to filename order for a single file.
    At startup only the root is open and its first child is selected (its image is that of the first file below). Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
    inside file subtrees (`FileAnchor`: filename + child index path below the file node); other switches select the root.
    Tree cache (`App::activate_tree`): a switch takes the cached tree of the order (else builds it) and resets it to the view of a fresh build

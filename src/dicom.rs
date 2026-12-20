@@ -730,6 +730,13 @@ impl DicomData {
         for patient in group_by_patient(&self.datasets_by_filename) {
             add_patient_nodes(&mut tree_widget, root_id, &patient, compact, &add_file_nodes);
         }
+        let mut hierarchy = tree_widget.nodes[root_id].children.clone();
+        while let Some(id) = hierarchy.pop() {
+            if tree_widget.nodes[id].file.is_none() {
+                tree_widget.set_open(id, false);
+                hierarchy.extend_from_slice(&tree_widget.nodes[id].children);
+            }
+        }
         tree_widget
     }
 }
@@ -2244,15 +2251,23 @@ mod tests {
     }
 
     #[test]
-    fn test_tree_sorted_by_study_opens_hierarchy_nodes_only() {
+    fn test_tree_sorted_by_study_opens_only_the_root() {
         let dicom_data = sample_study_data();
-        let tree = dicom_data.tree_sorted_by_study(false);
-        for (id, node) in &tree.nodes {
-            let is_file_or_below = tree
-                .ancestors_and_self(id)
-                .iter()
-                .any(|&ancestor| tree.nodes[ancestor].file.is_some());
-            assert_eq!(tree.is_open(&id), !is_file_or_below, "{}", node.text);
+        for compact in [false, true] {
+            let tree = dicom_data.tree_sorted_by_study(compact);
+            for (id, node) in &tree.nodes {
+                assert_eq!(tree.is_open(&id), id == tree.root_id, "{}", node.text);
+            }
+        }
+    }
+
+    fn open_hierarchy(tree: &mut tree_widget::TreeWidget) {
+        let mut stack = tree.nodes[tree.root_id].children.clone();
+        while let Some(id) = stack.pop() {
+            if tree.nodes[id].file.is_none() {
+                tree.set_open(id, true);
+                stack.extend_from_slice(&tree.nodes[id].children);
+            }
         }
     }
 
@@ -2679,7 +2694,8 @@ mod tests {
     #[test]
     fn test_tree_sorted_by_tag_uses_the_compact_hierarchy_of_the_study_order() {
         let dicom_data = sample_study_data();
-        let by_study = dicom_data.tree_sorted_by_study(true);
+        let mut by_study = dicom_data.tree_sorted_by_study(true);
+        open_hierarchy(&mut by_study);
         let by_tag = dicom_data.tree_sorted_by_tag(0);
         assert_eq!(hierarchy_outline(&by_tag), hierarchy_outline(&by_study));
         assert_eq!(hierarchy_outline(&by_tag).len(), 6);
@@ -2698,7 +2714,9 @@ mod tests {
 
         let tree = dicom_data.tree_sorted_by_tag(0);
 
-        assert_eq!(hierarchy_outline(&tree), hierarchy_outline(&dicom_data.tree_sorted_by_study(true)));
+        let mut by_study = dicom_data.tree_sorted_by_study(true);
+        open_hierarchy(&mut by_study);
+        assert_eq!(hierarchy_outline(&tree), hierarchy_outline(&by_study));
         let top_level = &tree.nodes[tree.root_id].children;
         assert_eq!(top_level.len(), 2);
         assert_eq!(
