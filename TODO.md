@@ -1,6 +1,7 @@
 # TODO
 
-Open tasks for dcmtagger. Check off items when done; add new ones at the end of the matching section.
+Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SKILL.md`; items being worked on are marked
+`(in progress: <worktree>)`. Add new ones at the end of the matching section.
 
 ## Open
 
