@@ -642,7 +642,11 @@ impl<'a> App<'a> {
         if !self.text_area.input(Input::from(key_event)) {
             return;
         }
-        if let [text] = self.text_area.lines()
+        if self.text_area.lines() == ["/"] {
+            self.input_text = None;
+            self.tree_widget.selected_id = self.search_start_node_id;
+            self.handler_text = "nothing to search for".to_string();
+        } else if let [text] = self.text_area.lines()
             && text.starts_with('/')
         {
             self.input_text = Some(text.clone());
@@ -656,8 +660,11 @@ impl<'a> App<'a> {
     }
 
     fn try_search(&mut self, dir: SearchDirection, start_node_id: tree_widget::Id) {
-        if let Some(text) = &self.input_text {
-            self.find_node_with_text(text.strip_prefix('/').unwrap_or(text).to_lowercase(), start_node_id, dir);
+        if let Some(text) = &self.input_text
+            && let query = text.strip_prefix('/').unwrap_or(text)
+            && !query.is_empty()
+        {
+            self.find_node_with_text(query.to_lowercase(), start_node_id, dir);
         } else {
             self.handler_text = "nothing to search for".to_string();
         }
@@ -1123,5 +1130,36 @@ mod tests {
 
         assert!(matches!(app.mode, Mode::Browse));
         assert_eq!(app.input_text, None);
+    }
+
+    #[test]
+    fn emptied_query_returns_selection_to_search_start() {
+        let mut app = search_app();
+        let start_id = app.tree_widget.selected_id;
+        type_text(&mut app, "/0008");
+        assert_ne!(app.tree_widget.selected_id, start_id);
+
+        (0..4).for_each(|_| press(&mut app, KeyCode::Backspace));
+
+        assert!(matches!(app.mode, Mode::Search));
+        assert_eq!(search_line(&app), "/");
+        assert_eq!(app.input_text, None);
+        assert_eq!(app.tree_widget.selected_id, start_id);
+        assert_eq!(app.handler_text, "nothing to search for");
+    }
+
+    #[test]
+    fn next_without_search_text_reports_nothing_to_search_for() {
+        let mut app = search_app();
+        let start_id = app.tree_widget.selected_id;
+
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.tree_widget.selected_id, start_id);
+        assert_eq!(app.handler_text, "nothing to search for");
+
+        app.input_text = Some("/".to_string());
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.tree_widget.selected_id, start_id);
+        assert_eq!(app.handler_text, "nothing to search for");
     }
 }

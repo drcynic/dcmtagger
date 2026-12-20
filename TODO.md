@@ -26,13 +26,13 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Help overlay lines do not wrap and are cut off in narrow terminals (in progress: dcmtagger-help-wrap)
 - [ ] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name) (in progress: dcmtagger-skip-reason)
 - [ ] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal (in progress: dcmtagger-sequence-distinct)
-- [ ] Search: a query of only `/` searches for the empty string and jumps to the next node (in progress: dcmtagger-search-empty-query)
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
 - [ ] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`) (in progress: dcmtagger-footer-overlap)
 - [ ] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference (in progress: dcmtagger-ds-leading-spaces)
 
 ## Done
 
+- [x] Search: a query of only `/` searches for the empty string and jumps to the next node
 - [x] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
 - [x] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
 - [x] Search mode is left silently when the search text is deleted completely
