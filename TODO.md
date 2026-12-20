@@ -17,13 +17,14 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
 - [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
 - [ ] Compressed decode phase 3 (optional): JPEG-LS (CharLS) and JPEG XL (`jxl-oxide`); 12-bit JPEG Extended needs another decoder
-- [ ] DICOM send phases 2 + 3: receiver management in the TUI, TLS/mTLS (`docs/plans/dicom-send.md`) (in progress: dcmtagger-send-p23)
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
+- [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
 
 ## Done
 
+- [x] DICOM send phases 2 + 3: receiver management in the TUI, TLS/mTLS (`docs/plans/dicom-send.md`)
 - [x] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
   - [x] Sequences (`SQ`), currently blocked

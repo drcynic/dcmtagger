@@ -176,6 +176,9 @@ selected node (or else the selected file) are preselected, so a single `Enter` s
   Tab/shift+Tab        - Next/previous scope: selected file, selected node, modified files, all files
   Enter                - Send the scope to the selected receiver
   t                    - Test the selected receiver (C-ECHO)
+  a                    - Add a receiver (form: Tab/shift+Tab field, ←/→ TLS mode, Enter save, Esc cancel)
+  e                    - Edit the selected receiver
+  d d                  - Delete the selected receiver (press d twice)
   r                    - Show the results of the last send
   x                    - Cancel the running send (progress view)
   Esc/q                - Close (a running send continues, s shows its progress)
@@ -201,9 +204,10 @@ The stored transfer syntax is proposed first; uncompressed data can also be re-e
 Endian if the receiver does not accept it. Compressed data is only sent as it is.
 
 Receivers are read from a TOML file: `$DCMTAGGER_CONFIG`, else `$XDG_CONFIG_HOME/dcmtagger/config.toml`, else
-`~/.config/dcmtagger/config.toml` (also on macOS). The file is only read; edit it by hand. The last used receiver is
-remembered in `state.toml` next to it. Invalid receivers are listed with the reason in the send popup, the others can
-still be used.
+`~/.config/dcmtagger/config.toml` (also on macOS). Add, edit and delete receivers in the send popup (`a`/`e`/`d`) or
+edit the file by hand; the popup changes only the affected receiver in place, so comments and formatting are kept. The
+last used receiver is remembered in `state.toml` next to it. Invalid receivers are listed with the reason in the send
+popup, the others can still be used.
 
 ```toml
 calling_ae_title = "DCMTAGGER"         # default for all receivers (default DCMTAGGER)
@@ -216,12 +220,30 @@ port = 4242
 # calling_ae_title = "OTHER"           # optional per-receiver override
 # timeout_secs = 30                    # connect/read/write timeout, default 30
 # max_pdu = 16384                      # optional maximum PDU length we accept
+tls = "off"                            # "off" (default) | "tls" | "mtls"
 
 [[receiver]]
-name = "PACS"
+name = "PACS TLS"
 ae_title = "PACS"
 host = "pacs.example.org"
-port = 104
+port = 2762
+tls = "tls"
+ca = "~/certs/ca.pem"                  # required for tls/mtls: trusted CA certificate(s), PEM
+# server_name = "pacs.example.org"     # name the server certificate is checked against, default: host
+
+[[receiver]]
+name = "PACS mTLS"
+ae_title = "PACS"
+host = "pacs.example.org"
+port = 2762
+tls = "mtls"
+ca = "~/certs/ca.pem"
+cert = "~/certs/client.pem"            # mtls: client certificate chain, PEM
+key = "~/certs/client.key.pem"         # mtls: unencrypted private key (PKCS#8, PKCS#1 or SEC1), PEM
 ```
 
-TLS (`tls = "tls"` or `"mtls"`) is not supported yet; such receivers are rejected with "TLS not supported yet".
+With TLS the server certificate must chain to the `ca` file and match `server_name` (or `host`; an IP address only
+works if the certificate has it as a subject alternative name). There is no option to skip verification. Paths may start
+with `~`; relative paths are relative to the directory of the config file. The files are read at the start of every
+send or echo, so renewed certificates take effect without a restart. The send popup marks TLS receivers with `[TLS]` or
+`[mTLS]`.

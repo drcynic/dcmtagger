@@ -14,15 +14,18 @@ dicom-dictionary-std = "0.8.1"
 dicom-encoding = "0.8.2"
 dicom-object = "0.8.2"
 dicom-transfer-syntax-registry = "0.8.2"
-dicom-ul = "0.10"
+dicom-ul = { version = "0.10", features = ["sync-tls"] }
 flate2 = "1"
 jpeg-decoder = "0.3"
 ratatui = "0.29.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 slotmap = "1.0.7"
 toml = "1"
+toml_edit = "0.25"
 tui-textarea = "0.7.0"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 
 [dev-dependencies]
 jpeg-encoder = "0.6"
+rcgen = "0.14"

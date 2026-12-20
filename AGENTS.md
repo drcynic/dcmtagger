@@ -52,8 +52,10 @@ cargo test
 ## Dependencies (Cargo.toml)
 
 `ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
-`jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
-boundary), `serde` + `toml` (receiver config and state file), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`), `flate2` (zlib for image uploads, miniz_oxide backend); dev: `jpeg-encoder 0.6` (JPEG test data).
+`jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` with `sync-tls` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
+boundary), `rustls 0.23` (TLS/mTLS, `ring` provider passed explicitly via `builder_with_provider`), `serde` + `toml` (receiver config and state file),
+`toml_edit` (in-place receiver edits that keep comments), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`), `flate2` (zlib for image uploads,
+miniz_oxide backend); dev: `jpeg-encoder 0.6` (JPEG test data), `rcgen 0.14` (TLS test certificates generated at test time).
 
 ## Architecture
 
@@ -73,8 +75,9 @@ src/
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
-├── receivers.rs     Receiver config (TOML, read-only, validation), config/state paths, last used receiver in state.toml
-├── dimse.rs         C-STORE/C-ECHO over dicom-ul (no UI); in-process test SCP under #[cfg(test)]
+├── receivers.rs     Receiver config (TOML, validation, in-place save via toml_edit), TLS client config, config/state paths, state.toml
+├── receiver_form.rs Add/edit receiver form (tui-textarea fields, TLS mode, validation) inside the send popup
+├── dimse.rs         C-STORE/C-ECHO over dicom-ul, plain or TLS (no UI); in-process test SCP and rcgen test certs under #[cfg(test)]
 ├── send_popup.rs    Send popup (receiver, scope, progress/results), SendJob/EchoJob background threads, SendState
 ├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache and Kitty graphics protocol output
 └── pixel_codec.rs   Decompression of encapsulated pixel data: frame → fragment mapping, RLE (own decoder), JPEG (jpeg-decoder)
@@ -176,7 +179,10 @@ src/
    `App::with_config_paths`; tests pass explicit temp paths), the last used receiver from `state.toml`. Scopes: selected file, selected node
    (`TreeWidget::files_below`), modified, all. `Enter` starts a `SendJob` on a `DicomData` clone (edits in memory are sent,
    `full_dataset_checked` refuses files changed on disk); `App::run` polls it via `receive_send_events`. While sending, the title shows a
-   chip, `w` is blocked and `Q` needs a second press. TLS receivers are rejected for now.
+   chip, `w` is blocked and `Q` needs a second press. `a`/`e`/`d d` in the popup add/edit/delete a receiver (`ReceiverForm`);
+   `receivers::save_receiver` edits only that `[[receiver]]` table with `toml_edit` and writes atomically; if saving fails the popup's
+   list is kept in `SendState` for the session. TLS/mTLS: `Receiver::tls_client_config` (CA file required, `~` and config-relative
+   paths) is built at the start of each job/echo; `dimse` branches between `establish` and `establish_tls`.
 10. Multi-edit: `m` → `App::open_multi_edit` (all sort orders). On a top-level element: its tag/VR, scopes Series / Study / Subtree (files
     below the parent of the file node), identical file sets offered once. On a tag header (orders 2/3): its series (`DicomData::series_files`,
     so files without the tag are included). On any other node: the files below it (`multi_edit::file_keys_under`, in tag order expanded to

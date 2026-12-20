@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use dicom_ul::pdu::{PDataValue, PDataValueType};
 use dicom_ul::{ClientAssociation, ClientAssociationOptions, Pdu};
 
 use crate::dicom::{self, DicomData};
-use crate::receivers::Receiver;
+use crate::receivers::{Receiver, TlsMode};
 
 pub const IMPLICIT_VR_LE: &str = "1.2.840.10008.1.2";
 pub const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
@@ -43,10 +44,16 @@ pub enum SendEvent {
 /// C-ECHO; returns the round trip time.
 pub fn echo(receiver: &Receiver) -> Result<Duration> {
     let start = Instant::now();
-    let mut assoc = options(receiver)
-        .with_presentation_context(uids::VERIFICATION, vec![IMPLICIT_VR_LE])
-        .establish((receiver.host.as_str(), receiver.port()))
-        .map_err(readable)?;
+    let tls = tls_config(receiver)?;
+    let options = options(receiver).with_presentation_context(uids::VERIFICATION, vec![IMPLICIT_VR_LE]);
+    let address = (receiver.host.as_str(), receiver.port());
+    match tls {
+        None => echo_on(options.establish(address).map_err(readable)?, start),
+        Some(tls) => echo_on(with_tls(options, receiver, tls).establish_tls(address).map_err(readable)?, start),
+    }
+}
+
+fn echo_on<S: Read + Write + CloseSocket>(mut assoc: ClientAssociation<S>, start: Instant) -> Result<Duration> {
     let pc_id = assoc
         .presentation_contexts()
         .first()
@@ -82,6 +89,7 @@ enum ChunkEnd {
 
 struct Job<'a, P> {
     receiver: &'a Receiver,
+    tls: Option<Arc<rustls::ClientConfig>>,
     data: &'a DicomData,
     cancel: &'a AtomicBool,
     events: &'a Sender<SendEvent>,
@@ -101,8 +109,19 @@ pub fn send_files(
     events: &Sender<SendEvent>,
     prepare: impl Fn(&mut Dataset) -> Result<()>,
 ) {
+    let tls = match tls_config(receiver) {
+        Ok(tls) => tls,
+        Err(e) => {
+            let _ = events.send(SendEvent::Finished {
+                cancelled: false,
+                error: Some(format!("{e:#}")),
+            });
+            return;
+        }
+    };
     let mut job = Job {
         receiver,
+        tls,
         data,
         cancel,
         events,
@@ -166,10 +185,15 @@ impl<P: Fn(&mut Dataset) -> Result<()>> Job<'_, P> {
         for (sop_class, transfer_syntax) in &contexts {
             options = options.with_presentation_context(sop_class.to_string(), proposed_transfer_syntaxes(transfer_syntax));
         }
-        let assoc = options
-            .establish((self.receiver.host.as_str(), self.receiver.port()))
-            .map_err(|e| format!("{:#}", readable(e)))?;
-        Ok(self.store_all(assoc, &contexts, chunk))
+        let address = (self.receiver.host.as_str(), self.receiver.port());
+        let error = |e| format!("{:#}", readable(e));
+        match self.tls.clone() {
+            None => Ok(self.store_all(options.establish(address).map_err(error)?, &contexts, chunk)),
+            Some(tls) => {
+                let assoc = with_tls(options, self.receiver, tls).establish_tls(address).map_err(error)?;
+                Ok(self.store_all(assoc, &contexts, chunk))
+            }
+        }
     }
 
     fn store_all<S: Read + Write + CloseSocket>(
@@ -282,6 +306,22 @@ fn options(receiver: &Receiver) -> ClientAssociationOptions<'_> {
         Some(max_pdu) => options.max_pdu_length(max_pdu),
         None => options,
     }
+}
+
+/// Built at the start of each job or echo, so changed certificate files take effect without a restart.
+fn tls_config(receiver: &Receiver) -> Result<Option<Arc<rustls::ClientConfig>>> {
+    match receiver.tls {
+        TlsMode::Off => Ok(None),
+        TlsMode::Tls | TlsMode::Mtls => receiver.tls_client_config().map(Some).context("TLS"),
+    }
+}
+
+fn with_tls<'a>(
+    options: ClientAssociationOptions<'a>,
+    receiver: &Receiver,
+    tls: Arc<rustls::ClientConfig>,
+) -> ClientAssociationOptions<'a> {
+    options.tls_config(tls).server_name(receiver.server_name())
 }
 
 fn readable(e: dicom_ul::association::Error) -> anyhow::Error {
@@ -449,7 +489,8 @@ fn status_outcome(status: u16, comment: Option<&str>) -> FileOutcome {
 #[cfg(test)]
 pub(crate) mod test_scp {
     use std::collections::HashMap;
-    use std::net::{TcpListener, TcpStream};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -458,11 +499,12 @@ pub(crate) mod test_scp {
     use dicom_encoding::TransferSyntaxIndex;
     use dicom_object::InMemDicomObject;
     use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
+    use dicom_ul::association::CloseSocket;
     use dicom_ul::pdu::{PDataValue, PDataValueType};
     use dicom_ul::{Pdu, ServerAssociation, ServerAssociationOptions};
 
     use super::{IMPLICIT_VR_LE, encode_command, ui};
-    use crate::receivers::{Receiver, TlsMode};
+    use crate::receivers::Receiver;
 
     #[derive(Debug, Clone)]
     pub struct Stored {
@@ -479,6 +521,8 @@ pub(crate) mod test_scp {
         pub transfer_syntaxes: Vec<String>,
         /// Status replied per SOP Instance UID, else 0x0000.
         pub statuses: HashMap<String, u16>,
+        /// Serves TLS instead of plain TCP.
+        pub tls: Option<Arc<rustls::ServerConfig>>,
     }
 
     pub struct TestScp {
@@ -495,14 +539,8 @@ pub(crate) mod test_scp {
                 ae_title: "TEST-SCP".to_string(),
                 host: "127.0.0.1".to_string(),
                 port: u32::from(self.port),
-                calling_ae_title: None,
                 timeout_secs: Some(5),
-                max_pdu: None,
-                tls: TlsMode::Off,
-                ca: None,
-                cert: None,
-                key: None,
-                server_name: None,
+                ..Default::default()
             }
         }
 
@@ -532,11 +570,28 @@ pub(crate) mod test_scp {
             for transfer_syntax in &config.transfer_syntaxes {
                 options = options.with_transfer_syntax(transfer_syntax.clone());
             }
+            if let Some(tls) = &config.tls {
+                options = options.tls_config(tls.clone());
+            }
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                let Ok(assoc) = options.establish(stream) else { continue };
-                associations.fetch_add(1, Ordering::SeqCst);
-                if serve(assoc, &config.statuses, &stored) {
+                let released = match &config.tls {
+                    None => match options.establish(stream) {
+                        Ok(assoc) => {
+                            associations.fetch_add(1, Ordering::SeqCst);
+                            serve(assoc, &config.statuses, &stored)
+                        }
+                        Err(_) => continue,
+                    },
+                    Some(_) => match options.establish_tls(stream) {
+                        Ok(assoc) => {
+                            associations.fetch_add(1, Ordering::SeqCst);
+                            serve(assoc, &config.statuses, &stored)
+                        }
+                        Err(_) => continue,
+                    },
+                };
+                if released {
                     releases.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -558,7 +613,11 @@ pub(crate) mod test_scp {
     }
 
     /// Returns whether the association ended with a release.
-    fn serve(mut assoc: ServerAssociation<TcpStream>, statuses: &HashMap<String, u16>, stored: &Mutex<Vec<Stored>>) -> bool {
+    fn serve<S: Read + Write + CloseSocket>(
+        mut assoc: ServerAssociation<S>,
+        statuses: &HashMap<String, u16>,
+        stored: &Mutex<Vec<Stored>>,
+    ) -> bool {
         let mut command = Vec::new();
         let mut data = Vec::new();
         let mut pending_store: Option<(u8, InMemDicomObject)> = None;
@@ -606,8 +665,8 @@ pub(crate) mod test_scp {
         }
     }
 
-    fn respond(
-        assoc: &mut ServerAssociation<TcpStream>,
+    fn respond<S: Read + Write + CloseSocket>(
+        assoc: &mut ServerAssociation<S>,
         pc_id: u8,
         request: &InMemDicomObject,
         dataset: Vec<u8>,
@@ -655,6 +714,107 @@ pub(crate) mod test_scp {
                 data: encode_command(response).unwrap(),
             }],
         })
+    }
+}
+
+/// CA, server (SAN 127.0.0.1 + localhost) and client certificates generated once per test run into a temp dir, so no
+/// key material is checked in.
+#[cfg(test)]
+pub(crate) mod test_certs {
+    use std::fs;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock};
+
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    /// Contains `ca.pem`, `server.pem`/`server.key.pem`, `client.pem`/`client.key.pem` and an unrelated `other-ca.pem`.
+    pub fn dir() -> &'static Path {
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("dcmtagger-test-certs-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let ca = new_ca("dcmtagger test CA");
+            write(&dir, "ca", &ca.0);
+            write(&dir, "other-ca", &new_ca("unrelated test CA").0);
+            write(
+                &dir,
+                "server",
+                &new_leaf("dcmtagger test server", ExtendedKeyUsagePurpose::ServerAuth, &ca.1),
+            );
+            write(
+                &dir,
+                "client",
+                &new_leaf("dcmtagger test client", ExtendedKeyUsagePurpose::ClientAuth, &ca.1),
+            );
+            dir
+        })
+    }
+
+    pub fn path(name: &str) -> String {
+        dir().join(name).display().to_string()
+    }
+
+    fn write(dir: &Path, name: &str, (cert, key): &(String, String)) {
+        fs::write(dir.join(format!("{name}.pem")), cert).unwrap();
+        if !key.is_empty() {
+            fs::write(dir.join(format!("{name}.key.pem")), key).unwrap();
+        }
+    }
+
+    fn new_ca(name: &str) -> ((String, String), Issuer<'static, KeyPair>) {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        ((cert.pem(), String::new()), Issuer::new(params, key))
+    }
+
+    fn new_leaf(name: &str, usage: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> (String, String) {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.subject_alt_names = vec![
+            SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![usage];
+        params.use_authority_key_identifier_extension = true;
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    /// Server side of the test SCP; `client_auth` requires a client certificate signed by the test CA (mTLS).
+    pub fn server_config(client_auth: bool) -> Arc<rustls::ServerConfig> {
+        let dir = dir();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap();
+        let builder = if client_auth {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from_pem_file(dir.join("ca.pem")).unwrap()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let cert = CertificateDer::from_pem_file(dir.join("server.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.join("server.key.pem")).unwrap();
+        Arc::new(builder.with_single_cert(vec![cert], key).unwrap())
     }
 }
 
@@ -999,5 +1159,104 @@ mod tests {
         );
         assert_eq!(proposed_transfer_syntaxes("1.2.840.10008.1.2.4.50"), ["1.2.840.10008.1.2.4.50"]);
         assert_eq!(proposed_transfer_syntaxes("1.2.3"), ["1.2.3"]);
+    }
+
+    fn tls_scp(client_auth: bool) -> test_scp::TestScp {
+        test_scp::spawn(ScpConfig {
+            tls: Some(test_certs::server_config(client_auth)),
+            ..Default::default()
+        })
+    }
+
+    fn tls_receiver(scp: &test_scp::TestScp, tls: TlsMode) -> Receiver {
+        Receiver {
+            tls,
+            ca: Some(test_certs::path("ca.pem")),
+            cert: (tls == TlsMode::Mtls).then(|| test_certs::path("client.pem")),
+            key: (tls == TlsMode::Mtls).then(|| test_certs::path("client.key.pem")),
+            ..scp.receiver()
+        }
+    }
+
+    #[test]
+    fn tls_echo_and_store_succeed() {
+        let scp = tls_scp(false);
+        let receiver = tls_receiver(&scp, TlsMode::Tls);
+        assert_eq!(receiver.validate(), Ok(()));
+        echo(&receiver).unwrap();
+        let events = run(&receiver, &testdata(), &keys(), |_| Ok(()));
+        assert_eq!(finished(&events), (false, None));
+        assert!(results(&events).iter().all(|(_, outcome)| *outcome == FileOutcome::Ok), "{events:?}");
+        assert_eq!(scp.stored().len(), 2);
+        assert_eq!(scp.releases.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mtls_echo_and_store_succeed() {
+        let scp = tls_scp(true);
+        let receiver = tls_receiver(&scp, TlsMode::Mtls);
+        assert_eq!(receiver.validate(), Ok(()));
+        echo(&receiver).unwrap();
+        let events = run(&receiver, &testdata(), &keys(), |_| Ok(()));
+        assert_eq!(finished(&events), (false, None));
+        assert_eq!(scp.stored().len(), 2);
+    }
+
+    #[test]
+    fn mtls_server_rejects_a_client_without_certificate() {
+        let scp = tls_scp(true);
+        let receiver = tls_receiver(&scp, TlsMode::Tls);
+        assert!(echo(&receiver).is_err());
+        let events = run(&receiver, &testdata(), &keys(), |_| Ok(()));
+        assert!(finished(&events).1.is_some(), "{events:?}");
+        assert!(scp.stored().is_empty());
+    }
+
+    #[test]
+    fn unknown_ca_fails_the_handshake() {
+        let scp = tls_scp(false);
+        let receiver = Receiver {
+            ca: Some(test_certs::path("other-ca.pem")),
+            ..tls_receiver(&scp, TlsMode::Tls)
+        };
+        let error = format!("{:#}", echo(&receiver).unwrap_err());
+        assert!(error.contains("UnknownIssuer"), "{error}");
+        assert_eq!(scp.associations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn server_name_mismatch_fails_the_handshake() {
+        let scp = tls_scp(false);
+        let receiver = Receiver {
+            server_name: Some("pacs.example.org".to_string()),
+            ..tls_receiver(&scp, TlsMode::Tls)
+        };
+        let error = format!("{:#}", echo(&receiver).unwrap_err());
+        assert!(error.contains("certificate not valid for name \"pacs.example.org\""), "{error}");
+        let receiver = Receiver {
+            server_name: Some("localhost".to_string()),
+            ..receiver
+        };
+        echo(&receiver).unwrap();
+    }
+
+    #[test]
+    fn unreadable_tls_files_end_the_job_before_connecting() {
+        let scp = tls_scp(false);
+        let receiver = Receiver {
+            ca: Some(test_certs::path("missing.pem")),
+            ..tls_receiver(&scp, TlsMode::Tls)
+        };
+        let events = run(&receiver, &testdata(), &keys(), |_| Ok(()));
+        let error = finished(&events).1.unwrap();
+        assert!(error.starts_with("TLS: CA file "), "{error}");
+        assert!(results(&events).is_empty());
+        let receiver = Receiver {
+            key: Some(test_certs::path("client.pem")),
+            ..tls_receiver(&scp, TlsMode::Mtls)
+        };
+        let error = format!("{:#}", echo(&receiver).unwrap_err());
+        assert!(error.contains("no usable unencrypted private key"), "{error}");
+        assert_eq!(scp.associations.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

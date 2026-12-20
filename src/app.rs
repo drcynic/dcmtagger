@@ -788,7 +788,7 @@ impl<'a> App<'a> {
                 tag_add::State::Editing => {}
             },
             Mode::Send(ref mut popup) => {
-                let action = popup.handle_key_event(key_event, self.send.job.as_ref());
+                let action = popup.handle_key_event(key_event, &mut self.send);
                 self.apply_send_action(action);
             }
             Mode::MultiEdit(ref mut multi_edit) => match multi_edit.handle_key_event(key_event, &self.dicom_data) {
@@ -818,7 +818,8 @@ impl<'a> App<'a> {
             Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
             Mode::AddElement(ref mut popup) => popup.handle_paste(text),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.handle_paste(text, &self.dicom_data),
-            Mode::Browse | Mode::Help(_) | Mode::Image | Mode::Send(_) => {}
+            Mode::Send(ref mut popup) => popup.handle_paste(text),
+            Mode::Browse | Mode::Help(_) | Mode::Image => {}
         }
     }
 
@@ -2344,6 +2345,10 @@ impl<'a> App<'a> {
                 self.send.cancel();
                 None
             }
+            SendAction::Status(level, text) => {
+                self.set_status(level, text);
+                None
+            }
             SendAction::Echo(receiver) => {
                 self.info(format!("{}: echo…", receiver.name));
                 self.send.start_echo(receiver)
@@ -3745,7 +3750,9 @@ mod tests {
         let file = dataset
             .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
             .unwrap();
-        let dir = std::env::temp_dir().join(format!("dcmtagger-nested-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dcmtagger-nested-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nested.dcm");
         file.write_to_file(&path).unwrap();

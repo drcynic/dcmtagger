@@ -265,6 +265,9 @@ Send:
   Tab/shift+Tab        - Next/previous scope: selected file, selected node, modified files, all files
   Enter                - Send the scope to the selected receiver
   t                    - Test the selected receiver (C-ECHO)
+  a                    - Add a receiver (form: Tab/shift+Tab field, ←/→ TLS mode, Enter save, Esc cancel)
+  e                    - Edit the selected receiver
+  d d                  - Delete the selected receiver (press d twice)
   r                    - Show the results of the last send
   x                    - Cancel the running send (progress view)
   Esc/q                - Close (a running send continues, s shows its progress)
@@ -413,7 +416,7 @@ mod tests {
     #[test]
     fn narrow_popup_loses_no_text() {
         let mut overlay = HelpOverlay::new();
-        let buf = render(&mut overlay, 50, 400);
+        let buf = render(&mut overlay, 50, 800);
         assert!(overlay.num_rows > HELP_TEXT.len());
         assert!(overlay.visible_height >= overlay.num_rows);
 
@@ -449,7 +452,7 @@ mod tests {
     fn narrow_popup_scrolls_to_last_row_without_over_scrolling() {
         let (width, height) = (50, 30);
         let mut full = HelpOverlay::new();
-        let expected = popup_content_lines(&render(&mut full, width, 400));
+        let expected = popup_content_lines(&render(&mut full, width, 800));
         let expected = &expected[..full.num_rows];
 
         let mut overlay = HelpOverlay::new();

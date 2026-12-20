@@ -15,6 +15,7 @@ use ratatui::{
 
 use crate::dicom::DicomData;
 use crate::dimse::{self, FileOutcome, SendEvent};
+use crate::receiver_form::{FormResult, ReceiverForm};
 use crate::receivers::{self, ConfigPaths, Receiver, ReceiverConfig, State};
 use crate::status::StatusLevel;
 use crate::theme;
@@ -253,6 +254,8 @@ pub struct SendState {
     pub paths: Option<ConfigPaths>,
     pub job: Option<SendJob>,
     echo: Option<EchoJob>,
+    /// Receivers changed in the popup that differ from the config file because saving failed.
+    session_receivers: Option<Vec<Receiver>>,
 }
 
 impl SendState {
@@ -273,10 +276,13 @@ impl SendState {
 
     /// Popup with the receivers of the config file, the last used one preselected.
     pub fn popup(&self, scopes: Vec<Scope>) -> SendPopup {
-        let (config, last_receiver) = match &self.paths {
+        let (mut config, last_receiver) = match &self.paths {
             Some(paths) => (receivers::load(&paths.config), receivers::load_state(&paths.state).last_receiver),
             None => (ReceiverConfig::default(), None),
         };
+        if let Some(receivers) = &self.session_receivers {
+            config.receivers = receivers.clone();
+        }
         let mut popup = SendPopup::new(config, self.paths.as_ref(), last_receiver.as_deref(), scopes);
         if self.is_sending() {
             popup.view = View::Progress;
@@ -298,11 +304,52 @@ impl SendState {
     }
 
     fn remember(&self, receiver: &Receiver) -> Option<String> {
+        self.remember_name(&receiver.name)
+    }
+
+    fn remember_name(&self, name: &str) -> Option<String> {
         let paths = self.paths.as_ref()?;
         let state = State {
-            last_receiver: Some(receiver.name.clone()),
+            last_receiver: Some(name.to_string()),
         };
         receivers::save_state(&paths.state, &state).err().map(|e| format!("{e:#}"))
+    }
+
+    /// Writes one receiver change to the config file; on failure the popup's list is kept for the session.
+    fn save_receiver(&mut self, original: Option<&str>, receiver: Option<&Receiver>, receivers: &[Receiver]) -> (StatusLevel, String) {
+        let result = match &self.paths {
+            Some(paths) => receivers::save_receiver(&paths.config, original, receiver),
+            None => Err(anyhow::anyhow!("no config location (set DCMTAGGER_CONFIG or HOME)")),
+        };
+        if result.is_err() || self.session_receivers.is_some() {
+            self.session_receivers = Some(receivers.to_vec());
+        }
+        let (verb, name) = match (original, receiver) {
+            (None, Some(receiver)) => ("Added", receiver.name.as_str()),
+            (Some(_), Some(receiver)) => ("Saved", receiver.name.as_str()),
+            (Some(original), None) => ("Deleted", original),
+            (None, None) => return (StatusLevel::Debug, String::new()),
+        };
+        match result {
+            Ok(()) => {
+                if let (Some(original), Some(receiver), Some(paths)) = (original, receiver, &self.paths)
+                    && original != receiver.name
+                    && receivers::load_state(&paths.state).last_receiver.as_deref() == Some(original)
+                {
+                    let _ = self.remember_name(&receiver.name);
+                }
+                let path = self
+                    .paths
+                    .as_ref()
+                    .map(|paths| paths.config.display().to_string())
+                    .unwrap_or_default();
+                (StatusLevel::Info, format!("{verb} receiver '{name}' in {path}"))
+            }
+            Err(e) => (
+                StatusLevel::Error,
+                format!("Cannot save receiver '{name}': {e:#} (kept for this session)"),
+            ),
+        }
     }
 
     pub fn cancel(&self) {
@@ -325,6 +372,7 @@ pub enum SendAction {
     Send(Receiver, Vec<String>),
     Echo(Receiver),
     Cancel,
+    Status(StatusLevel, String),
 }
 
 #[derive(Debug)]
@@ -332,11 +380,15 @@ pub struct SendPopup {
     receivers: Vec<Receiver>,
     errors: Vec<String>,
     config_path: Option<String>,
+    /// File-wide defaults for new receivers.
+    template: Receiver,
     selected: usize,
     scopes: Vec<Scope>,
     scope: usize,
     view: View,
     scroll: usize,
+    form: Option<Box<ReceiverForm>>,
+    delete_pending: bool,
 }
 
 impl SendPopup {
@@ -347,6 +399,7 @@ impl SendPopup {
             .unwrap_or(0);
         let scope = scopes.iter().position(|scope| scope.kind == ScopeKind::SelectedNode).unwrap_or(0);
         Self {
+            template: config.adopt(Receiver::default()),
             receivers: config.receivers,
             errors: config.errors,
             config_path: paths.map(|paths| paths.config.display().to_string()),
@@ -355,6 +408,66 @@ impl SendPopup {
             scope,
             view: View::Pick,
             scroll: 0,
+            form: None,
+            delete_pending: false,
+        }
+    }
+
+    fn open_form(&mut self, edit: bool) {
+        let original = if edit { self.selected_receiver() } else { None };
+        if edit && original.is_none() {
+            return;
+        }
+        let taken = self.receivers.iter().map(|receiver| receiver.name.clone()).collect();
+        self.form = Some(Box::new(ReceiverForm::new(original, self.template.clone(), taken)));
+    }
+
+    fn handle_form_key(&mut self, key: KeyEvent, state: &mut SendState) -> SendAction {
+        let Some(form) = &mut self.form else {
+            return SendAction::None;
+        };
+        match form.handle_key_event(key) {
+            FormResult::Editing => SendAction::None,
+            FormResult::Cancel => {
+                self.form = None;
+                SendAction::None
+            }
+            FormResult::Save(original, receiver) => {
+                self.form = None;
+                match original.as_deref().and_then(|name| self.position(name)) {
+                    Some(index) => {
+                        self.receivers[index] = (*receiver).clone();
+                        self.selected = index;
+                    }
+                    None => {
+                        self.receivers.push((*receiver).clone());
+                        self.selected = self.receivers.len() - 1;
+                    }
+                }
+                let (level, text) = state.save_receiver(original.as_deref(), Some(&receiver), &self.receivers);
+                SendAction::Status(level, text)
+            }
+        }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.receivers.iter().position(|receiver| receiver.name == name)
+    }
+
+    fn delete_selected(&mut self, state: &mut SendState) -> SendAction {
+        if self.selected >= self.receivers.len() {
+            return SendAction::None;
+        }
+        let removed = self.receivers.remove(self.selected);
+        self.selected = self.selected.min(self.receivers.len().saturating_sub(1));
+        let (level, text) = state.save_receiver(Some(&removed.name), None, &self.receivers);
+        SendAction::Status(level, text)
+    }
+
+    /// Inserts pasted text into the receiver form, if it is open.
+    pub fn handle_paste(&mut self, text: &str) {
+        if let Some(form) = &mut self.form {
+            form.handle_paste(text);
         }
     }
 
@@ -367,9 +480,31 @@ impl SendPopup {
         self.receivers.get(self.selected)
     }
 
-    pub fn handle_key_event(&mut self, key: KeyEvent, job: Option<&SendJob>) -> SendAction {
+    pub fn handle_key_event(&mut self, key: KeyEvent, state: &mut SendState) -> SendAction {
+        if self.form.is_some() {
+            return self.handle_form_key(key, state);
+        }
+        if std::mem::take(&mut self.delete_pending) {
+            return match key.code {
+                KeyCode::Char('d') => self.delete_selected(state),
+                _ => SendAction::None,
+            };
+        }
+        let job = state.job.as_ref();
         match self.view {
             View::Pick => match key.code {
+                KeyCode::Char('a') => {
+                    self.open_form(false);
+                    SendAction::None
+                }
+                KeyCode::Char('e') => {
+                    self.open_form(true);
+                    SendAction::None
+                }
+                KeyCode::Char('d') => {
+                    self.delete_pending = self.selected_receiver().is_some();
+                    SendAction::None
+                }
                 KeyCode::Esc | KeyCode::Char('q') => SendAction::Close,
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.selected = (self.selected + 1).min(self.receivers.len().saturating_sub(1));
@@ -417,12 +552,17 @@ impl SendPopup {
     }
 
     pub fn hints(&self, job: Option<&SendJob>) -> &'static [(&'static str, &'static str)] {
+        if let Some(form) = &self.form {
+            return form.hints();
+        }
         match self.view {
+            View::Pick if self.delete_pending => &[("d", "delete"), ("esc", "keep")],
             View::Pick if job.is_some() => &[
                 ("enter", "send"),
                 ("j/k", "receiver"),
                 ("tab", "scope"),
                 ("t", "echo"),
+                ("a/e/d", "add/edit/delete"),
                 ("r", "results"),
                 ("esc", "close"),
             ],
@@ -431,6 +571,7 @@ impl SendPopup {
                 ("j/k", "receiver"),
                 ("tab", "scope"),
                 ("t", "echo"),
+                ("a/e/d", "add/edit/delete"),
                 ("esc", "close"),
             ],
             View::Progress if job.is_some_and(SendJob::is_running) => &[("x", "cancel"), ("j/k", "scroll"), ("esc", "close")],
@@ -439,6 +580,10 @@ impl SendPopup {
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, state: &SendState) {
+        if let Some(form) = &self.form {
+            form.render(area, buf);
+            return;
+        }
         let job = state.job.as_ref();
         let (title, lines) = match (self.view, job) {
             (View::Progress, Some(job)) => (format!("Send to {}", job.receiver), self.progress_lines(job)),
@@ -502,7 +647,7 @@ impl SendPopup {
         let mut lines = vec![Line::from(Span::styled("Receivers", theme::muted()))];
         if self.receivers.is_empty() {
             let text = match &self.config_path {
-                Some(path) => format!("  No receivers configured (edit {path})"),
+                Some(path) => format!("  No receivers configured, press a to add (or edit {path})"),
                 None => "  No receivers configured (no config location: set DCMTAGGER_CONFIG or HOME)".to_string(),
             };
             lines.push(Line::from(Span::styled(text, Style::default().fg(theme::FG))));
@@ -521,11 +666,24 @@ impl SendPopup {
             } else {
                 Style::default().fg(theme::FG)
             };
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(marker, theme::accent()),
                 Span::styled(format!("{:name_width$}  ", receiver.name), name_style),
                 Span::styled(format!("{}@{}:{}", receiver.ae_title, receiver.host, receiver.port), theme::muted()),
-            ]));
+            ];
+            if let Some(badge) = receiver.tls.badge() {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(format!("[{badge}]"), Style::default().fg(theme::VALUE)));
+            }
+            lines.push(Line::from(spans));
+        }
+        if self.delete_pending
+            && let Some(receiver) = self.selected_receiver()
+        {
+            lines.push(Line::from(Span::styled(
+                format!("Press d again to delete '{}' from the config file", receiver.name),
+                Style::default().fg(theme::ORANGE),
+            )));
         }
         lines.push(Line::default());
         match self.scopes.get(self.scope) {
@@ -615,14 +773,7 @@ pub(crate) mod tests {
             ae_title: name.to_uppercase(),
             host: "127.0.0.1".to_string(),
             port: 104,
-            calling_ae_title: None,
-            timeout_secs: None,
-            max_pdu: None,
-            tls: TlsMode::Off,
-            ca: None,
-            cert: None,
-            key: None,
-            server_name: None,
+            ..Default::default()
         }
     }
 
@@ -633,14 +784,18 @@ pub(crate) mod tests {
         (SendJob::new(receiver, total, cancel.clone(), rx), tx, cancel)
     }
 
-    fn press(popup: &mut SendPopup, code: KeyCode, job: Option<&SendJob>) -> SendAction {
-        popup.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), job)
+    fn press_with(popup: &mut SendPopup, code: KeyCode, state: &mut SendState) -> SendAction {
+        popup.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state)
+    }
+
+    fn press(popup: &mut SendPopup, code: KeyCode) -> SendAction {
+        press_with(popup, code, &mut SendState::default())
     }
 
     fn config(names: &[&str]) -> ReceiverConfig {
         ReceiverConfig {
             receivers: names.iter().map(|name| receiver(name)).collect(),
-            errors: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -701,7 +856,7 @@ pub(crate) mod tests {
         let scopes = scopes(Some("a"), set(&["a", "b"]), &BTreeSet::new(), ["a", "b", "c"].into_iter());
         let mut popup = SendPopup::new(config(&["one", "two", "three"]), None, Some("two"), scopes);
         assert_eq!(
-            press(&mut popup, KeyCode::Enter, None),
+            press(&mut popup, KeyCode::Enter),
             SendAction::Send(receiver("two"), keys(&["a", "b"]))
         );
     }
@@ -710,32 +865,26 @@ pub(crate) mod tests {
     fn first_receiver_and_scope_without_state_or_node_scope() {
         let scopes = scopes(Some("a"), set(&["a"]), &BTreeSet::new(), ["a", "b"].into_iter());
         let mut popup = SendPopup::new(config(&["one", "two"]), None, Some("gone"), scopes);
-        assert_eq!(
-            press(&mut popup, KeyCode::Enter, None),
-            SendAction::Send(receiver("one"), keys(&["a"]))
-        );
+        assert_eq!(press(&mut popup, KeyCode::Enter), SendAction::Send(receiver("one"), keys(&["a"])));
     }
 
     #[test]
     fn keys_select_receiver_and_cycle_scopes() {
         let scopes = scopes(Some("a"), set(&["a", "b"]), &set(&["b"]), ["a", "b", "c"].into_iter());
         let mut popup = SendPopup::new(config(&["one", "two"]), None, None, scopes);
-        press(&mut popup, KeyCode::Char('j'), None);
-        press(&mut popup, KeyCode::Char('j'), None);
-        press(&mut popup, KeyCode::Tab, None);
-        press(&mut popup, KeyCode::Tab, None);
+        press(&mut popup, KeyCode::Char('j'));
+        press(&mut popup, KeyCode::Char('j'));
+        press(&mut popup, KeyCode::Tab);
+        press(&mut popup, KeyCode::Tab);
         assert_eq!(
-            press(&mut popup, KeyCode::Enter, None),
+            press(&mut popup, KeyCode::Enter),
             SendAction::Send(receiver("two"), keys(&["a", "b", "c"]))
         );
-        press(&mut popup, KeyCode::BackTab, None);
-        press(&mut popup, KeyCode::Char('k'), None);
-        assert_eq!(
-            press(&mut popup, KeyCode::Enter, None),
-            SendAction::Send(receiver("one"), keys(&["b"]))
-        );
-        assert_eq!(press(&mut popup, KeyCode::Char('t'), None), SendAction::Echo(receiver("one")));
-        assert_eq!(press(&mut popup, KeyCode::Esc, None), SendAction::Close);
+        press(&mut popup, KeyCode::BackTab);
+        press(&mut popup, KeyCode::Char('k'));
+        assert_eq!(press(&mut popup, KeyCode::Enter), SendAction::Send(receiver("one"), keys(&["b"])));
+        assert_eq!(press(&mut popup, KeyCode::Char('t')), SendAction::Echo(receiver("one")));
+        assert_eq!(press(&mut popup, KeyCode::Esc), SendAction::Close);
     }
 
     #[test]
@@ -746,8 +895,8 @@ pub(crate) mod tests {
             None,
             scopes(Some("a"), set(&[]), &BTreeSet::new(), ["a"].into_iter()),
         );
-        assert_eq!(press(&mut popup, KeyCode::Enter, None), SendAction::None);
-        assert_eq!(press(&mut popup, KeyCode::Char('t'), None), SendAction::None);
+        assert_eq!(press(&mut popup, KeyCode::Enter), SendAction::None);
+        assert_eq!(press(&mut popup, KeyCode::Char('t')), SendAction::None);
     }
 
     #[test]
@@ -825,21 +974,20 @@ pub(crate) mod tests {
 
     #[test]
     fn progress_view_cancels_only_while_running() {
-        let (mut job, tx, cancel) = fake_job("PACS", 2);
+        let (job, tx, cancel) = fake_job("PACS", 2);
         let mut popup = SendPopup::new(config(&["PACS"]), None, None, Vec::new());
         popup.show_progress();
-        assert_eq!(press(&mut popup, KeyCode::Char('x'), Some(&job)), SendAction::Cancel);
         let mut state = SendState {
             job: Some(job),
             ..Default::default()
         };
+        assert_eq!(press_with(&mut popup, KeyCode::Char('x'), &mut state), SendAction::Cancel);
         state.cancel();
         assert!(cancel.load(Ordering::Relaxed));
         tx.send(finished()).unwrap();
         state.poll();
-        job = state.job.take().unwrap();
-        assert_eq!(press(&mut popup, KeyCode::Char('x'), Some(&job)), SendAction::None);
-        assert_eq!(press(&mut popup, KeyCode::Esc, Some(&job)), SendAction::Close);
+        assert_eq!(press_with(&mut popup, KeyCode::Char('x'), &mut state), SendAction::None);
+        assert_eq!(press_with(&mut popup, KeyCode::Esc, &mut state), SendAction::Close);
     }
 
     fn render_text(popup: &mut SendPopup, state: &SendState) -> String {
@@ -855,7 +1003,9 @@ pub(crate) mod tests {
     #[test]
     fn pick_view_shows_receivers_scope_note_and_errors() {
         let mut config = config(&["Orthanc", "PACS"]);
-        config.errors.push("config.toml: receiver 'TLS': TLS not supported yet".to_string());
+        config
+            .errors
+            .push("config.toml: receiver 'TLS': ca is required for tls = \"tls\"".to_string());
         let scopes = scopes(None, set(&["a", "b"]), &set(&["b"]), ["a", "b"].into_iter());
         let mut popup = SendPopup::new(config, None, Some("PACS"), scopes);
         let text = render_text(&mut popup, &SendState::default());
@@ -866,7 +1016,7 @@ pub(crate) mod tests {
             text.contains("1 of 2 file(s) have unsaved edits, the edited version is sent"),
             "{text}"
         );
-        assert!(text.contains("TLS not supported yet"), "{text}");
+        assert!(text.contains("ca is required"), "{text}");
     }
 
     #[test]
@@ -874,7 +1024,7 @@ pub(crate) mod tests {
         let paths = ConfigPaths::for_config("cfg/config.toml".into());
         let mut popup = SendPopup::new(ReceiverConfig::default(), Some(&paths), None, Vec::new());
         let text = render_text(&mut popup, &SendState::default());
-        assert!(text.contains("No receivers configured (edit cfg/config.toml)"), "{text}");
+        assert!(text.contains("No receivers configured, press a to add (or edit cfg/"), "{text}");
     }
 
     #[test]
@@ -909,5 +1059,112 @@ pub(crate) mod tests {
         assert!(text.contains("ok 1 · warnings 0 · failed 1"), "{text}");
         assert!(text.contains("failed  b  0xA700 out of resources"), "{text}");
         assert!(text.contains("x cancel"), "{text}");
+    }
+
+    fn type_text(popup: &mut SendPopup, text: &str, state: &mut SendState) {
+        for c in text.chars() {
+            let code = if c == '\t' { KeyCode::Tab } else { KeyCode::Char(c) };
+            press_with(popup, code, state);
+        }
+    }
+
+    fn temp_state(name: &str) -> (SendState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dcmtagger-popup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = SendState {
+            paths: Some(ConfigPaths::for_config(dir.join("config.toml"))),
+            ..Default::default()
+        };
+        (state, dir)
+    }
+
+    fn names(popup: &SendPopup) -> Vec<&str> {
+        popup.receivers.iter().map(|receiver| receiver.name.as_str()).collect()
+    }
+
+    #[test]
+    fn receivers_are_added_edited_and_deleted_in_the_config_file() {
+        let (mut state, dir) = temp_state("manage");
+        let config_path = dir.join("config.toml");
+        let mut popup = state.popup(Vec::new());
+        press_with(&mut popup, KeyCode::Char('a'), &mut state);
+        assert_eq!(popup.hints(None)[0], ("enter", "save"));
+        type_text(&mut popup, "Orthanc\tORTHANC\t127.0.0.1\t4242", &mut state);
+        let action = press_with(&mut popup, KeyCode::Enter, &mut state);
+        let message = format!("Added receiver 'Orthanc' in {}", config_path.display());
+        assert_eq!(action, SendAction::Status(StatusLevel::Info, message));
+        assert!(popup.form.is_none());
+        assert_eq!(receivers::load(&config_path).receivers.len(), 1);
+
+        press_with(&mut popup, KeyCode::Char('a'), &mut state);
+        type_text(&mut popup, "Archive\tARCHIVE\tarchive\t104", &mut state);
+        press_with(&mut popup, KeyCode::Enter, &mut state);
+        assert_eq!((names(&popup), popup.selected), (vec!["Orthanc", "Archive"], 1));
+
+        state.remember_name("Archive");
+        press_with(&mut popup, KeyCode::Char('e'), &mut state);
+        type_text(&mut popup, " 2", &mut state);
+        let action = press_with(&mut popup, KeyCode::Enter, &mut state);
+        assert!(matches!(action, SendAction::Status(StatusLevel::Info, ref text) if text.starts_with("Saved receiver 'Archive 2'")));
+        assert_eq!(
+            receivers::load_state(&state.paths.as_ref().unwrap().state).last_receiver.as_deref(),
+            Some("Archive 2")
+        );
+
+        press_with(&mut popup, KeyCode::Char('k'), &mut state);
+        press_with(&mut popup, KeyCode::Char('d'), &mut state);
+        assert!(render_text(&mut popup, &state).contains("Press d again to delete 'Orthanc'"));
+        assert_eq!(press_with(&mut popup, KeyCode::Esc, &mut state), SendAction::None);
+        assert_eq!(names(&popup), ["Orthanc", "Archive 2"]);
+        press_with(&mut popup, KeyCode::Char('j'), &mut state);
+        press_with(&mut popup, KeyCode::Char('d'), &mut state);
+        let action = press_with(&mut popup, KeyCode::Char('d'), &mut state);
+        assert!(matches!(action, SendAction::Status(StatusLevel::Info, ref text) if text.starts_with("Deleted receiver 'Archive 2'")));
+        assert_eq!(names(&popup), ["Orthanc"]);
+        let reloaded = state.popup(Vec::new());
+        assert_eq!(names(&reloaded), ["Orthanc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_saves_keep_the_receivers_for_the_session() {
+        let mut state = SendState::default();
+        let mut popup = SendPopup::new(config(&["one"]), None, None, Vec::new());
+        press_with(&mut popup, KeyCode::Char('a'), &mut state);
+        popup.handle_paste("two");
+        type_text(&mut popup, "\tTWO\th\t104", &mut state);
+        let action = press_with(&mut popup, KeyCode::Enter, &mut state);
+        assert!(
+            matches!(action, SendAction::Status(StatusLevel::Error, ref text) if text.starts_with("Cannot save receiver 'two': no config location")),
+            "{action:?}"
+        );
+        assert_eq!(names(&state.popup(Vec::new())), ["one", "two"]);
+    }
+
+    #[test]
+    fn form_cancel_and_edit_without_receivers() {
+        let mut state = SendState::default();
+        let mut popup = SendPopup::new(ReceiverConfig::default(), None, None, Vec::new());
+        press_with(&mut popup, KeyCode::Char('e'), &mut state);
+        press_with(&mut popup, KeyCode::Char('d'), &mut state);
+        assert!(popup.form.is_none() && !popup.delete_pending);
+        press_with(&mut popup, KeyCode::Char('a'), &mut state);
+        assert!(render_text(&mut popup, &state).contains("Add receiver"));
+        assert_eq!(press_with(&mut popup, KeyCode::Esc, &mut state), SendAction::None);
+        assert!(popup.form.is_none());
+        assert_eq!(press_with(&mut popup, KeyCode::Esc, &mut state), SendAction::Close);
+    }
+
+    #[test]
+    fn tls_receivers_get_a_badge() {
+        let mut config = config(&["Plain", "Secure", "Mutual"]);
+        config.receivers[1].tls = TlsMode::Tls;
+        config.receivers[2].tls = TlsMode::Mtls;
+        let mut popup = SendPopup::new(config, None, None, Vec::new());
+        let text = render_text(&mut popup, &SendState::default());
+        assert!(text.contains("PLAIN@127.0.0.1:104 "), "{text}");
+        assert!(!text.contains("PLAIN@127.0.0.1:104 ["), "{text}");
+        assert!(text.contains("SECURE@127.0.0.1:104 [TLS]"), "{text}");
+        assert!(text.contains("MUTUAL@127.0.0.1:104 [mTLS]"), "{text}");
     }
 }

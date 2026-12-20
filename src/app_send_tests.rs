@@ -211,3 +211,24 @@ fn enter_sends_to_the_configured_receiver_and_remembers_it() {
     assert_eq!(receivers::load_state(&paths.state).last_receiver.as_deref(), Some("Test"));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn receivers_are_added_from_the_send_popup_with_paste() {
+    let dir = temp_dir("add-receiver");
+    let paths = receivers::ConfigPaths::for_config(dir.join("config.toml"));
+    let mut app = app().with_config_paths(Some(paths.clone()));
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('a'));
+    for field in ["Orthanc", "ORTHANC", "127.0.0.1", "4242"] {
+        app.handle_paste(field);
+        press(&mut app, KeyCode::Tab);
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.mode, Mode::Send(_)));
+    assert_eq!(
+        app.status.visible(false).unwrap().text,
+        format!("Added receiver 'Orthanc' in {}", paths.config.display())
+    );
+    assert_eq!(receivers::load(&paths.config).receivers[0].port, 4242);
+    fs::remove_dir_all(&dir).unwrap();
+}
