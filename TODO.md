@@ -1,0 +1,32 @@
+# TODO
+
+Open tasks for dcmtagger. Check off items when done; add new ones at the end of the matching section.
+
+## Open
+
+- [ ] No crash/panic on invalid files in the data folder (e.g. `.DS_Store`); skip them and report instead
+- [ ] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`)
+- [ ] Additional sort order by study/series, not only file-based
+- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
+  - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
+- [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
+  - [ ] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
+  - [ ] Sequences (`SQ`), currently blocked
+  - [ ] Multi-valued elements (VM > 1, backslash-separated)
+  - [ ] Validation for `IS` (currently plain single-line text)
+  - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
+  - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
+  - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
+- [ ] Improved image preview with zoom, pan and window/level support
+  - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
+  - [ ] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`)
+- [ ] Multi-frame support in image preview
+  - [ ] No `unwrap()` panics in the image render path (`COLUMNS`/`ROWS`/`uint16_slice()`) on 8-bit, compressed or
+        multi-frame data, or with `--skip-pixel-data`
+- [ ] `save_modified_files` must not clear `modified_files` if writing failed
+- [ ] `get_value_string`: `&value_str[..77]` can panic on a non-char boundary with multibyte UTF-8
+- [ ] `tree_sorted_by_tag`: remove `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES`
+- [ ] Keep help text (`help.rs`) and `README.md` in sync; key `I` is missing in both
+- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
+
+## Done

@@ -8,6 +8,10 @@ Author: Daniel Szymanski. Status: proof of concept, active development on `main`
 - All files (code, comments, docs, commit messages, skills) are written in **English**.
 - Chat with the user may be in German.
 
+## Commits
+
+- No `Co-Authored-By: Claude …` or any other AI attribution line in commit messages or PR descriptions.
+
 ## Quality Rules (mandatory)
 
 Before finishing any task, apply these skills (in `.agents/skills/`):
@@ -78,18 +82,9 @@ src/
 
 `I` toggles `show_image`. During rendering, the selected dataset's pixel data is read as `u16`, crudely reduced to 8 bit (`v / 16`), passed as RGB to `KittyImage` and uploaded. Placed right of the tree; aspect ratio uses an assumed cell ratio of 0.5.
 
-## Known Issues / Observations
+## Open Tasks / Known Issues
 
-From code analysis (not all verified):
-
-- `app.rs` image render path: `unwrap()` on `COLUMNS`/`ROWS`/`uint16_slice()` – panics on 8-bit, compressed or multi-frame data, or with `--skip-pixel-data`.
-- `shown_image_id` is never set → with `show_image` active the image is re-uploaded every frame; the message in `toggle_images` therefore always shows `false`.
-- `save_modified_files` clears `modified_files` even if writing failed.
-- `get_value_string`: `&value_str[..77]` can panic on a non-char boundary with multibyte UTF-8.
-- `tree_sorted_by_tag`: `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES`.
-- Editing only in filename sort order; `MacroCmd` (batch edit across a series) is prepared but unused (`_new`, `#[allow(dead_code)]`).
-- Help text in `help.rs` and `README.md` must be kept in sync manually (key `I` is missing in both).
-- `visible_nodes()` traverses the whole visible tree on every render (`!todo` in code regarding >150k nodes).
+Tracked in `TODO.md`. Check off items there when a task is done and add newly found issues there.
 
 ## Conventions
 
