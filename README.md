@@ -63,6 +63,7 @@ dcmtagger [OPTIONS] <INPUT_PATH>
   N                    - Search for previous occurrence if search text present
 
   Tab                  - Enter image mode (when an image is shown)
+  ,/.                  - Previous/next frame of a multi-frame image
 ```
 
 ### Search
@@ -84,8 +85,8 @@ dcmtagger [OPTIONS] <INPUT_PATH>
 
 ### Image
 
-Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom and window are shown in the panel title.
-A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series.
+Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom, window and (for multi-frame images) the frame are shown in the panel title.
+A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series and for all frames of a file.
 
 ```
   h/←/l/→              - Pan left/right (when zoomed in)
@@ -95,6 +96,8 @@ A window changed with `H`/`J`/`K`/`L` is kept for further files of the same seri
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
+  ,/.                  - Previous/next frame of a multi-frame image
+  Home/End             - First/last frame
   Tab/Esc              - Leave image mode
 ```
 

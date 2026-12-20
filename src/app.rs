@@ -70,10 +70,16 @@ enum SearchDirection {
     Backward,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ImageKey {
+    file: String,
+    frame: u32,
+}
+
 #[derive(Debug, PartialEq)]
 enum ImageAction {
     Keep,
-    Load(String),
+    Load(ImageKey),
     Clear,
 }
 
@@ -91,12 +97,12 @@ fn format_window_value(value: f64) -> String {
     }
 }
 
-fn image_action(show_image: bool, shown_file: Option<&str>, selected_file: Option<&str>) -> ImageAction {
-    match selected_file.filter(|_| show_image) {
-        None if shown_file.is_some() => ImageAction::Clear,
+fn image_action(show_image: bool, shown: Option<&ImageKey>, wanted: Option<ImageKey>) -> ImageAction {
+    match wanted.filter(|_| show_image) {
+        None if shown.is_some() => ImageAction::Clear,
         None => ImageAction::Keep,
-        Some(selected) if shown_file == Some(selected) => ImageAction::Keep,
-        Some(selected) => ImageAction::Load(selected.to_string()),
+        Some(wanted) if shown == Some(&wanted) => ImageAction::Keep,
+        Some(wanted) => ImageAction::Load(wanted),
     }
 }
 
@@ -118,10 +124,13 @@ pub struct App<'a> {
     quit_confirmation_pending: bool,
     show_debug_info: bool,
     show_image: bool,
-    /// File whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
-    shown_image_file: Option<String>,
+    /// File and frame whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
+    shown_image: Option<ImageKey>,
+    shown_image_frames: u32,
+    /// Frame chosen with the frame keys; dropped when another file is selected, so a new file starts at frame 0.
+    current_frame: Option<ImageKey>,
     image: KittyImage,
-    /// Decoded frame of `shown_image_file`, kept so a window change only re-windows and re-uploads.
+    /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
     image_status: Option<String>,
     shown_image_series: Option<String>,
@@ -229,6 +238,7 @@ impl<'a> App<'a> {
                 ("h/j/k/l", "pan"),
                 ("+/-", "zoom"),
                 ("z", "reset zoom"),
+                (",/.", "frame"),
                 ("H/L", "width"),
                 ("J/K", "level"),
                 ("a", "auto W/L"),
@@ -356,6 +366,8 @@ impl<'a> App<'a> {
                 KeyCode::Char('r') => self.redo_cmd(),
                 KeyCode::Char('I') => self.toggle_images(),
                 KeyCode::Tab => self.enter_image_mode(),
+                KeyCode::Char(',') => self.step_frame(-1),
+                KeyCode::Char('.') => self.step_frame(1),
                 _ => {}
             },
             Mode::Image => match key_event.code {
@@ -375,6 +387,10 @@ impl<'a> App<'a> {
                 KeyCode::Char('J') => self.adjust_window(-1.0, 0.0),
                 KeyCode::Char('K') => self.adjust_window(1.0, 0.0),
                 KeyCode::Char('a') => self.reset_window(),
+                KeyCode::Char(',') => self.step_frame(-1),
+                KeyCode::Char('.') => self.step_frame(1),
+                KeyCode::Home => self.step_frame(i64::MIN),
+                KeyCode::End => self.step_frame(i64::MAX),
                 _ => {}
             },
             Mode::Search => match key_event.code {
@@ -514,7 +530,7 @@ impl<'a> App<'a> {
     }
 
     fn invalidate_image(&mut self) {
-        self.shown_image_file = None;
+        self.shown_image = None;
         self.decoded_image = None;
         self.image_status = None;
         self.pending_window = None;
@@ -586,24 +602,75 @@ impl<'a> App<'a> {
         }
     }
 
+    fn shown_image_file(&self) -> Option<&str> {
+        self.shown_image.as_ref().map(|key| key.file.as_str())
+    }
+
+    /// Moves the frame of the shown image by `delta`, clamped to the available frames.
+    fn step_frame(&mut self, delta: i64) {
+        let Some(shown) = &self.shown_image else {
+            self.warn("No image shown (toggle with I)");
+            return;
+        };
+        let frames = self.shown_image_frames;
+        if frames <= 1 {
+            self.info("Single frame image");
+            return;
+        }
+        let current = self
+            .current_frame
+            .as_ref()
+            .filter(|key| key.file == shown.file)
+            .map_or(0, |key| key.frame);
+        let frame = i64::from(current).saturating_add(delta).clamp(0, i64::from(frames - 1)) as u32;
+        let file = shown.file.clone();
+        self.debug(format!("frame {}/{frames}", frame + 1));
+        self.current_frame = Some(ImageKey { file, frame });
+    }
+
+    fn wanted_image(&mut self) -> Option<ImageKey> {
+        let file = self.selected_file()?.to_string();
+        if self.current_frame.as_ref().is_some_and(|key| key.file != file) {
+            self.current_frame = None;
+        }
+        let frame = self.current_frame.as_ref().map_or(0, |key| key.frame);
+        Some(ImageKey { file, frame })
+    }
+
     fn selected_file(&self) -> Option<&str> {
         let node = self.tree_widget.nodes.get(self.tree_widget.selected_id)?;
         node.source.as_ref().map(|source| source.filename.as_str())
     }
 
     fn update_image(&mut self, out: &mut impl io::Write) {
-        match image_action(self.show_image, self.shown_image_file.as_deref(), self.selected_file()) {
+        let wanted = self.wanted_image();
+        match image_action(self.show_image, self.shown_image.as_ref(), wanted) {
             ImageAction::Keep => {}
             ImageAction::Clear => {
                 let _ = self.image.delete(out);
                 self.invalidate_image();
             }
-            ImageAction::Load(filename) => {
-                let decoded = match self.dicom_data.dicom_obj_and_path_for_filename(&filename).0 {
-                    Some(dataset) => DecodedImage::from_dataset(dataset).map(|decoded| (decoded, series_instance_uid(dataset))),
-                    None => Err("File not loaded".to_string()),
+            ImageAction::Load(key) => {
+                let previous = self
+                    .decoded_image
+                    .as_ref()
+                    .filter(|_| self.shown_image_file() == Some(key.file.as_str()));
+                let frame_change = previous.is_some();
+                let dataset = self.dicom_data.dicom_obj_and_path_for_filename(&key.file).0;
+                self.shown_image_frames = dataset.map_or(1, |dataset| kitty_image::number_of_frames(dataset));
+                let decoded = match (dataset, previous) {
+                    (Some(dataset), Some(previous)) => previous.with_frame(dataset, key.frame).map(|decoded| (decoded, None)),
+                    (Some(dataset), None) => {
+                        DecodedImage::from_dataset_frame(dataset, key.frame).map(|decoded| (decoded, series_instance_uid(dataset)))
+                    }
+                    (None, _) => Err("File not loaded".to_string()),
                 };
                 match decoded {
+                    Ok((decoded, _)) if frame_change => {
+                        self.decoded_image = Some(decoded);
+                        self.image_status = None;
+                        self.upload_decoded_image(out);
+                    }
                     Ok((mut decoded, series)) => {
                         match &self.user_window {
                             Some((user_series, window)) if series.is_some() && *user_series == series => decoded.window = *window,
@@ -620,7 +687,7 @@ impl<'a> App<'a> {
                         self.image_status = Some(message);
                     }
                 }
-                self.shown_image_file = Some(filename);
+                self.shown_image = Some(key);
             }
         }
         if let Some(window) = self.pending_window.take() {
@@ -969,19 +1036,25 @@ impl<'a> App<'a> {
     }
 
     fn image_title(&self) -> String {
-        match &self.decoded_image {
-            Some(decoded) => format!(
-                " Image  W/L {}/{}  zoom {:.1}x ",
+        let mut title = " Image ".to_string();
+        if let Some(shown) = &self.shown_image
+            && self.shown_image_frames > 1
+        {
+            title += &format!(" Frame {}/{} ", shown.frame + 1, self.shown_image_frames);
+        }
+        if let Some(decoded) = &self.decoded_image {
+            title += &format!(
+                " W/L {}/{}  zoom {:.1}x ",
                 format_window_value(decoded.window.center),
                 format_window_value(decoded.window.width),
                 self.image_view.zoom
-            ),
-            None => " Image ".to_string(),
+            );
         }
+        title
     }
 
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
-        if self.show_image && self.shown_image_file.is_some() && self.image_status.is_none() {
+        if self.show_image && self.shown_image.is_some() && self.image_status.is_none() {
             self.image_area = Rect {
                 x: image_area.x + 1,
                 y: image_area.y + 1,
@@ -1332,21 +1405,34 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn key(file: &str, frame: u32) -> ImageKey {
+        ImageKey {
+            file: file.to_string(),
+            frame,
+        }
+    }
+
     #[test]
-    fn image_action_loads_only_when_selected_file_changes() {
-        assert_eq!(image_action(true, None, Some("a.dcm")), ImageAction::Load("a.dcm".to_string()));
-        assert_eq!(image_action(true, Some("a.dcm"), Some("a.dcm")), ImageAction::Keep);
+    fn image_action_loads_only_when_selected_file_or_frame_changes() {
+        let a0 = key("a.dcm", 0);
+        assert_eq!(image_action(true, None, Some(a0.clone())), ImageAction::Load(a0.clone()));
+        assert_eq!(image_action(true, Some(&a0), Some(a0.clone())), ImageAction::Keep);
         assert_eq!(
-            image_action(true, Some("a.dcm"), Some("b.dcm")),
-            ImageAction::Load("b.dcm".to_string())
+            image_action(true, Some(&a0), Some(key("b.dcm", 0))),
+            ImageAction::Load(key("b.dcm", 0))
+        );
+        assert_eq!(
+            image_action(true, Some(&a0), Some(key("a.dcm", 2))),
+            ImageAction::Load(key("a.dcm", 2))
         );
     }
 
     #[test]
     fn image_action_clears_when_hidden_or_no_file_selected() {
-        assert_eq!(image_action(false, Some("a.dcm"), Some("a.dcm")), ImageAction::Clear);
-        assert_eq!(image_action(true, Some("a.dcm"), None), ImageAction::Clear);
-        assert_eq!(image_action(false, None, Some("a.dcm")), ImageAction::Keep);
+        let a0 = key("a.dcm", 0);
+        assert_eq!(image_action(false, Some(&a0), Some(a0.clone())), ImageAction::Clear);
+        assert_eq!(image_action(true, Some(&a0), None), ImageAction::Clear);
+        assert_eq!(image_action(false, None, Some(a0)), ImageAction::Keep);
         assert_eq!(image_action(true, None, None), ImageAction::Keep);
     }
 
@@ -1431,10 +1517,10 @@ mod tests {
         assert!(nodes.len() > 1);
 
         select_and_update(&mut app, nodes[0]);
-        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+        assert_eq!(app.shown_image_file(), Some("test.dcm"));
 
         assert!(select_and_update(&mut app, nodes[1]).is_empty());
-        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+        assert_eq!(app.shown_image_file(), Some("test.dcm"));
     }
 
     #[test]
@@ -1446,7 +1532,7 @@ mod tests {
         select_and_update(&mut app, first);
         select_and_update(&mut app, second);
 
-        assert_eq!(app.shown_image_file.as_deref(), Some("test2.dcm"));
+        assert_eq!(app.shown_image_file(), Some("test2.dcm"));
     }
 
     #[test]
@@ -1465,15 +1551,15 @@ mod tests {
         let filename = source.filename.clone();
 
         app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
         select_and_update(&mut app, node_id);
 
         app.undo_cmd();
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
         select_and_update(&mut app, node_id);
 
         app.redo_cmd();
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
     }
 
     #[test]
@@ -1484,7 +1570,7 @@ mod tests {
 
         app.sort_by_tag(0);
 
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
     }
 
     #[test]
@@ -1499,7 +1585,7 @@ mod tests {
 
         assert_eq!(status_text(&app), "Images toggled to: false");
         assert!(!out.is_empty());
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
     }
 
     #[test]
@@ -1510,7 +1596,7 @@ mod tests {
 
         let decoded = app.decoded_image.as_ref().expect("test.dcm should decode");
         let dataset = app.dicom_data.dicom_obj_and_path_for_filename("test.dcm").0.unwrap();
-        assert_eq!(decoded, &DecodedImage::from_dataset(dataset).unwrap());
+        assert_eq!(decoded, &DecodedImage::from_dataset_frame(dataset, 0).unwrap());
 
         app.invalidate_image();
         assert_eq!(app.decoded_image, None);
@@ -1535,7 +1621,7 @@ mod tests {
         assert_eq!(decoded.frame, frame);
         assert!(!out.is_empty());
         assert_ne!(out, initial_upload);
-        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+        assert_eq!(app.shown_image_file(), Some("test.dcm"));
     }
 
     #[test]
@@ -1646,7 +1732,7 @@ mod tests {
             assert!(out.contains("a=t"), "{key}: no upload");
             assert_eq!(window(&app), expected, "{key}");
             assert_eq!(app.decoded_image.as_ref().unwrap().frame, frame);
-            assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+            assert_eq!(app.shown_image_file(), Some("test.dcm"));
         }
     }
 
@@ -1803,7 +1889,7 @@ mod tests {
         let root_id = app.tree_widget.root_id;
         select_and_update(&mut app, root_id);
 
-        assert_eq!(app.shown_image_file, None);
+        assert_eq!(app.shown_image_file(), None);
         assert_eq!(app.image_status, None);
     }
 
@@ -2313,5 +2399,187 @@ mod tests {
         press(&mut app, KeyCode::Char('G'));
         press(&mut app, KeyCode::Char('2'));
         render_app(&mut app);
+    }
+
+    fn write_frames_file(dir: &Path, name: &str, frames: u32, pixels: &[u8]) {
+        use dicom_core::{DataElement, PrimitiveValue};
+        use dicom_dictionary_std::tags;
+        use dicom_object::InMemDicomObject;
+
+        let dataset = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.7")),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(format!("1.2.3.{frames}"))),
+            DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16)),
+            DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, PrimitiveValue::from("MONOCHROME2")),
+            DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, PrimitiveValue::from(frames.to_string())),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(1u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(2u16)),
+            DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(8u16)),
+            DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(8u16)),
+            DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(7u16)),
+            DataElement::new(tags::PIXEL_REPRESENTATION, VR::US, PrimitiveValue::from(0u16)),
+            DataElement::new(tags::PIXEL_DATA, VR::OB, PrimitiveValue::U8(pixels.into())),
+        ]);
+        let file = dataset
+            .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+            .unwrap();
+        file.write_to_file(dir.join(name)).unwrap();
+    }
+
+    /// `multi.dcm` has 3 frames of 1x2 pixels without a window; `single.dcm` has one frame.
+    fn frames_app() -> App<'static> {
+        static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dcmtagger-frames-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        write_frames_file(&dir, "multi.dcm", 3, &[0, 100, 50, 200, 10, 20]);
+        write_frames_file(&dir, "single.dcm", 1, &[0, 100]);
+        let dicom_data = DicomData::new(&dir, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let tree_widget = dicom_data.tree_sorted_by_filename();
+        App {
+            dicom_data,
+            tree_widget,
+            show_image: true,
+            ..Default::default()
+        }
+    }
+
+    fn select_file_and_update(app: &mut App, filename: &str) {
+        let id = tag_nodes_of(app, filename)[0];
+        select_and_update(app, id);
+    }
+
+    fn update_frames_image(app: &mut App) -> String {
+        let mut out = Vec::new();
+        app.update_image(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn press_and_update(app: &mut App, code: KeyCode) -> String {
+        press(app, code);
+        update_frames_image(app)
+    }
+
+    fn shown_frame(app: &App) -> Option<u32> {
+        app.shown_image.as_ref().map(|key| key.frame)
+    }
+
+    fn frame_values(app: &App) -> Vec<f32> {
+        app.decoded_image.as_ref().unwrap().frame.values.clone()
+    }
+
+    #[test]
+    fn frame_keys_are_clamped_to_available_frames() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        assert_eq!(shown_frame(&app), Some(0));
+
+        assert!(press_and_update(&mut app, KeyCode::Char(',')).is_empty());
+        assert_eq!(shown_frame(&app), Some(0));
+
+        for expected in [1, 2, 2] {
+            press_and_update(&mut app, KeyCode::Char('.'));
+            assert_eq!(shown_frame(&app), Some(expected));
+        }
+        assert_eq!(frame_values(&app), vec![10.0, 20.0]);
+
+        press_and_update(&mut app, KeyCode::Char(','));
+        assert_eq!(shown_frame(&app), Some(1));
+        assert_eq!(frame_values(&app), vec![50.0, 200.0]);
+    }
+
+    #[test]
+    fn home_and_end_jump_to_first_and_last_frame_in_image_mode() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        app.enter_image_mode();
+        assert!(matches!(app.mode, Mode::Image));
+
+        press_and_update(&mut app, KeyCode::End);
+        assert_eq!(shown_frame(&app), Some(2));
+        press_and_update(&mut app, KeyCode::Home);
+        assert_eq!(shown_frame(&app), Some(0));
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert_eq!(shown_frame(&app), Some(1));
+    }
+
+    #[test]
+    fn frame_change_reloads_and_keeps_window_and_zoom() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        let default_window = app.decoded_image.as_ref().unwrap().default_window;
+        app.enter_image_mode();
+        press(&mut app, KeyCode::Char('+'));
+        press_and_update(&mut app, KeyCode::Char('H'));
+        let window = app.decoded_image.as_ref().unwrap().window;
+        let zoom = app.image_view.zoom;
+        assert_ne!(window, default_window);
+        assert!(zoom > 1.0);
+
+        let out = press_and_update(&mut app, KeyCode::Char('.'));
+
+        assert!(out.contains("a=t"), "{out:?}");
+        let decoded = app.decoded_image.as_ref().unwrap();
+        assert_eq!(decoded.frame.values, vec![50.0, 200.0]);
+        assert_eq!(decoded.window, window);
+        assert_eq!(decoded.default_window, default_window);
+        assert_eq!(app.image_view.zoom, zoom);
+    }
+
+    #[test]
+    fn min_max_window_stays_stable_across_frames() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        let window = app.decoded_image.as_ref().unwrap().window;
+
+        press_and_update(&mut app, KeyCode::Char('.'));
+        app.invalidate_image();
+        update_frames_image(&mut app);
+
+        assert_eq!(shown_frame(&app), Some(1));
+        assert_eq!(app.decoded_image.as_ref().unwrap().window, window);
+    }
+
+    #[test]
+    fn switching_file_resets_frame() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        press_and_update(&mut app, KeyCode::Char('.'));
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert_eq!(shown_frame(&app), Some(2));
+
+        select_file_and_update(&mut app, "single.dcm");
+        assert_eq!(shown_frame(&app), Some(0));
+
+        select_file_and_update(&mut app, "multi.dcm");
+        assert_eq!(app.shown_image_file(), Some("multi.dcm"));
+        assert_eq!(shown_frame(&app), Some(0));
+        assert_eq!(frame_values(&app), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn title_shows_frame_only_for_multi_frame_images() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert!(app.image_title().contains("Frame 2/3"), "{}", app.image_title());
+
+        select_file_and_update(&mut app, "single.dcm");
+        assert!(!app.image_title().contains("Frame"), "{}", app.image_title());
+    }
+
+    #[test]
+    fn frame_keys_do_nothing_for_single_frame_images() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "single.dcm");
+
+        assert!(press_and_update(&mut app, KeyCode::Char('.')).is_empty());
+        assert_eq!(shown_frame(&app), Some(0));
+        assert_eq!(
+            app.status.visible(false).map(|m| (m.level, m.text.as_str())),
+            Some((StatusLevel::Info, "Single frame image"))
+        );
     }
 }

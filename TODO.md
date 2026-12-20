@@ -16,8 +16,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
-- [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse (in progress: dcmtagger-multi-frame)
-      mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
@@ -29,6 +27,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
+      mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [x] Status messages with a level (decided 2026-12-20): errors, warnings and info (saved, quit warning, edit refusals, ...)
       always visible in the footer; pure debug messages (e.g. key pressed) only with `-d/--debug`
 - [x] Improved image preview with zoom, pan and window/level support (1a + 1b)

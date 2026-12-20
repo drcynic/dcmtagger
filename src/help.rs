@@ -215,6 +215,7 @@ Tree view browsing:
   N                    - Search for previous occurrence if search text present
 
   Tab                  - Enter image mode (when an image is shown)
+  ,/.                  - Previous/next frame of a multi-frame image
 
 Search:
   any text             - Search incrementally (case-insensitive) while typing
@@ -235,6 +236,8 @@ Image:
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
+  ,/.                  - Previous/next frame of a multi-frame image
+  Home/End             - First/last frame
   Tab/Esc              - Leave image mode
 
 Help:

@@ -227,14 +227,29 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    pub fn from_dataset(dataset: &InMemDicomObject) -> Result<Self, String> {
-        let frame = decode_frame(dataset, 0)?;
-        let window = window_from_dataset(dataset).unwrap_or_else(|| window_from_min_max(&frame));
+    /// The min/max fallback window always comes from frame 0 so it stays the same for every frame of a file.
+    pub fn from_dataset_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
+        let frame = decode_frame(dataset, frame_index)?;
+        let window = match window_from_dataset(dataset) {
+            Some(window) => window,
+            None if frame_index == 0 => window_from_min_max(&frame),
+            None => window_from_min_max(&decode_frame(dataset, 0)?),
+        };
         Ok(Self {
             frame,
             window,
             default_window: window,
             invert: is_monochrome1(dataset),
+        })
+    }
+
+    /// Decodes another frame of the same dataset and keeps the current and default window.
+    pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
+        Ok(Self {
+            frame: decode_frame(dataset, frame_index)?,
+            window: self.window,
+            default_window: self.default_window,
+            invert: self.invert,
         })
     }
 
@@ -465,7 +480,7 @@ mod tests {
     }
 
     fn rgb_image_from_dataset(obj: &InMemDicomObject) -> Result<RgbImage, String> {
-        DecodedImage::from_dataset(obj).map(|image| image.to_rgb())
+        DecodedImage::from_dataset_frame(obj, 0).map(|image| image.to_rgb())
     }
 
     fn put_us(obj: &mut InMemDicomObject, tag: Tag, value: u16) {
@@ -644,6 +659,32 @@ mod tests {
     }
 
     #[test]
+    fn min_max_window_of_later_frame_comes_from_frame_0() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        assert_eq!(second.frame.values, vec![100.0, 200.0]);
+        assert_eq!(second.default_window, first.default_window);
+        assert_eq!(second.window, first.window);
+    }
+
+    #[test]
+    fn with_frame_keeps_window() {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        image.window = Window { center: 50.0, width: 9.0 };
+        let next = image.with_frame(&obj, 1).unwrap();
+        assert_eq!(next.frame.values, vec![100.0, 200.0]);
+        assert_eq!(
+            (next.window, next.default_window, next.invert),
+            (image.window, image.default_window, image.invert)
+        );
+        assert!(image.with_frame(&obj, 2).is_err());
+    }
+
+    #[test]
     fn number_of_frames_defaults_to_one() {
         let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0]));
         assert_eq!(number_of_frames(&obj), 1);
@@ -684,7 +725,7 @@ mod tests {
     fn missing_window_falls_back_to_min_max() {
         let obj = dataset(Some(1), Some(3), 16, u16_pixels(&[100, 300, 200]));
         assert_eq!(window_from_dataset(&obj), None);
-        let image = DecodedImage::from_dataset(&obj).unwrap();
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
         assert_eq!(
             image.window,
             Window {
@@ -731,7 +772,7 @@ mod tests {
     fn monochrome1_is_inverted() {
         let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[0, 100, 200]));
         put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME1 ");
-        let image = DecodedImage::from_dataset(&obj).unwrap();
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
         assert!(image.invert);
         assert_eq!(image.to_rgb().rgb, vec![255, 255, 255, 127, 127, 127, 0, 0, 0]);
     }
