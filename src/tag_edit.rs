@@ -1,4 +1,4 @@
-use dicom_core::{DataElement, PrimitiveValue, VR, header::Header};
+use dicom_core::{DataElement, PrimitiveValue, VR, header::Header, value::C};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -86,14 +86,18 @@ impl TagEdit {
                 }
             }
             KeyCode::Char(c) => {
-                // For numeric VRs, filter characters before forwarding to textarea
-                let current_line = self.text_area.lines()[self.text_area.cursor().0].clone();
-                let cursor_col = self.text_area.cursor().1;
+                let (row, col) = self.text_area.cursor();
+                let (component, col_in_component) = component_at(&self.text_area.lines()[row], col);
+                let is_numeric = matches!(
+                    self.edit_mode,
+                    EditMode::UnsignedInt { .. } | EditMode::SignedInt { .. } | EditMode::Float { .. }
+                );
 
                 let accepted = match &self.edit_mode {
+                    _ if is_numeric && c == VALUE_SEPARATOR => true,
                     EditMode::UnsignedInt { .. } => is_unsigned_char(c),
-                    EditMode::SignedInt { .. } => is_signed_char(c, &current_line, cursor_col),
-                    EditMode::Float { .. } => is_float_char(c, &current_line),
+                    EditMode::SignedInt { .. } => is_signed_char(c, &component, col_in_component),
+                    EditMode::Float { .. } => is_float_char(c, &component),
                     _ => true,
                 };
 
@@ -202,48 +206,16 @@ impl TagEdit {
             return State::Canceled;
         }
 
-        // Validate numeric VRs before accepting
-        match &self.edit_mode {
-            EditMode::UnsignedInt { max } => {
-                let text = lines[0].trim().to_string();
-                if let Err(msg) = validate_unsigned(&text, *max) {
-                    self.error_msg = Some(msg);
-                    return State::Editing;
-                }
+        match build_value(self.element.vr(), lines) {
+            Ok(value) => {
+                self.error_msg = None;
+                State::Updated(DataElement::new(self.element.header().tag(), self.element.vr(), value))
             }
-            EditMode::SignedInt { min, max } => {
-                let text = lines[0].trim().to_string();
-                if let Err(msg) = validate_signed(&text, *min, *max) {
-                    self.error_msg = Some(msg);
-                    return State::Editing;
-                }
+            Err(msg) => {
+                self.error_msg = Some(msg);
+                State::Editing
             }
-            EditMode::Float { is_f32 } => {
-                let text = lines[0].trim().to_string();
-                if let Err(msg) = validate_float(&text, *is_f32) {
-                    self.error_msg = Some(msg);
-                    return State::Editing;
-                }
-            }
-            _ => {}
         }
-
-        self.error_msg = None;
-
-        // Reconstruct the new value from the textarea lines.
-        // Multiline VRs join with the DICOM text continuation character "\r\n".
-        let new_value: String = if self.edit_mode == EditMode::Multiline {
-            lines.join("\r\n")
-        } else {
-            lines[0].clone()
-        };
-
-        let updated = DataElement::new(
-            self.element.header().tag(),
-            self.element.vr(),
-            PrimitiveValue::from(new_value.as_str()),
-        );
-        State::Updated(updated)
     }
 
     /// Short human-readable hint describing the VR constraints.
@@ -251,10 +223,10 @@ impl TagEdit {
         match &self.edit_mode {
             EditMode::Multiline => "(multiline text — Alt+Enter to confirm)".to_string(),
             EditMode::SingleLine => "(text)".to_string(),
-            EditMode::UnsignedInt { max } => format!("(unsigned integer, 0 – {})", max),
-            EditMode::SignedInt { min, max } => format!("(signed integer, {} – {})", min, max),
-            EditMode::Float { is_f32: true } => "(32-bit float)".to_string(),
-            EditMode::Float { is_f32: false } => "(64-bit float / decimal string)".to_string(),
+            EditMode::UnsignedInt { max } => format!("(unsigned integer, 0 – {max}; \\ separates values)"),
+            EditMode::SignedInt { min, max } => format!("(signed integer, {min} – {max}; \\ separates values)"),
+            EditMode::Float { is_f32: true } => "(32-bit float; \\ separates values)".to_string(),
+            EditMode::Float { is_f32: false } => "(64-bit float / decimal string; \\ separates values)".to_string(),
         }
     }
 }
@@ -287,6 +259,7 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
             min: i64::MIN,
             max: i64::MAX,
         },
+        VR::IS => EditMode::SignedInt { min: IS_MIN, max: IS_MAX },
 
         // Floating point
         VR::FL => EditMode::Float { is_f32: true },
@@ -309,35 +282,117 @@ fn initial_text(element: &TagElement) -> Vec<String> {
         .collect()
 }
 
-fn validate_unsigned(text: &str, max: u64) -> Result<(), String> {
-    match text.trim().parse::<u64>() {
-        Ok(v) if v <= max => Ok(()),
-        Ok(_) => Err(format!("Value must be in [0, {}]", max)),
-        Err(_) => Err("Enter a non-negative integer".to_string()),
+const VALUE_SEPARATOR: char = '\\';
+
+// DICOM PS3.5 6.2: IS is limited to 12 bytes and [-2^31, 2^31 - 1], DS to 16 bytes.
+const IS_MIN: i64 = i32::MIN as i64;
+const IS_MAX: i64 = i32::MAX as i64;
+const IS_MAX_LEN: usize = 12;
+const DS_MAX_LEN: usize = 16;
+
+/// Builds the value to store for `vr` from the editor lines. Numeric binary VRs get their native
+/// representation, since writing a string value for them produces a corrupt file.
+fn build_value(vr: VR, lines: &[String]) -> Result<PrimitiveValue, String> {
+    let text = lines.first().map_or("", String::as_str);
+    let value = match vr {
+        VR::LT | VR::ST | VR::UT => PrimitiveValue::from(lines.join("\r\n")),
+        VR::US => PrimitiveValue::U16(parse_values(text, |s| parse_unsigned(s, u16::MAX.into()).map(|v| v as u16))?),
+        VR::UL => PrimitiveValue::U32(parse_values(text, |s| parse_unsigned(s, u32::MAX.into()).map(|v| v as u32))?),
+        VR::UV => PrimitiveValue::U64(parse_values(text, |s| parse_unsigned(s, u64::MAX))?),
+        VR::SS => PrimitiveValue::I16(parse_values(text, |s| {
+            parse_signed(s, i16::MIN.into(), i16::MAX.into()).map(|v| v as i16)
+        })?),
+        VR::SL => PrimitiveValue::I32(parse_values(text, |s| {
+            parse_signed(s, i32::MIN.into(), i32::MAX.into()).map(|v| v as i32)
+        })?),
+        VR::SV => PrimitiveValue::I64(parse_values(text, |s| parse_signed(s, i64::MIN, i64::MAX))?),
+        VR::FL => PrimitiveValue::F32(parse_values(text, parse_f32)?),
+        VR::FD => PrimitiveValue::F64(parse_values(text, parse_f64)?),
+        VR::IS => PrimitiveValue::Strs(parse_values(text, |s| validate_is(s).map(|()| s.to_string()))?),
+        VR::DS => PrimitiveValue::Strs(parse_values(text, |s| validate_ds(s).map(|()| s.to_string()))?),
+        _ => PrimitiveValue::from(text),
+    };
+    Ok(value)
+}
+
+/// Parses backslash-separated values; empty input yields an empty value.
+fn parse_values<T>(text: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<C<T>, String> {
+    if text.trim().is_empty() {
+        return Ok(C::new());
+    }
+    let parts: Vec<&str> = text.split(VALUE_SEPARATOR).map(str::trim).collect();
+    let is_multi = parts.len() > 1;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| parse(part).map_err(|msg| if is_multi { format!("Value {}: {msg}", i + 1) } else { msg }))
+        .collect()
+}
+
+fn parse_unsigned(text: &str, max: u64) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(v) if v <= max => Ok(v),
+        _ if !text.is_empty() && text.trim_start_matches('+').bytes().all(|b| b.is_ascii_digit()) => {
+            Err(format!("Value must be in [0, {max}]"))
+        }
+        _ => Err(format!("Enter a non-negative integer in [0, {max}]")),
     }
 }
 
-fn validate_signed(text: &str, min: i64, max: i64) -> Result<(), String> {
-    match text.trim().parse::<i64>() {
-        Ok(v) if v >= min && v <= max => Ok(()),
-        Ok(_) => Err(format!("Value must be in [{}, {}]", min, max)),
-        Err(_) => Err(format!("Enter an integer in [{}, {}]", min, max)),
+fn parse_signed(text: &str, min: i64, max: i64) -> Result<i64, String> {
+    match text.parse::<i64>() {
+        Ok(v) if v >= min && v <= max => Ok(v),
+        _ if !text.is_empty() && text.trim_start_matches(['+', '-']).bytes().all(|b| b.is_ascii_digit()) => {
+            Err(format!("Value must be in [{min}, {max}]"))
+        }
+        _ => Err(format!("Enter an integer in [{min}, {max}]")),
     }
 }
 
-fn validate_float(text: &str, is_f32: bool) -> Result<(), String> {
-    let trimmed = text.trim();
-    if is_f32 {
-        trimmed
-            .parse::<f32>()
-            .map(|_| ())
-            .map_err(|_| "Enter a valid 32-bit floating-point number".to_string())
-    } else {
-        trimmed
-            .parse::<f64>()
-            .map(|_| ())
-            .map_err(|_| "Enter a valid floating-point number".to_string())
+fn parse_f32(text: &str) -> Result<f32, String> {
+    text.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "Enter a finite 32-bit floating-point number".to_string())
+}
+
+fn parse_f64(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "Enter a finite floating-point number".to_string())
+}
+
+fn validate_is(text: &str) -> Result<(), String> {
+    parse_signed(text, IS_MIN, IS_MAX)?;
+    if text.len() > IS_MAX_LEN {
+        return Err(format!("Integer string must not exceed {IS_MAX_LEN} characters"));
     }
+    Ok(())
+}
+
+fn validate_ds(text: &str) -> Result<(), String> {
+    let is_ds_char = |c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E');
+    if !text.chars().all(is_ds_char) {
+        return Err("Enter a decimal number".to_string());
+    }
+    parse_f64(text)?;
+    if text.len() > DS_MAX_LEN {
+        return Err(format!("Decimal string must not exceed {DS_MAX_LEN} characters"));
+    }
+    Ok(())
+}
+
+/// Returns the backslash-separated value around `cursor_col` and the cursor position within it.
+fn component_at(line: &str, cursor_col: usize) -> (String, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let col = cursor_col.min(chars.len());
+    let start = chars[..col].iter().rposition(|&c| c == VALUE_SEPARATOR).map_or(0, |i| i + 1);
+    let end = chars[col..]
+        .iter()
+        .position(|&c| c == VALUE_SEPARATOR)
+        .map_or(chars.len(), |i| col + i);
+    (chars[start..end].iter().collect(), col - start)
 }
 
 /// Is this character admissible while typing an unsigned integer?
@@ -455,5 +510,231 @@ mod tests {
         let mut edit = TagEdit::new(&elem);
         edit.handle_key_event(key(KeyCode::Char('Z')));
         assert_eq!(updated_value(edit.handle_key_event(alt_enter())), format!("{line1}Z\r\n{line2}"));
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        vec![text.to_string()]
+    }
+
+    fn build(vr: VR, text: &str) -> Result<PrimitiveValue, String> {
+        build_value(vr, &lines(text))
+    }
+
+    fn type_text(edit: &mut TagEdit, text: &str) {
+        for c in text.chars() {
+            edit.handle_key_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn clear(edit: &mut TagEdit) {
+        edit.text_area.select_all();
+        edit.text_area.cut();
+    }
+
+    fn updated_element(state: State) -> TagElement {
+        match state {
+            State::Updated(elem) => elem,
+            other => panic!("expected State::Updated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_build_unsigned_boundaries() {
+        assert_eq!(build(VR::US, "0"), Ok(PrimitiveValue::from(0u16)));
+        assert_eq!(build(VR::US, "65535"), Ok(PrimitiveValue::from(u16::MAX)));
+        assert!(build(VR::US, "65536").is_err());
+        assert!(build(VR::US, "-1").is_err());
+        assert_eq!(build(VR::UL, "4294967295"), Ok(PrimitiveValue::from(u32::MAX)));
+        assert!(build(VR::UL, "4294967296").is_err());
+        assert_eq!(build(VR::UV, "18446744073709551615"), Ok(PrimitiveValue::from(u64::MAX)));
+        assert!(build(VR::UV, "18446744073709551616").is_err());
+        assert!(build(VR::UV, "1.5").is_err());
+    }
+
+    #[test]
+    fn test_build_signed_boundaries() {
+        assert_eq!(build(VR::SS, "-32768"), Ok(PrimitiveValue::from(i16::MIN)));
+        assert_eq!(build(VR::SS, "32767"), Ok(PrimitiveValue::from(i16::MAX)));
+        assert!(build(VR::SS, "32768").is_err());
+        assert!(build(VR::SS, "-32769").is_err());
+        assert_eq!(build(VR::SL, "-2147483648"), Ok(PrimitiveValue::from(i32::MIN)));
+        assert_eq!(build(VR::SL, "2147483647"), Ok(PrimitiveValue::from(i32::MAX)));
+        assert!(build(VR::SL, "2147483648").is_err());
+        assert_eq!(build(VR::SV, "-9223372036854775808"), Ok(PrimitiveValue::from(i64::MIN)));
+        assert_eq!(build(VR::SV, "9223372036854775807"), Ok(PrimitiveValue::from(i64::MAX)));
+        assert!(build(VR::SV, "9223372036854775808").is_err());
+        assert!(build(VR::SV, "abc").is_err());
+    }
+
+    #[test]
+    fn test_build_float_boundaries() {
+        assert_eq!(build(VR::FL, "3.4028235e38"), Ok(PrimitiveValue::from(f32::MAX)));
+        assert_eq!(build(VR::FL, "-1.5"), Ok(PrimitiveValue::from(-1.5f32)));
+        assert!(build(VR::FL, "1e39").is_err());
+        assert!(build(VR::FL, "inf").is_err());
+        assert_eq!(build(VR::FD, "1.7976931348623157e308"), Ok(PrimitiveValue::from(f64::MAX)));
+        assert_eq!(build(VR::FD, "0.556980311870575"), Ok(PrimitiveValue::from(0.556980311870575f64)));
+        assert!(build(VR::FD, "1e309").is_err());
+        assert!(build(VR::FD, "NaN").is_err());
+    }
+
+    #[test]
+    fn test_build_integer_string() {
+        assert_eq!(build(VR::IS, "2147483647"), Ok(PrimitiveValue::from("2147483647")));
+        assert_eq!(build(VR::IS, "-2147483648"), Ok(PrimitiveValue::from("-2147483648")));
+        assert_eq!(build(VR::IS, "+7"), Ok(PrimitiveValue::from("+7")));
+        assert!(build(VR::IS, "2147483648").is_err());
+        assert!(build(VR::IS, "-2147483649").is_err());
+        assert!(build(VR::IS, "1.5").is_err());
+        assert!(build(VR::IS, "+00000000001").is_ok());
+        assert!(build(VR::IS, "+000000000001").is_err());
+    }
+
+    #[test]
+    fn test_build_decimal_string() {
+        assert_eq!(build(VR::DS, "-66.6"), Ok(PrimitiveValue::from("-66.6")));
+        assert_eq!(build(VR::DS, "1e5"), Ok(PrimitiveValue::from("1e5")));
+        assert!(build(VR::DS, "-1.2345678901234").is_ok());
+        assert!(build(VR::DS, "-1.23456789012345").is_err());
+        assert!(build(VR::DS, "inf").is_err());
+        assert!(build(VR::DS, "1e400").is_err());
+        assert!(build(VR::DS, "abc").is_err());
+    }
+
+    #[test]
+    fn test_build_multi_values() {
+        assert_eq!(
+            build(VR::US, "1\\2\\65535"),
+            Ok(PrimitiveValue::U16([1, 2, u16::MAX].into_iter().collect()))
+        );
+        assert_eq!(build(VR::SS, " -1 \\ 2 "), Ok(PrimitiveValue::I16([-1, 2].into_iter().collect())));
+        assert_eq!(build(VR::FD, "0.5\\-2"), Ok(PrimitiveValue::F64([0.5, -2.0].into_iter().collect())));
+        assert_eq!(
+            build(VR::DS, "-66.6\\-66.6\\-54.9"),
+            Ok(PrimitiveValue::Strs(
+                ["-66.6", "-66.6", "-54.9"].into_iter().map(String::from).collect()
+            ))
+        );
+        assert_eq!(build(VR::US, "1\\70000"), Err("Value 2: Value must be in [0, 65535]".to_string()));
+        assert!(build(VR::UL, "1\\\\2").is_err());
+        assert!(build(VR::IS, "1\\").is_err());
+    }
+
+    #[test]
+    fn test_build_empty_numeric_is_empty_value() {
+        for vr in [VR::US, VR::UL, VR::UV, VR::SS, VR::SL, VR::SV, VR::FL, VR::FD, VR::IS, VR::DS] {
+            assert_eq!(build(vr, " ").unwrap().multiplicity(), 0, "{vr}");
+        }
+    }
+
+    #[test]
+    fn test_component_at() {
+        assert_eq!(component_at("12\\-34\\5", 0), ("12".to_string(), 0));
+        assert_eq!(component_at("12\\-34\\5", 3), ("-34".to_string(), 0));
+        assert_eq!(component_at("12\\-34\\5", 6), ("-34".to_string(), 3));
+        assert_eq!(component_at("12\\-34\\5", 99), ("5".to_string(), 1));
+    }
+
+    #[test]
+    fn test_edit_us_produces_binary_value() {
+        let elem = DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(148u16));
+        let mut edit = TagEdit::new(&elem);
+        type_text(&mut edit, "1");
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(updated.value().primitive(), Some(&PrimitiveValue::from(1481u16)));
+    }
+
+    #[test]
+    fn test_edit_us_out_of_range_shows_error() {
+        let elem = DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(6553u16));
+        let mut edit = TagEdit::new(&elem);
+        type_text(&mut edit, "6");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Editing));
+        assert!(edit.error_msg.is_some());
+    }
+
+    #[test]
+    fn test_edit_multi_valued_signed_keeps_all_values() {
+        let elem = DataElement::new(tags::SELECTOR_SS_VALUE, VR::SS, PrimitiveValue::I16([-1, 2].into_iter().collect()));
+        let mut edit = TagEdit::new(&elem);
+        assert_eq!(edit.text_area.lines(), ["-1\\2"]);
+        type_text(&mut edit, "\\-3-");
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(
+            updated.value().primitive(),
+            Some(&PrimitiveValue::I16([-1, 2, -3].into_iter().collect()))
+        );
+    }
+
+    #[test]
+    fn test_edit_multi_valued_decimal_string_keeps_all_values() {
+        let elem = DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, PrimitiveValue::from("-66.6\\-66.6\\-54.9"));
+        let mut edit = TagEdit::new(&elem);
+        type_text(&mut edit, "x5");
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(updated.to_multi_str().unwrap().as_ref(), ["-66.6", "-66.6", "-54.95"]);
+    }
+
+    #[test]
+    fn test_edit_float_filters_per_value() {
+        let elem = DataElement::new(tags::SELECTOR_FD_VALUE, VR::FD, PrimitiveValue::from(1.5f64));
+        let mut edit = TagEdit::new(&elem);
+        clear(&mut edit);
+        type_text(&mut edit, "-1.5.\\-2.5e3e");
+        assert_eq!(edit.text_area.lines(), ["-1.5\\-2.5e3"]);
+    }
+
+    fn write_and_read_back(test_name: &str, elements: Vec<TagElement>) -> dicom_object::DefaultDicomObject {
+        let mut obj = dicom_object::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
+        for elem in elements {
+            obj.put_element(elem);
+        }
+        let path = std::env::temp_dir().join(format!("dcmtagger_{test_name}_{}.dcm", std::process::id()));
+        obj.write_to_file(&path).unwrap();
+        let read_back = dicom_object::open_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        read_back
+    }
+
+    #[test]
+    fn test_edited_us_write_read_round_trip() {
+        let obj = dicom_object::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
+        let mut edit = TagEdit::new(obj.element(tags::ROWS).unwrap());
+        clear(&mut edit);
+        type_text(&mut edit, "1481");
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+
+        let read_back = write_and_read_back("edited_us_round_trip", vec![updated]);
+        let rows = read_back.element(tags::ROWS).unwrap();
+        assert_eq!(rows.value().primitive(), Some(&PrimitiveValue::from(1481u16)));
+        assert_eq!(rows.header().len.0, 2);
+    }
+
+    #[test]
+    fn test_all_numeric_vrs_write_read_round_trip() {
+        let cases = [
+            (tags::SELECTOR_US_VALUE, VR::US, "0\\65535"),
+            (tags::SELECTOR_UL_VALUE, VR::UL, "0\\4294967295"),
+            (tags::SELECTOR_UV_VALUE, VR::UV, "0\\18446744073709551615"),
+            (tags::SELECTOR_SS_VALUE, VR::SS, "-32768\\32767"),
+            (tags::SELECTOR_SL_VALUE, VR::SL, "-2147483648\\2147483647"),
+            (tags::SELECTOR_SV_VALUE, VR::SV, "-9223372036854775808\\9223372036854775807"),
+            (tags::SELECTOR_FL_VALUE, VR::FL, "-1.5\\3.4028235e38"),
+            (tags::SELECTOR_FD_VALUE, VR::FD, "0.556980311870575\\-1.7976931348623157e308"),
+            (tags::SELECTOR_IS_VALUE, VR::IS, "-2147483648\\2147483647"),
+            (tags::SELECTOR_DS_VALUE, VR::DS, "-66.6\\1e5"),
+        ];
+        let elements: Vec<TagElement> = cases
+            .iter()
+            .map(|&(tag, vr, text)| DataElement::new(tag, vr, build(vr, text).unwrap()))
+            .collect();
+
+        let read_back = write_and_read_back("all_numeric_vrs_round_trip", elements.clone());
+        for expected in &elements {
+            let actual = read_back.element(expected.tag()).unwrap();
+            assert_eq!(actual.vr(), expected.vr());
+            assert_eq!(actual.value().multiplicity(), 2, "{}", expected.vr());
+            assert_eq!(actual.to_multi_str().unwrap(), expected.to_multi_str().unwrap(), "{}", expected.vr());
+        }
     }
 }

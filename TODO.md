@@ -20,8 +20,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`; (in progress: dcmtagger-numeric-edit)
-      it must be parsed into the matching numeric type (risk of corrupt files)
 - [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text
 - [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
 - [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
@@ -31,6 +29,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`;
+      it must be parsed into the matching numeric type (risk of corrupt files)
 - [x] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`); also hide the
         previous image/message when the selected node has no file (e.g. group node in tag sort order)
 - [x] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`)
