@@ -27,6 +27,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets (in progress: dcmtagger-image-state-fixes-2)
 - [ ] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0 (in progress: dcmtagger-image-state-fixes-3)
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
+- [ ] Show the image for every node that belongs to a file (sort order 1 file and group nodes, sort order 2/3 tag header → first file); (in progress: dcmtagger-image-state-fixes-5)
+      only the root shows no image (requested 2026-12-20)
 
 ## Done
 
