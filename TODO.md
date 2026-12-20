@@ -9,8 +9,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or (concept: `docs/plans/dicom-send.md`)
-      without TLS / mutual TLS; larger task, needs a plan
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
 - [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
@@ -30,6 +28,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [x] Startup: only the top level is expanded (root open, no sub nodes), first top-level node selected
 - [x] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus (concept: `docs/plans/anonymization.md`)
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
+- [x] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or (concept: `docs/plans/dicom-send.md`)
+      without TLS / mutual TLS; larger task, needs a plan
 - [x] DICOM send phases 2 + 3: receiver management in the TUI, TLS/mTLS (`docs/plans/dicom-send.md`)
 - [x] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
