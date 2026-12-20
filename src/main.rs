@@ -4,6 +4,7 @@ mod dicom;
 mod dimse;
 mod help;
 mod kitty_image;
+mod move_files;
 mod multi_edit;
 mod pixel_codec;
 mod receivers;
@@ -12,6 +13,7 @@ mod status;
 mod tag_edit;
 mod theme;
 mod tree_widget;
+mod uid;
 
 use app::{App, AppParameter};
 use clap::Parser;

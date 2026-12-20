@@ -21,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 slotmap = "1.0.7"
 toml = "1"
 tui-textarea = "0.7.0"
+uuid = { version = "1", default-features = false, features = ["v4"] }
 
 [dev-dependencies]
 jpeg-encoder = "0.6"

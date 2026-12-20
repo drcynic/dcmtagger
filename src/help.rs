@@ -239,6 +239,12 @@ Multi-edit:
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 
+Move:
+  x                    - Mark files below the selected node for moving (sort orders 1 and 4; again to unmark)
+  p                    - Move marked files into the study of the selected node (press twice)
+  P                    - Move marked files to the patient of the selected node as a new study (press twice)
+  Esc                  - Clear the move mark
+
 Image:
   h/←/l/→              - Pan left/right (when zoomed in)
   k/↑/j/↓              - Pan up/down (when zoomed in)

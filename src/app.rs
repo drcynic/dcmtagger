@@ -23,6 +23,7 @@ use tui_textarea::{Input, TextArea};
 use crate::app_cmd::{AppCmd, BatchEditCmd};
 use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
+use crate::move_files::{self, MoveKind};
 
 use crate::kitty_image::{self, DecodedImage, FrameCache, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, Window};
 use crate::multi_edit::{self, MultiEdit};
@@ -189,6 +190,35 @@ struct FileAnchor {
     path: Vec<usize>,
 }
 
+const BROWSE_HINTS: [(&str, &str); 13] = [
+    ("j/k", "move"),
+    ("h/l", "fold"),
+    ("/", "search"),
+    ("n/N", "next/prev"),
+    ("i/m", "edit/multi"),
+    ("x", "cut"),
+    ("1-4", "sort"),
+    ("u/r", "undo/redo"),
+    ("w", "save"),
+    ("s", "send"),
+    ("I", "image"),
+    ("?", "help"),
+    ("Q", "quit"),
+];
+
+fn files_text(count: usize) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
+/// File keys rather than node ids, because trees get rebuilt.
+#[derive(Debug)]
+struct MoveMark {
+    files: Vec<String>,
+    label: String,
+}
+
+const MAX_MOVE_LABEL_CHARS: usize = 40;
+
 /// Selection and open nodes of a tree, restorable in a rebuilt tree.
 #[derive(Debug, Default)]
 struct TreeState {
@@ -309,6 +339,10 @@ pub struct App<'a> {
     status: StatusLine,
     exit: bool,
     quit_confirmation_pending: bool,
+    /// Files marked with `x` to be moved by `p`/`P`.
+    move_mark: Option<MoveMark>,
+    /// The first `p`/`P` only asks; the same key right after it moves.
+    move_confirmation_pending: Option<MoveKind>,
     show_debug_info: bool,
     show_image: bool,
     /// File and frame whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
@@ -416,6 +450,13 @@ impl<'a> App<'a> {
             spans.push(Span::styled(chip, Style::default().fg(theme::VALUE)));
             spans.push(Span::styled("─", theme::accent()));
         }
+        if let Some(mark) = &self.move_mark {
+            spans.push(Span::styled(
+                format!(" ✂ {} marked ", files_text(mark.files.len())),
+                Style::default().fg(theme::ORANGE),
+            ));
+            spans.push(Span::styled("─", theme::accent()));
+        }
         if !self.modified_files.is_empty() {
             spans.push(Span::styled(
                 format!(" ● {} modified ", self.modified_files.len()),
@@ -430,21 +471,16 @@ impl<'a> App<'a> {
 
     fn render_footer(&mut self, area: Rect, buf: &mut Buffer) {
         let image_hints;
+        let browse_hints;
         let hints: &[(&str, &str)] = match self.mode {
-            Mode::Browse => &[
-                ("j/k", "move"),
-                ("h/l", "fold"),
-                ("/", "search"),
-                ("n/N", "next/prev"),
-                ("i/m", "edit/multi"),
-                ("1-4", "sort"),
-                ("u/r", "undo/redo"),
-                ("w", "save"),
-                ("s", "send"),
-                ("I", "image"),
-                ("?", "help"),
-                ("Q", "quit"),
-            ],
+            Mode::Browse if self.move_mark.is_some() => {
+                browse_hints = [("p", "into study"), ("P", "new study"), ("esc", "unmark")]
+                    .into_iter()
+                    .chain(BROWSE_HINTS)
+                    .collect::<Vec<_>>();
+                &browse_hints
+            }
+            Mode::Browse => &BROWSE_HINTS,
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::MultiEdit(_) => &[("enter", "apply"), ("esc", "cancel")],
@@ -527,6 +563,7 @@ impl<'a> App<'a> {
 
     fn handle_key_event(&mut self, key_event: KeyEvent) {
         let quit_confirmed = std::mem::take(&mut self.quit_confirmation_pending);
+        let move_confirmed = std::mem::take(&mut self.move_confirmation_pending);
         if matches!(self.mode, Mode::Browse | Mode::Image) {
             self.status.clear();
         }
@@ -589,6 +626,10 @@ impl<'a> App<'a> {
                 }
                 KeyCode::Char('u') => self.undo_cmd(),
                 KeyCode::Char('r') => self.redo_cmd(),
+                KeyCode::Char('x') => self.mark_for_move(),
+                KeyCode::Char('p') => self.move_marked(MoveKind::IntoStudy, move_confirmed == Some(MoveKind::IntoStudy)),
+                KeyCode::Char('P') => self.move_marked(MoveKind::NewStudy, move_confirmed == Some(MoveKind::NewStudy)),
+                KeyCode::Esc => self.clear_move_mark(),
                 KeyCode::Char('I') => self.toggle_images(),
                 KeyCode::Tab => self.enter_image_mode(),
                 KeyCode::Char(',') => self.step_frame(-1),
@@ -704,6 +745,112 @@ impl<'a> App<'a> {
 
     pub fn error(&mut self, text: impl Into<String>) {
         self.set_status(StatusLevel::Error, text);
+    }
+
+    fn move_allowed(&mut self) -> bool {
+        if !self.dicom_data.root_is_dir() {
+            self.warn("moving needs a directory");
+            return false;
+        }
+        if !self.sort_order.has_file_subtrees() {
+            self.warn("moving currently only possible in sort orders '1' and '4'");
+            return false;
+        }
+        true
+    }
+
+    fn selected_label(&self) -> String {
+        let text = self
+            .tree_widget
+            .nodes
+            .get(self.tree_widget.selected_id)
+            .map_or("", |node| node.text.as_str());
+        theme::truncate_with_ellipsis(text, MAX_MOVE_LABEL_CHARS)
+    }
+
+    /// Marks the files below the selected node for moving; the same files again unmark them.
+    fn mark_for_move(&mut self) {
+        if !self.move_allowed() {
+            return;
+        }
+        let files: Vec<String> = self.tree_widget.files_below(self.tree_widget.selected_id).into_iter().collect();
+        if files.is_empty() {
+            self.warn("no files below the selected node");
+            return;
+        }
+        if self.move_mark.as_ref().is_some_and(|mark| mark.files == files) {
+            self.clear_move_mark();
+            return;
+        }
+        let label = self.selected_label();
+        self.info(format!(
+            "Marked {} for moving ({label}): select the target, p into its study, P as new study",
+            files_text(files.len())
+        ));
+        self.move_mark = Some(MoveMark { files, label });
+    }
+
+    fn clear_move_mark(&mut self) {
+        if self.move_mark.take().is_some() {
+            self.info("Move mark cleared");
+        }
+    }
+
+    /// Moves the marked files into the study (or to the patient as a new study) of the selected node; asks first.
+    fn move_marked(&mut self, kind: MoveKind, confirmed: bool) {
+        if !self.move_allowed() {
+            return;
+        }
+        let Some(mark) = &self.move_mark else {
+            self.warn("no files marked for moving (x marks the files below the selected node)");
+            return;
+        };
+        let mut target_files = self.tree_widget.files_below(self.tree_widget.selected_id);
+        for file in &mark.files {
+            target_files.remove(file);
+        }
+        let plan = move_files::resolve_target(&self.dicom_data, kind, &target_files)
+            .and_then(|reference| move_files::plan_move(&self.dicom_data, &mark.files, kind, &reference, &mut crate::uid::new_uid));
+        let changes = match plan {
+            Ok(changes) if changes.is_empty() => {
+                self.info("nothing to change");
+                return;
+            }
+            Ok(changes) => changes,
+            Err(message) => {
+                self.warn(message);
+                return;
+            }
+        };
+        let target = match kind {
+            MoveKind::IntoStudy => format!("into {}", self.selected_label()),
+            MoveKind::NewStudy => format!("to {} as a new study", self.selected_label()),
+        };
+        let files = files_text(mark.files.len());
+        if !confirmed {
+            self.warn(format!(
+                "Move {files} ({}) {target}? Press {} again to confirm",
+                mark.label,
+                kind.key()
+            ));
+            self.move_confirmation_pending = Some(kind);
+            return;
+        }
+        let first_file = changes[0].filename.clone();
+        let num_changes = changes.len();
+        let cmd = BatchEditCmd::new(format!("move of {files} {target}"), changes).with_selection(first_file);
+        self.move_mark = None;
+        self.execute_cmd(Box::new(cmd));
+        self.info(format!("Moved {files} {target}: {num_changes} attributes changed, w to save"));
+    }
+
+    /// Selects the parent of the node of `file` (its series in sort order 4) and opens it with its ancestors.
+    pub fn select_parent_of_file(&mut self, file: &str) {
+        let tree = &mut self.tree_widget;
+        let Some(file_id) = tree.file_node(file) else { return };
+        let target = tree.nodes[file_id].parent_id.unwrap_or(file_id);
+        tree.open(target);
+        tree.selected_id = target;
     }
 
     fn switch_to_edit_mode(&mut self) {
@@ -1812,6 +1959,10 @@ impl<'a> App<'a> {
 #[cfg(test)]
 #[path = "app_send_tests.rs"]
 mod send_tests;
+
+#[cfg(test)]
+#[path = "app_move_tests.rs"]
+mod move_tests;
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {

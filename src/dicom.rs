@@ -650,9 +650,16 @@ fn count_text(count: usize, singular: &str, plural: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum PatientKey {
+pub enum PatientKey {
     Id(String),
     Name(String),
+}
+
+/// What groups files into one patient in `tree_sorted_by_study`: PatientID, else PatientName.
+pub fn patient_key(dataset: &InMemDicomObject) -> Option<PatientKey> {
+    trimmed_string(dataset, tags::PATIENT_ID)
+        .map(PatientKey::Id)
+        .or_else(|| trimmed_string(dataset, tags::PATIENT_NAME).map(PatientKey::Name))
 }
 
 struct PatientGroup<'a> {
@@ -722,12 +729,7 @@ fn group_by_patient(datasets_by_filename: &BTreeMap<String, Arc<Dataset>>) -> Ve
     let mut patients: BTreeMap<Option<PatientKey>, (PatientGroup, StudyMap)> = BTreeMap::new();
 
     for (filename, dataset) in datasets_by_filename {
-        let patient_id = trimmed_string(dataset, tags::PATIENT_ID);
-        let patient_name = trimmed_string(dataset, tags::PATIENT_NAME);
-        let patient_key = patient_id
-            .clone()
-            .map(PatientKey::Id)
-            .or_else(|| patient_name.clone().map(PatientKey::Name));
+        let patient_key = patient_key(dataset);
         let (_, studies) = patients.entry(patient_key.clone()).or_insert_with(|| {
             let patient = PatientGroup {
                 name: label_value(dataset, tags::PATIENT_NAME),

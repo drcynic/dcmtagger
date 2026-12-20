@@ -22,7 +22,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan
 - [ ] Send datasets to DICOM receivers (C-STORE SCU to a storescp/SCP): manage several receivers (AE title, host, port), with or (concept: `docs/plans/dicom-send.md`)
       without TLS / mutual TLS; larger task, needs a plan
-- [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`) (in progress: dcmtagger-move-series)
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
 - [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
@@ -32,6 +31,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Done
 
+- [x] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [x] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)
 - [x] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`)
 - [x] Decode compressed transfer syntaxes, phase 1: RLE, JPEG Baseline/Extended 8-bit/Lossless via own `pixel_codec` layer (concept: `docs/plans/compressed-decode.md`)

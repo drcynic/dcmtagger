@@ -110,6 +110,26 @@ change are skipped.
   Esc                  - Leave and discard changes
 ```
 
+### Move
+
+`x` marks the files below the selected node (a patient, study, series, directory or single file) for moving; the title
+shows how many are marked. Then select a node of the target: `p` moves the marked files into its study, `P` to its patient
+as a new study. The first press shows what will happen, the second one moves; any other key cancels. The move is one undo
+step and `w` saves the files as usual.
+
+The Patient module (PS3.3 C.7.1.1) and, for `p`, the General Study and Patient Study modules (C.7.2.1, C.7.2.2) are
+copied from the first file of the target; tags that file lacks are removed from the moved files. With `P` a study keeps
+its StudyInstanceUID only if all its loaded files move, otherwise it gets a new one (`2.25.<uuid>`); a series that moves
+only partly gets a new SeriesInstanceUID. Only loaded files count. SOPInstanceUID, FrameOfReferenceUID, references inside
+other sequences (e.g. RequestAttributesSequence), the Clinical Trial modules and private tags are not changed.
+
+```
+  x                    - Mark files below the selected node for moving (sort orders 1 and 4; again to unmark)
+  p                    - Move marked files into the study of the selected node (press twice)
+  P                    - Move marked files to the patient of the selected node as a new study (press twice)
+  Esc                  - Clear the move mark
+```
+
 ### Image
 
 Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom, window and (for multi-frame images) the frame and the playback rate are shown in the panel title.

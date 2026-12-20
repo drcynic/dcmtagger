@@ -53,7 +53,7 @@ cargo test
 
 `ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
 `jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
-boundary), `serde` + `toml` (receiver config and state file); dev: `jpeg-encoder 0.6` (JPEG test data).
+boundary), `serde` + `toml` (receiver config and state file), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`); dev: `jpeg-encoder 0.6` (JPEG test data).
 
 ## Architecture
 
@@ -66,6 +66,8 @@ src/
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
+├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
+├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
@@ -174,12 +176,21 @@ src/
     Values go through `tag_edit::build_value` and `check_in_dataset` (character set of each file); rows are Changed / Added /
     Unchanged / Missing (adding off) / Error. Enter applies only without errors and with at least one change, as one `BatchEditCmd` of
     the changed and added files.
+11. Move: `x` → `App::mark_for_move` stores `move_mark` (file keys below the selected node, sort orders 1 and 4, directories only; the same
+    files again unmark, `Esc` clears; title chip `✂ N files marked`). `p` / `P` → `App::move_marked(kind, confirmed)`: the target files are
+    the files below the selected node minus the marked ones; `move_files::resolve_target` requires one study (`p`) or one patient (`P`,
+    `dicom::patient_key`) and picks the reference file (first in study order); `move_files::plan_move` copies `PATIENT_MODULE_TAGS` (and
+    `STUDY_MODULE_TAGS` for `p`) from the reference (missing there → removed), generates StudyInstanceUIDs for partly moved studies (`P`)
+    and SeriesInstanceUIDs for partly moved series (UID generator passed in, `uid::new_uid` in the app), copies SpecificCharacterSet for
+    non-ASCII values if the destination has the default one (refuses other differing charsets) and skips unchanged elements. The first press
+    only warns (`move_confirmation_pending`, taken on every key like the quit confirmation), the second executes one `BatchEditCmd`.
 
 ### Batch edits (`app_cmd.rs`, shared by multi-edit, move series and anonymization)
 
 - `ElementChange { filename, tag, old: Option<TagElement>, new: Option<TagElement> }`: one top-level element of one file; `None` means
   absent, so `Some → Some` replaces, `None → Some` inserts and `Some → None` removes (`is_structural` for the latter two).
-- `BatchEditCmd { label, changes: Vec<ElementChange> }` (`new(label, changes)`, `single(filename, old, new)` for one replacement) is the
+- `BatchEditCmd { label, changes: Vec<ElementChange>, select_file }` (`new(label, changes)`, `single(filename, old, new)` for one replacement,
+  `with_selection(file)`: if the selection was outside the file subtrees, select the parent of that file's node afterwards) is the
   only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both mark
   the files modified, refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
   (`Update: applied <label>` / `Undo: reverted <label>`). Build the changes with the real old elements and skip files whose value would not

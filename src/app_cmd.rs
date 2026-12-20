@@ -32,6 +32,8 @@ pub struct BatchEditCmd {
     /// Describes the change in the status messages, e.g. `(0020,1041) in 12 files`.
     pub label: String,
     pub changes: Vec<ElementChange>,
+    /// Selected (with its parent) after the refresh if the selection was outside the file subtrees, e.g. a moved file.
+    pub select_file: Option<String>,
 }
 
 impl BatchEditCmd {
@@ -39,7 +41,13 @@ impl BatchEditCmd {
         Self {
             label: label.into(),
             changes,
+            select_file: None,
         }
+    }
+
+    pub fn with_selection(mut self, file: String) -> Self {
+        self.select_file = Some(file);
+        self
     }
 
     /// Replaces one existing element.
@@ -57,6 +65,10 @@ impl BatchEditCmd {
     }
 
     fn apply(&self, app: &mut App, undo: bool, helper_text: &str) {
+        let reveal = self
+            .select_file
+            .as_deref()
+            .filter(|_| app.tree_widget.file_node_of(app.tree_widget.selected_id).is_none());
         let mut sources = Vec::with_capacity(self.changes.len());
         let mut files = BTreeSet::new();
         let mut structural = false;
@@ -90,6 +102,9 @@ impl BatchEditCmd {
             app.modified_files.insert(file.to_string());
         }
         app.refresh_after_batch(&sources, structural);
+        if let Some(file) = reveal {
+            app.select_parent_of_file(file);
+        }
         app.info(format!("{helper_text} {}", self.label));
     }
 }

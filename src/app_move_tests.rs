@@ -1,0 +1,303 @@
+use super::*;
+use crate::dicom::trimmed_string;
+use dicom_dictionary_std::tags;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn parameter(input_path: &str) -> AppParameter {
+    AppParameter {
+        input_path: input_path.to_string(),
+        debug: false,
+    }
+}
+
+/// Doe (ID 1): study 1.1 with series 1.1.1 (a1, a2) and 1.1.2 (b1); Roe (ID 2): study 2.1 with series 2.1.1 (c1, c2).
+fn app() -> App<'static> {
+    let mut app = App::new(parameter("dir"), move_files::tests::sample());
+    app.show_image = false;
+    press(&mut app, KeyCode::Char('4'));
+    app
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn status_text(app: &App) -> String {
+    app.status.visible(false).map_or(String::new(), |m| m.text.clone())
+}
+
+/// Selects the only node outside the file subtrees whose text contains `part`.
+fn select(app: &mut App, part: &str) {
+    let tree = &app.tree_widget;
+    let ids: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|&(id, node)| node.text.contains(part) && (node.file.is_some() || tree.file_node_of(id).is_none()))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 1, "nodes containing {part}");
+    app.tree_widget.selected_id = ids[0];
+}
+
+fn selected_text<'b>(app: &'b App) -> &'b str {
+    &app.tree_widget.nodes[app.tree_widget.selected_id].text
+}
+
+fn value(app: &App, file: &str, tag: dicom_core::Tag) -> Option<String> {
+    trimmed_string(app.dicom_data.dataset(file).unwrap(), tag)
+}
+
+fn all_values(app: &App) -> Vec<(String, Vec<(dicom_core::Tag, String)>)> {
+    app.dicom_data
+        .dataset_keys()
+        .map(|key| {
+            let dataset = app.dicom_data.dataset(key).unwrap();
+            let values = dataset
+                .iter()
+                .map(|element| (element.header().tag, element.to_str().map(|v| v.to_string()).unwrap_or_default()))
+                .collect();
+            (key.to_string(), values)
+        })
+        .collect()
+}
+
+fn node_texts(tree: &tree_widget::TreeWidget) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut stack = vec![tree.root_id];
+    while let Some(id) = stack.pop() {
+        texts.push(tree.nodes[id].text.clone());
+        stack.extend(tree.nodes[id].children.iter().rev());
+    }
+    texts
+}
+
+fn assert_matches_fresh_build(app: &App, context: &str) {
+    let fresh = app.sort_order.build_tree(&app.dicom_data);
+    assert_eq!(node_texts(&app.tree_widget), node_texts(&fresh), "{context} in {:?}", app.sort_order);
+}
+
+fn mark_roe_and_select_doe(app: &mut App) {
+    select(app, "Roe^Jane");
+    press(app, KeyCode::Char('x'));
+    select(app, "Doe^John");
+}
+
+#[test]
+fn x_then_p_twice_moves_the_files_into_the_selected_study() {
+    let mut app = app();
+    mark_roe_and_select_doe(&mut app);
+    press(&mut app, KeyCode::Char('p'));
+    assert!(
+        status_text(&app).starts_with("Move 2 files (Study 2023-05-05"),
+        "{}",
+        status_text(&app)
+    );
+    assert!(status_text(&app).ends_with("Press p again to confirm"), "{}", status_text(&app));
+    assert_eq!(value(&app, "c1", tags::PATIENT_ID).as_deref(), Some("2"));
+
+    press(&mut app, KeyCode::Char('p'));
+    for file in ["c1", "c2"] {
+        assert_eq!(value(&app, file, tags::PATIENT_ID).as_deref(), Some("1"));
+        assert_eq!(value(&app, file, tags::STUDY_INSTANCE_UID).as_deref(), Some("1.1"));
+    }
+    assert_eq!(app.modified_files, BTreeSet::from(["c1".to_string(), "c2".to_string()]));
+    assert!(app.move_mark.is_none());
+    assert!(
+        status_text(&app).starts_with("Moved 2 files into Study 2024-01-02"),
+        "{}",
+        status_text(&app)
+    );
+    assert_eq!(selected_text(&app), "Series 2.1.1 (2 files)");
+    let root = &app.tree_widget.nodes[app.tree_widget.root_id];
+    assert_eq!(root.children.len(), 1, "one patient/study left");
+    assert_matches_fresh_build(&app, "after move");
+}
+
+#[test]
+fn capital_p_moves_to_the_patient_as_a_new_study() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.2");
+    press(&mut app, KeyCode::Char('x'));
+    select(&mut app, "Roe^Jane");
+    press(&mut app, KeyCode::Char('P'));
+    assert!(status_text(&app).contains("as a new study? Press P again"), "{}", status_text(&app));
+    press(&mut app, KeyCode::Char('P'));
+    assert_eq!(value(&app, "b1", tags::PATIENT_ID).as_deref(), Some("2"));
+    let study_uid = value(&app, "b1", tags::STUDY_INSTANCE_UID).unwrap();
+    assert!(study_uid.starts_with("2.25."), "{study_uid}");
+    assert_eq!(value(&app, "b1", tags::SERIES_INSTANCE_UID).as_deref(), Some("1.1.2"));
+    assert_eq!(value(&app, "b1", tags::STUDY_DATE).as_deref(), Some("20240102"));
+}
+
+#[test]
+fn p_once_only_warns_and_another_key_cancels() {
+    let mut app = app();
+    mark_roe_and_select_doe(&mut app);
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('P'));
+    assert!(status_text(&app).contains("Press P again"), "{}", status_text(&app));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(status_text(&app).contains("Press p again"), "{}", status_text(&app));
+    assert_eq!(value(&app, "c1", tags::PATIENT_ID).as_deref(), Some("2"));
+    assert!(app.modified_files.is_empty());
+    assert!(app.undo_stack.is_empty());
+}
+
+#[test]
+fn move_is_one_undo_step_and_redo_matches_fresh_builds() {
+    let mut app = app();
+    let before = all_values(&app);
+    mark_roe_and_select_doe(&mut app);
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('p'));
+    let after = all_values(&app);
+    assert_eq!(app.undo_stack.len(), 1);
+
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(all_values(&app), before);
+    assert_matches_fresh_build(&app, "after undo");
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(all_values(&app), after);
+    assert_matches_fresh_build(&app, "after redo");
+    for key in ['2', '3', '4', '4', '1', '4'] {
+        press(&mut app, KeyCode::Char(key));
+        assert_matches_fresh_build(&app, &format!("after {key}"));
+    }
+}
+
+#[test]
+fn moving_into_the_own_study_changes_nothing() {
+    let mut app = app();
+    select(&mut app, "Series 1.1.2");
+    press(&mut app, KeyCode::Char('x'));
+    select(&mut app, "Doe^John");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(status_text(&app), "nothing to change");
+    press(&mut app, KeyCode::Char('p'));
+    assert!(app.undo_stack.is_empty());
+}
+
+#[test]
+fn target_inside_the_marked_files_is_refused() {
+    let mut app = app();
+    select(&mut app, "Doe^John");
+    press(&mut app, KeyCode::Char('x'));
+    select(&mut app, "Series 1.1.2");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(status_text(&app), "select a target outside the marked files");
+}
+
+#[test]
+fn move_is_refused_without_mark_in_tag_order_and_for_a_single_file() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('p'));
+    assert!(status_text(&app).starts_with("no files marked for moving"), "{}", status_text(&app));
+
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(status_text(&app), "moving currently only possible in sort orders '1' and '4'");
+    assert!(app.move_mark.is_none());
+
+    let mut single = App::new(
+        parameter("file.dcm"),
+        DicomData::from_datasets(false, vec![("file.dcm", DicomData::test_dataset(vec![]))]),
+    );
+    press(&mut single, KeyCode::Char('x'));
+    assert_eq!(status_text(&single), "moving needs a directory");
+}
+
+#[test]
+fn x_again_on_the_same_files_and_esc_clear_the_mark() {
+    let mut app = app();
+    select(&mut app, "Roe^Jane");
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.move_mark.as_ref().unwrap().files, ["c1", "c2"]);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.move_mark.is_none());
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.move_mark.is_none());
+    assert_eq!(status_text(&app), "Move mark cleared");
+}
+
+#[test]
+fn file_node_in_filename_order_marks_one_file() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('1'));
+    select(&mut app, "c2");
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.move_mark.as_ref().unwrap().files, ["c2"]);
+    select(&mut app, "a1");
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(value(&app, "c2", tags::STUDY_INSTANCE_UID).as_deref(), Some("1.1"));
+    assert_eq!(value(&app, "c1", tags::STUDY_INSTANCE_UID).as_deref(), Some("2.1"));
+    assert_ne!(value(&app, "c2", tags::SERIES_INSTANCE_UID).as_deref(), Some("2.1.1"));
+    assert_eq!(selected_text(&app), "a1", "a file selection is kept");
+}
+
+fn title_text(app: &mut App) -> String {
+    let area = Rect::new(0, 0, 120, 12);
+    let mut buf = Buffer::empty(area);
+    app.render(area, &mut buf);
+    (0..area.width).map(|x| buf[(x, 0)].symbol()).collect()
+}
+
+fn footer_text(app: &mut App) -> String {
+    let area = Rect::new(0, 0, 200, 1);
+    let mut buf = Buffer::empty(area);
+    app.render_footer(area, &mut buf);
+    buf.content().iter().map(|cell| cell.symbol()).collect()
+}
+
+#[test]
+fn title_and_footer_show_the_mark() {
+    let mut app = app();
+    assert!(!title_text(&mut app).contains('✂'));
+    assert!(footer_text(&mut app).contains("x cut"));
+    assert!(!footer_text(&mut app).contains("into study"));
+    select(&mut app, "Roe^Jane");
+    press(&mut app, KeyCode::Char('x'));
+    assert!(title_text(&mut app).contains(" ✂ 2 files marked "), "{}", title_text(&mut app));
+    let footer = footer_text(&mut app);
+    assert!(footer.trim_start().starts_with("p into study  P new study  esc unmark"), "{footer}");
+}
+
+fn temp_copy_of_testdata(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dcmtagger-move-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for file in ["test.dcm", "test2.dcm"] {
+        fs::copy(Path::new("testdata").join(file), dir.join(file)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn moved_files_save_and_reload() {
+    let dir = temp_copy_of_testdata("save");
+    let mut app = App::new(parameter(dir.to_str().unwrap()), DicomData::load(&dir, None).unwrap());
+    app.show_image = false;
+    press(&mut app, KeyCode::Char('4'));
+    let target_id = value(&app, "test.dcm", tags::PATIENT_ID).unwrap();
+    let moved_id = value(&app, "test2.dcm", tags::PATIENT_ID).unwrap();
+    select(&mut app, &moved_id);
+    press(&mut app, KeyCode::Char('x'));
+    select(&mut app, &target_id);
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('w'));
+    let modified = app.modified_files.clone();
+    let reloaded = DicomData::load(&dir, None);
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert!(modified.is_empty(), "{modified:?}");
+    let reloaded = reloaded.unwrap();
+    let test2 = reloaded.dataset("test2.dcm").unwrap();
+    assert_eq!(trimmed_string(test2, tags::PATIENT_ID), Some(target_id));
+    let series_uid = trimmed_string(test2, tags::SERIES_INSTANCE_UID).unwrap();
+    assert!(series_uid.starts_with("2.25."), "split series gets a new UID: {series_uid}");
+}
