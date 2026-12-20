@@ -404,7 +404,9 @@ impl DecodedImage {
 
     /// Decodes another frame of the same dataset and keeps the current and default window, unless the VOI comes
     /// from the per-frame functional groups: then the frame's window or VOI LUT becomes the default and, if the
-    /// window was not adjusted, also the current one.
+    /// window was not adjusted, also the current one. A frame without a window of its own gets the file-stable
+    /// min/max fallback window as default (and its VOI LUT, if any), never the previous frame's window, so the
+    /// default is the same as with `from_dataset_frame`.
     pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
         let mut next = Self {
             frame: decode_frame_for(dataset, frame_index, &self.color)?,
@@ -419,15 +421,12 @@ impl DecodedImage {
         if !self.color.is_color()
             && let (voi, true) = frame_voi(dataset, frame_index, &mut Vec::new())
         {
-            let default = match (voi.window, &voi.lut) {
-                (Some(window), _) => window,
-                (None, Some(_)) if self.voi_lut.is_some() => (self.default_window, VoiFunction::Linear),
-                (None, Some(_)) => (
+            let default = voi.window.unwrap_or_else(|| {
+                (
                     min_max_fallback_window(frame_index, &next.frame, || decode_frame(dataset, 0)),
                     VoiFunction::Linear,
-                ),
-                (None, None) => return Ok(next),
-            };
+                )
+            });
             if self.window == self.default_window {
                 (next.window, next.voi_function) = default;
             }
@@ -497,7 +496,9 @@ fn first_item(dataset: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject>
 
 /// Attributes that enhanced multi-frame objects keep in a functional group macro instead of the top level
 /// (PS3.3 C.7.6.16): top level first, then the shared functional groups, then the frame's per-frame group.
-/// Returns the item holding them and whether it is per-frame.
+/// Returns the item holding them and whether it is per-frame. Without top-level or shared attributes the result
+/// counts as per-frame as soon as the file has per-frame groups, even if this frame's group lacks the macro, so
+/// such a frame does not inherit the previous frame's values when stepping.
 fn attribute_source<'a>(
     dataset: &'a InMemDicomObject,
     top_level: &[Tag],
@@ -510,13 +511,17 @@ fn attribute_source<'a>(
     if let Some(item) = first_item(dataset, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE).and_then(|group| first_item(group, macro_tag)) {
         return (item, false);
     }
-    dataset
+    let Some(groups) = dataset
         .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
         .ok()
         .and_then(|e| e.items())
-        .and_then(|groups| groups.get(frame_index as usize))
-        .and_then(|group| first_item(group, macro_tag))
-        .map_or((dataset, false), |item| (item, true))
+    else {
+        return (dataset, false);
+    };
+    match groups.get(frame_index as usize).and_then(|group| first_item(group, macro_tag)) {
+        Some(item) => (item, true),
+        None => (dataset, !groups.is_empty()),
+    }
 }
 
 /// Empty sequences count as missing.
@@ -2121,7 +2126,74 @@ mod tests {
         let image = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
         assert_eq!(image.window, window_from_min_max(&frame(&[10.0, 20.0])));
         let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        assert_eq!(first.with_frame(&obj, 1).unwrap().default_window, first.default_window);
+        assert_eq!(first.with_frame(&obj, 1).unwrap(), image);
+    }
+
+    fn three_frames_without_window_in_frame_1(frame_1_group: InMemDicomObject) -> InMemDicomObject {
+        let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200, 50, 60]));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "3");
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_group("15", "10", None), frame_1_group, voi_group("55", "20", None)],
+        );
+        obj
+    }
+
+    #[test]
+    fn frame_without_window_gets_same_default_when_stepping_or_opened_directly() {
+        let frame_1_groups = [
+            functional_group(vec![(tags::FRAME_VOILUT_SEQUENCE, InMemDicomObject::new_empty())]),
+            voi_group("0", "0", None),
+            rescale_group("1", "0"),
+            InMemDicomObject::new_empty(),
+        ];
+        for frame_1_group in frame_1_groups {
+            let obj = three_frames_without_window_in_frame_1(frame_1_group);
+            let direct = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+            assert_eq!(
+                (direct.default_window, direct.voi_function, direct.voi_lut.clone()),
+                (window_from_min_max(&frame(&[10.0, 20.0])), VoiFunction::Linear, None)
+            );
+            let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+            let stepped = first.with_frame(&obj, 1).unwrap();
+            assert_eq!(
+                (stepped.window, stepped.default_window, stepped.voi_function, stepped.voi_lut.clone()),
+                (direct.window, direct.default_window, direct.voi_function, direct.voi_lut.clone())
+            );
+            let back = DecodedImage::from_dataset_frame(&obj, 2).unwrap().with_frame(&obj, 1).unwrap();
+            assert_eq!(back.default_window, direct.default_window);
+            assert_eq!(stepped.with_frame(&obj, 2).unwrap().window, Window { center: 55.0, width: 20.0 });
+        }
+    }
+
+    #[test]
+    fn adjusted_window_is_kept_when_stepping_to_frame_without_window() {
+        let obj = three_frames_without_window_in_frame_1(InMemDicomObject::new_empty());
+        let mut adjusted = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        adjusted.window = Window { center: 50.0, width: 9.0 };
+        let next = adjusted.with_frame(&obj, 1).unwrap();
+        assert_eq!(
+            (next.window, next.default_window),
+            (adjusted.window, DecodedImage::from_dataset_frame(&obj, 1).unwrap().default_window)
+        );
+        assert_eq!(next.with_frame(&obj, 2).unwrap().window, adjusted.window);
+    }
+
+    #[test]
+    fn voi_lut_is_not_kept_when_stepping_to_frame_without_voi() {
+        let mut obj = two_frames();
+        put_groups(
+            &mut obj,
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![voi_lut_group(lut_item([2, 10, 8], words(&[0, 255]))), InMemDicomObject::new_empty()],
+        );
+        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(first.uses_voi_lut());
+        assert_eq!(
+            first.with_frame(&obj, 1).unwrap(),
+            DecodedImage::from_dataset_frame(&obj, 1).unwrap()
+        );
     }
 
     fn voi_lut_group(lut: InMemDicomObject) -> InMemDicomObject {
