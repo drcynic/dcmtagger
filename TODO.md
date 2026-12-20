@@ -21,9 +21,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
-- [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
-- [ ] Cine: `space play` footer hint is also shown for single-frame images
+- [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported (in progress: dcmtagger-lut-sequences)
+- [ ] Cine: `space play` footer hint is also shown for single-frame images (in progress: dcmtagger-docs-and-hint)
 - [ ] Cine: if the terminal is the bottleneck at high rates, send frames zlib-compressed (`o=z`) or via shared memory
+- [ ] Update AGENTS.md architecture/known issues to the current code (status.rs, image mode, cine, pipeline, edit rules) (in progress: dcmtagger-docs-and-hint-2)
 
 ## Done
 
