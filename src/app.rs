@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::time::{Duration, Instant};
 
 use std::{io, path::Path};
 
@@ -56,6 +57,7 @@ const ZOOM_STEP: f64 = 1.25;
 const PAN_STEP_FRACTION: f64 = 0.1;
 const WINDOW_STEP_FRACTION: f64 = 0.04;
 const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
+const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default, PartialEq)]
 enum SortOrder {
@@ -109,6 +111,53 @@ fn format_window_value(value: f64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CineTick {
+    frames: u64,
+    last_frame: Instant,
+    timeout: Duration,
+}
+
+/// Frames due since `last_frame` at `fps` and the time until the next one. When decoding and uploading is slower
+/// than the rate, the overdue frames are skipped at once instead of being shown one by one later.
+fn cine_tick(last_frame: Instant, now: Instant, fps: u32) -> CineTick {
+    let interval = Duration::from_secs(1) / fps.max(1);
+    let elapsed = now.saturating_duration_since(last_frame);
+    let frames = (elapsed.as_nanos() / interval.as_nanos()) as u64;
+    let last_frame = last_frame + interval * frames.min(u64::from(u32::MAX)) as u32;
+    CineTick {
+        frames,
+        last_frame,
+        timeout: interval.saturating_sub(now.saturating_duration_since(last_frame)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CineRate(usize);
+
+impl CineRate {
+    const FPS: [u32; 10] = [1, 2, 5, 10, 15, 20, 25, 30, 40, 60];
+
+    fn fps(self) -> u32 {
+        Self::FPS[self.0.min(Self::FPS.len() - 1)]
+    }
+
+    fn step(self, delta: isize) -> Self {
+        Self(self.0.saturating_add_signed(delta).min(Self::FPS.len() - 1))
+    }
+}
+
+impl Default for CineRate {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Playback {
+    last_frame: Instant,
+}
+
 fn image_action(show_image: bool, shown: Option<&ImageKey>, wanted: Option<ImageKey>) -> ImageAction {
     match wanted.filter(|_| show_image) {
         None if shown.is_some() => ImageAction::Clear,
@@ -156,6 +205,9 @@ pub struct App<'a> {
     image_area: Rect,
     cell_ratio: Option<f64>,
     help_returns_to_image: bool,
+    playback: Option<Playback>,
+    /// Kept across playbacks.
+    cine_rate: CineRate,
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
@@ -191,6 +243,7 @@ impl<'a> App<'a> {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.exit {
+            self.advance_playback(Instant::now());
             terminal.draw(|frame| self.draw(frame))?;
             self.handle_events()?;
         }
@@ -254,6 +307,7 @@ impl<'a> App<'a> {
                 ("+/-", "zoom"),
                 ("z", "reset zoom"),
                 (",/.", "frame"),
+                ("space", "play"),
                 ("H/L", "width"),
                 ("J/K", "level"),
                 ("a", "auto W/L"),
@@ -307,8 +361,7 @@ impl<'a> App<'a> {
     }
 
     fn handle_events(&mut self) -> io::Result<()> {
-        // Add timeout to prevent blocking indefinitely
-        if event::poll(std::time::Duration::from_millis(100))? {
+        if event::poll(self.poll_timeout(Instant::now()))? {
             match event::read()? {
                 Event::Key(key_event) if key_event.kind == KeyEventKind::Press => self.handle_key_event(key_event),
                 Event::Paste(text) => self.handle_paste(&text),
@@ -386,7 +439,11 @@ impl<'a> App<'a> {
                 _ => {}
             },
             Mode::Image => match key_event.code {
-                KeyCode::Tab | KeyCode::Esc => self.mode = Mode::Browse,
+                KeyCode::Tab | KeyCode::Esc => {
+                    self.stop_playback();
+                    self.mode = Mode::Browse;
+                }
+                KeyCode::Char(' ') => self.toggle_playback(),
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('I') => self.toggle_images(),
@@ -402,6 +459,8 @@ impl<'a> App<'a> {
                 KeyCode::Char('J') => self.adjust_window(-1.0, 0.0),
                 KeyCode::Char('K') => self.adjust_window(1.0, 0.0),
                 KeyCode::Char('a') => self.reset_window(),
+                KeyCode::Char(',') if self.playback.is_some() => self.change_cine_rate(-1),
+                KeyCode::Char('.') if self.playback.is_some() => self.change_cine_rate(1),
                 KeyCode::Char(',') => self.step_frame(-1),
                 KeyCode::Char('.') => self.step_frame(1),
                 KeyCode::Home => self.step_frame(i64::MIN),
@@ -537,6 +596,7 @@ impl<'a> App<'a> {
     }
 
     fn toggle_images(&mut self) {
+        self.stop_playback();
         self.show_image = !self.show_image;
         self.info(format!("Images toggled to: {}", self.show_image));
         if !self.show_image && matches!(self.mode, Mode::Image) {
@@ -647,6 +707,72 @@ impl<'a> App<'a> {
         let file = shown.file.clone();
         self.debug(format!("frame {}/{frames}", frame + 1));
         self.current_frame = Some(ImageKey { file, frame });
+        if let Some(playback) = &mut self.playback {
+            playback.last_frame = Instant::now();
+        }
+    }
+
+    fn toggle_playback(&mut self) {
+        if self.playback.take().is_some() {
+            self.debug("playback stopped");
+        } else if self.shown_image.is_none() {
+            self.warn("No image shown (toggle with I)");
+        } else if self.shown_image_frames <= 1 {
+            self.info("Single frame image");
+        } else {
+            self.playback = Some(Playback {
+                last_frame: Instant::now(),
+            });
+            self.debug(format!("playing at {} fps", self.cine_rate.fps()));
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        self.playback = None;
+    }
+
+    fn change_cine_rate(&mut self, delta: isize) {
+        self.cine_rate = self.cine_rate.step(delta);
+        self.debug(format!("playing at {} fps", self.cine_rate.fps()));
+    }
+
+    /// Moves playback on by the frames due at `now`, looping from the last frame back to the first.
+    fn advance_playback(&mut self, now: Instant) {
+        let Some(playback) = self.playback else { return };
+        let Some(shown) = self
+            .shown_image
+            .as_ref()
+            .filter(|_| self.show_image && matches!(self.mode, Mode::Image))
+        else {
+            self.stop_playback();
+            return;
+        };
+        let tick = cine_tick(playback.last_frame, now, self.cine_rate.fps());
+        if tick.frames == 0 {
+            return;
+        }
+        let frames = u64::from(self.shown_image_frames.max(1));
+        let current = self
+            .current_frame
+            .as_ref()
+            .filter(|key| key.file == shown.file)
+            .map_or(0, |key| key.frame);
+        let frame = ((u64::from(current) + tick.frames) % frames) as u32;
+        self.current_frame = Some(ImageKey {
+            file: shown.file.clone(),
+            frame,
+        });
+        self.playback = Some(Playback {
+            last_frame: tick.last_frame,
+        });
+    }
+
+    fn poll_timeout(&self, now: Instant) -> Duration {
+        self.playback.map_or(IDLE_POLL_TIMEOUT, |playback| {
+            cine_tick(playback.last_frame, now, self.cine_rate.fps())
+                .timeout
+                .min(IDLE_POLL_TIMEOUT)
+        })
     }
 
     fn wanted_image(&mut self) -> Option<ImageKey> {
@@ -660,6 +786,7 @@ impl<'a> App<'a> {
                 frame: 0,
             });
             self.image_view = ImageView::default();
+            self.stop_playback();
         }
         self.current_frame.clone()
     }
@@ -684,6 +811,7 @@ impl<'a> App<'a> {
                 }
                 self.invalidate_image();
                 self.current_frame = None;
+                self.stop_playback();
             }
             ImageAction::Load(key) => {
                 let previous = self
@@ -790,6 +918,7 @@ impl<'a> App<'a> {
     }
 
     fn show_help(&mut self) {
+        self.stop_playback();
         self.help_returns_to_image = matches!(self.mode, Mode::Image);
         self.mode = Mode::Help(HelpOverlay::new());
     }
@@ -1077,6 +1206,9 @@ impl<'a> App<'a> {
             && self.shown_image_frames > 1
         {
             title += &format!(" Frame {}/{} ", shown.frame + 1, self.shown_image_frames);
+            if self.playback.is_some() {
+                title += &format!(" ▶ {} fps ", self.cine_rate.fps());
+            }
         }
         if let Some(decoded) = &self.decoded_image {
             if !decoded.color.is_color() {
@@ -2973,5 +3105,195 @@ mod tests {
             app.status.visible(false).map(|m| (m.level, m.text.as_str())),
             Some((StatusLevel::Info, "Single frame image"))
         );
+    }
+
+    #[test]
+    fn cine_tick_waits_for_the_next_frame() {
+        let start = Instant::now();
+        let tick = cine_tick(start, start + Duration::from_millis(30), 10);
+        assert_eq!(
+            tick,
+            CineTick {
+                frames: 0,
+                last_frame: start,
+                timeout: Duration::from_millis(70),
+            }
+        );
+    }
+
+    #[test]
+    fn cine_tick_advances_on_time_and_keeps_the_phase() {
+        let start = Instant::now();
+        let tick = cine_tick(start, start + Duration::from_millis(120), 10);
+        assert_eq!(tick.frames, 1);
+        assert_eq!(tick.last_frame, start + Duration::from_millis(100));
+        assert_eq!(tick.timeout, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn cine_tick_skips_overdue_frames() {
+        let start = Instant::now();
+        let tick = cine_tick(start, start + Duration::from_millis(350), 10);
+        assert_eq!(tick.frames, 3);
+        assert_eq!(tick.last_frame, start + Duration::from_millis(300));
+        assert_eq!(tick.timeout, Duration::from_millis(50));
+
+        let tick = cine_tick(start, start - Duration::from_millis(10), 10);
+        assert_eq!((tick.frames, tick.last_frame), (0, start));
+    }
+
+    fn playing_frames_app() -> App<'static> {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        app.enter_image_mode();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.playback.is_some());
+        app
+    }
+
+    fn advance_one_frame(app: &mut App) {
+        let last_frame = app.playback.unwrap().last_frame;
+        let interval = Duration::from_secs(1) / app.cine_rate.fps();
+        app.advance_playback(last_frame + interval);
+        update_frames_image(app);
+    }
+
+    #[test]
+    fn space_toggles_playback_only_in_image_mode_for_multi_frame_images() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.playback, None);
+
+        app.enter_image_mode();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.playback.is_some());
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.playback, None);
+
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "single.dcm");
+        app.enter_image_mode();
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.playback, None);
+        assert_eq!(
+            app.status.visible(false).map(|m| (m.level, m.text.as_str())),
+            Some((StatusLevel::Info, "Single frame image"))
+        );
+    }
+
+    #[test]
+    fn playback_advances_and_loops_to_the_first_frame() {
+        let mut app = playing_frames_app();
+        for expected in [1, 2, 0, 1] {
+            advance_one_frame(&mut app);
+            assert_eq!(shown_frame(&app), Some(expected));
+        }
+
+        let last_frame = app.playback.unwrap().last_frame;
+        app.advance_playback(last_frame + Duration::from_millis(40));
+        assert_eq!(app.current_frame.as_ref().map(|key| key.frame), Some(1));
+        app.advance_playback(last_frame + Duration::from_millis(500));
+        assert_eq!(app.current_frame.as_ref().map(|key| key.frame), Some(0));
+    }
+
+    #[test]
+    fn poll_timeout_follows_the_next_frame_while_playing() {
+        let mut app = frames_app();
+        let now = Instant::now();
+        assert_eq!(app.poll_timeout(now), IDLE_POLL_TIMEOUT);
+
+        app.playback = Some(Playback { last_frame: now });
+        app.cine_rate = CineRate(app.cine_rate.0 + 5);
+        assert_eq!(app.cine_rate.fps(), 40);
+        assert_eq!(app.poll_timeout(now + Duration::from_millis(10)), Duration::from_millis(15));
+        assert_eq!(app.poll_timeout(now + Duration::from_millis(30)), Duration::from_millis(20));
+
+        app.cine_rate = CineRate(0);
+        assert_eq!(app.poll_timeout(now), IDLE_POLL_TIMEOUT);
+    }
+
+    #[test]
+    fn frame_keys_change_the_rate_while_playing_and_step_while_stopped() {
+        let mut app = playing_frames_app();
+        assert_eq!(app.cine_rate.fps(), 10);
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert_eq!(app.cine_rate.fps(), 15);
+        assert_eq!(shown_frame(&app), Some(0));
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Char('.'));
+        }
+        assert_eq!(app.cine_rate.fps(), 60);
+        for _ in 0..20 {
+            press(&mut app, KeyCode::Char(','));
+        }
+        assert_eq!(app.cine_rate.fps(), 1);
+        assert_eq!(shown_frame(&app), Some(0));
+
+        press_and_update(&mut app, KeyCode::End);
+        assert_eq!(shown_frame(&app), Some(2));
+        assert!(app.playback.is_some());
+
+        press(&mut app, KeyCode::Char(' '));
+        press_and_update(&mut app, KeyCode::Char(','));
+        assert_eq!(shown_frame(&app), Some(1));
+        assert_eq!(app.cine_rate.fps(), 1);
+
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.cine_rate.fps(), 1, "rate is kept for the next playback");
+    }
+
+    #[test]
+    fn playback_stops_when_leaving_image_mode() {
+        for key in [KeyCode::Tab, KeyCode::Esc] {
+            let mut app = playing_frames_app();
+            press(&mut app, key);
+            assert!(matches!(app.mode, Mode::Browse));
+            assert_eq!(app.playback, None);
+        }
+    }
+
+    #[test]
+    fn playback_stops_when_images_are_toggled_off_or_help_opens() {
+        let mut app = playing_frames_app();
+        press(&mut app, KeyCode::Char('I'));
+        assert_eq!(app.playback, None);
+
+        let mut app = playing_frames_app();
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.playback, None);
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Image));
+        assert_eq!(app.playback, None);
+    }
+
+    #[test]
+    fn playback_stops_when_the_shown_file_changes() {
+        let mut app = playing_frames_app();
+        advance_one_frame(&mut app);
+        select_file_and_update(&mut app, "broken.dcm");
+        assert_eq!(app.playback, None);
+        assert_eq!(shown_frame(&app), Some(0));
+
+        let mut app = playing_frames_app();
+        app.mode = Mode::Browse;
+        app.advance_playback(Instant::now() + Duration::from_secs(1));
+        assert_eq!(app.playback, None);
+        assert_eq!(app.current_frame.as_ref().map(|key| key.frame), Some(0));
+    }
+
+    #[test]
+    fn title_and_footer_show_playback() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        app.enter_image_mode();
+        assert!(!app.image_title().contains('▶'), "{}", app.image_title());
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.contains("space play") && footer.contains("? help  Q quit"), "{footer}");
+
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.image_title().contains(" Frame 1/3  ▶ 10 fps "), "{}", app.image_title());
+        press(&mut app, KeyCode::Char('.'));
+        assert!(app.image_title().contains("▶ 15 fps"), "{}", app.image_title());
     }
 }

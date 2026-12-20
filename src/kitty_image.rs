@@ -1949,3 +1949,62 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod frame_timing {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const BENCH_FILE_ENV: &str = "DCMTAGGER_BENCH_FILE";
+
+    /// Prints per-frame decode, RGB conversion and upload times of a (large) multi-frame file, e.g.
+    /// `DCMTAGGER_BENCH_FILE=/path/to/enhanced-ct cargo test --release frame_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a multi-frame file in DCMTAGGER_BENCH_FILE"]
+    fn per_frame_timing() {
+        let Some(path) = std::env::var_os(BENCH_FILE_ENV)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            println!("{BENCH_FILE_ENV} not set or missing, skipping");
+            return;
+        };
+        let start = Instant::now();
+        let file = dicom_object::open_file(&path).unwrap();
+        println!("load {}: {:?}", path.display(), start.elapsed());
+
+        let frames = number_of_frames(&file);
+        let first = DecodedImage::from_dataset_frame(&file, 0).unwrap();
+        println!("{frames} frames of {}x{}", first.frame.width, first.frame.height);
+
+        let measured = frames.min(50);
+        let (mut decode, mut rgb, mut encode, mut upload) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let mut out = Vec::new();
+        for frame in 0..measured {
+            let t = Instant::now();
+            let decoded = first.with_frame(&file, frame).unwrap();
+            let t_rgb = Instant::now();
+            let rgb_image = decoded.to_rgb();
+            let t_encode = Instant::now();
+            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
+            let t_upload = Instant::now();
+            out.clear();
+            image.upload(&mut out).unwrap();
+            let end = Instant::now();
+            decode += t_rgb - t;
+            rgb += t_encode - t_rgb;
+            encode += t_upload - t_encode;
+            upload += end - t_upload;
+        }
+        let per_frame = |d: Duration| d / measured;
+        println!(
+            "per frame: decode {:?}, rgb {:?}, base64 {:?}, upload (to memory, {} bytes) {:?}, total {:?}",
+            per_frame(decode),
+            per_frame(rgb),
+            per_frame(encode),
+            out.len(),
+            per_frame(upload),
+            per_frame(decode + rgb + encode + upload)
+        );
+    }
+}

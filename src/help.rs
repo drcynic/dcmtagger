@@ -236,7 +236,8 @@ Image:
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
-  ,/.                  - Previous/next frame of a multi-frame image
+  Space                - Play/stop a multi-frame image (loops)
+  ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame
   Tab/Esc              - Leave image mode
 
