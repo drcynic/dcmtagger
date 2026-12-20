@@ -687,10 +687,18 @@ impl MultiEdit {
         let vim = !key_event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.is_choice_focused();
         match key_event.code {
             KeyCode::Esc => return State::Canceled,
+            KeyCode::Enter | KeyCode::Char('\n' | '\r') if self.has_tag_match() => self.accept_tag_match(data),
+            KeyCode::Char('m') if ctrl && self.has_tag_match() => self.accept_tag_match(data),
             KeyCode::Enter | KeyCode::Char('\n' | '\r') => return self.try_apply(data),
             KeyCode::Char('m') if ctrl => return self.try_apply(data),
-            KeyCode::Tab => self.move_focus(1),
-            KeyCode::BackTab => self.move_focus(-1),
+            KeyCode::Tab => {
+                self.accept_tag_match(data);
+                self.move_focus(1);
+            }
+            KeyCode::BackTab => {
+                self.accept_tag_match(data);
+                self.move_focus(-1);
+            }
             KeyCode::Char('p') | KeyCode::Up if self.choosing_tag() && (ctrl || key_event.code == KeyCode::Up) => {
                 self.choose_tag_match(-1, data)
             }
@@ -766,6 +774,27 @@ impl MultiEdit {
         if let (Field::NamePart(part), Some(fields)) = (self.focus, self.person_name.as_mut()) {
             fields.set_focus(part);
         }
+        if let Some(input) = self.tag_input.as_mut() {
+            if self.focus == Field::Tag {
+                input.select_all();
+            } else {
+                input.cancel_selection();
+            }
+        }
+    }
+
+    fn has_tag_match(&self) -> bool {
+        self.focus == Field::Tag && !self.tag_matches.is_empty()
+    }
+
+    /// Replaces a fuzzy tag input with the chosen keyword.
+    fn accept_tag_match(&mut self, data: &DicomData) {
+        if !self.has_tag_match() {
+            return;
+        }
+        let keyword = self.tag_matches[self.tag_choice];
+        self.tag_input = Some(text_area(keyword));
+        self.update_target(data);
     }
 
     fn cycle_choice(&mut self, delta: isize) {
@@ -1464,6 +1493,44 @@ mod tests {
         assert!(text.contains(&format!("↑↓ {}/{}", matches.len(), matches.len())), "{text}");
         type_text(&mut edit, "e");
         assert_eq!(edit.tag_choice, 0, "typing starts with the best match again");
+    }
+
+    #[test]
+    fn enter_and_tab_take_the_chosen_match_and_reentering_selects_the_text() {
+        let mut edit = popup(None);
+        type_text(&mut edit, "patid");
+        let second = edit.tag_matches[1];
+        press_ctrl(&mut edit, 'n');
+        assert!(
+            matches!(press(&mut edit, KeyCode::Enter), State::Editing),
+            "Enter takes the match, it does not apply"
+        );
+        assert_eq!(edit.tag_input.as_ref().map(text_of).as_deref(), Some(second));
+        assert!(edit.tag_matches.is_empty());
+        assert_eq!((edit.focus, edit.target.as_ref().unwrap().name.as_str()), (Field::Tag, second));
+
+        clear_tag(&mut edit);
+        type_text(&mut edit, "slice");
+        press(&mut edit, KeyCode::Down);
+        let chosen = edit.tag_matches[1];
+        press(&mut edit, KeyCode::Tab);
+        assert_ne!(edit.focus, Field::Tag);
+        assert_eq!(edit.tag_input.as_ref().map(text_of).as_deref(), Some(chosen));
+
+        press(&mut edit, KeyCode::BackTab);
+        assert_eq!(edit.focus, Field::Tag);
+        assert!(edit.tag_input.as_ref().unwrap().is_selecting());
+        type_text(&mut edit, "rows");
+        assert_eq!(
+            edit.tag_input.as_ref().map(text_of).as_deref(),
+            Some("rows"),
+            "typing replaces the selected text"
+        );
+        assert_eq!(edit.target.as_ref().unwrap().tag, tags::ROWS);
+    }
+
+    fn clear_tag(edit: &mut MultiEdit) {
+        edit.tag_input = Some(text_area(""));
     }
 
     #[test]
