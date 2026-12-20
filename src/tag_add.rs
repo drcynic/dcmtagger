@@ -29,7 +29,8 @@ pub struct TagAdd {
     location: String,
     text_area: TextArea<'static>,
     error_msg: Option<String>,
-    hint: Option<String>,
+    matches: Vec<&'static str>,
+    choice: usize,
 }
 
 impl TagAdd {
@@ -41,7 +42,8 @@ impl TagAdd {
             location,
             text_area,
             error_msg: None,
-            hint: None,
+            matches: Vec::new(),
+            choice: 0,
         }
     }
 
@@ -50,15 +52,20 @@ impl TagAdd {
     }
 
     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> State {
+        let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
         match key_event.code {
             KeyCode::Esc => State::Canceled,
+            KeyCode::Up if self.matches.len() > 1 => self.choose(-1),
+            KeyCode::Char('p') if ctrl && self.matches.len() > 1 => self.choose(-1),
+            KeyCode::Down if self.matches.len() > 1 => self.choose(1),
+            KeyCode::Char('n') if ctrl && self.matches.len() > 1 => self.choose(1),
             KeyCode::Enter | KeyCode::Char('\n' | '\r') => self.confirm(),
             KeyCode::Char('m') if key_event.modifiers.contains(KeyModifiers::CONTROL) => self.confirm(),
             KeyCode::Tab => State::Editing,
             _ => {
                 if self.text_area.input(Input::from(key_event)) {
                     self.error_msg = None;
-                    self.update_hint();
+                    self.update_matches();
                 }
                 State::Editing
             }
@@ -68,15 +75,43 @@ impl TagAdd {
     pub fn handle_paste(&mut self, text: &str) {
         self.text_area.insert_str(text.lines().next().unwrap_or_default());
         self.error_msg = None;
-        self.update_hint();
+        self.update_matches();
     }
 
-    fn update_hint(&mut self) {
-        self.hint = resolution_hint(&self.text_area.lines().join(" "));
+    fn choose(&mut self, delta: isize) -> State {
+        self.choice = tag_search::step_choice(self.choice, delta, self.matches.len());
+        State::Editing
+    }
+
+    fn update_matches(&mut self) {
+        let text = self.text_area.lines().join(" ");
+        self.matches = split_vr(text.trim())
+            .map(|(tag_text, vr)| tag_search::matches(tag_text, |entry| is_addable_entry(entry, vr)))
+            .unwrap_or_default();
+        self.choice = 0;
+    }
+
+    /// The input with the chosen match in place of a fuzzy keyword.
+    fn effective_text(&self) -> String {
+        let text = self.text_area.lines().join(" ");
+        match (self.matches.get(self.choice), split_vr(text.trim())) {
+            (Some(keyword), Ok((_, Some(vr)))) => format!("{keyword} {vr}"),
+            (Some(keyword), _) => keyword.to_string(),
+            (None, _) => text,
+        }
+    }
+
+    /// The keyword, tag and VR the input resolves to and the matches to choose from.
+    fn hint(&self) -> Option<Line<'static>> {
+        let (tag, vr) = parse_tag_and_vr(&self.effective_text()).ok()?;
+        let name = StandardDataDictionary.by_tag(tag).map_or("<unknown>", |entry| entry.alias);
+        let mut spans = vec![Span::styled(format!("→ {name} {tag} {vr}"), theme::muted())];
+        spans.extend(tag_search::match_spans(&self.matches, self.choice));
+        Some(Line::from(spans))
     }
 
     fn confirm(&mut self) -> State {
-        match parse_tag_and_vr(&self.text_area.lines().join(" ")) {
+        match parse_tag_and_vr(&self.effective_text()) {
             Ok((tag, vr)) => State::Confirmed(tag, vr),
             Err(msg) => {
                 self.error_msg = Some(msg);
@@ -127,9 +162,9 @@ impl TagAdd {
         let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[3]);
         label("Tag      ").render(label_col, buf);
         self.text_area.render(input_col, buf);
-        if let Some(hint) = &self.hint {
+        if let Some(hint) = self.hint() {
             let [_, hint_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[4]);
-            Span::styled(hint.clone(), theme::muted()).render(hint_col, buf);
+            hint.render(hint_col, buf);
         }
     }
 }
@@ -152,23 +187,6 @@ fn is_addable_entry(entry: tag_search::Entry, explicit_vr: Option<VR>) -> bool {
     !matches!(tag.group(), 0x0002 | 0x7FE0 | 0xFFFE) && tag.element() != 0 && (explicit_vr.is_some() || entry.vr.exact().is_some())
 }
 
-/// The keyword, tag and VR `text` resolves to, with other fuzzy matches, for the hint below the input.
-pub fn resolution_hint(text: &str) -> Option<String> {
-    let (tag, vr) = parse_tag_and_vr(text).ok()?;
-    let (tag_text, _) = split_vr(text.trim()).ok()?;
-    let alternatives = if tag_edit::parse_tag(tag_text).is_ok() {
-        Vec::new()
-    } else {
-        tag_search::lookup(tag_text, |entry| is_addable_entry(entry, None)).map_or_else(Vec::new, |(_, a)| a)
-    };
-    let name = StandardDataDictionary.by_tag(tag).map_or("<unknown>", |entry| entry.alias);
-    let mut hint = format!("→ {name} {tag} {vr}");
-    if !alternatives.is_empty() {
-        hint.push_str(&format!("  · also {}", alternatives.join(", ")));
-    }
-    Some(hint)
-}
-
 /// Parses `<tag or keyword> [VR]` (keywords case-insensitive and fuzzy, see `tag_search`); without a VR the
 /// dictionary's VR is used.
 pub fn parse_tag_and_vr(text: &str) -> Result<(Tag, VR), String> {
@@ -181,7 +199,7 @@ pub fn parse_tag_and_vr(text: &str) -> Result<(Tag, VR), String> {
     let (tag, entry) = match tag_edit::parse_tag(tag_text) {
         Ok(tag) => (tag, dict.by_tag(tag)),
         Err(_) => {
-            let (entry, _) = tag_search::lookup(tag_text, |entry| is_addable_entry(entry, explicit_vr))
+            let entry = tag_search::lookup(tag_text, |entry| is_addable_entry(entry, explicit_vr))
                 .ok_or_else(|| format!("unknown tag or keyword {tag_text:?}, enter (gggg,eeee) or a keyword"))?;
             (entry.tag.inner(), Some(entry))
         }
@@ -212,10 +230,41 @@ mod tests {
         assert_eq!(parse_tag_and_vr("patientname"), Ok((tags::PATIENT_NAME, VR::PN)));
         assert_eq!(parse_tag_and_vr("series desc SH"), Ok((tags::SERIES_DESCRIPTION, VR::SH)));
         assert!(parse_tag_and_vr("0010,0020 XX").unwrap_err().contains("unknown VR"));
-        let hint = resolution_hint("pat id").unwrap();
-        assert!(hint.starts_with("→ PatientID (0010,0020) LO  · also "), "{hint}");
-        assert_eq!(resolution_hint("PatientID").as_deref(), Some("→ PatientID (0010,0020) LO"));
-        assert_eq!(resolution_hint("zzzzqqq"), None);
+    }
+
+    fn hint_text(add: &TagAdd) -> String {
+        add.hint()
+            .map(|line| line.spans.iter().map(|span| span.content.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn press(add: &mut TagAdd, code: KeyCode, modifiers: KeyModifiers) -> State {
+        add.handle_key_event(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn matches_are_chosen_with_ctrl_n_p_and_arrows() {
+        let mut add = TagAdd::new("file.dcm".to_string());
+        add.handle_paste("pat id");
+        let matches = add.matches.clone();
+        assert!(
+            hint_text(&add).starts_with(&format!("→ PatientID (0010,0020) LO  ↑↓ 1/{}  PatientID · ", matches.len())),
+            "{}",
+            hint_text(&add)
+        );
+        press(&mut add, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut add, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        press(&mut add, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(hint_text(&add).starts_with(&format!("→ {} ", matches[1])), "{}", hint_text(&add));
+        let expected = parse_tag_and_vr(matches[1]).unwrap();
+        assert!(matches!(press(&mut add, KeyCode::Enter, KeyModifiers::NONE), State::Confirmed(tag, vr) if (tag, vr) == expected));
+
+        let mut add = TagAdd::new("file.dcm".to_string());
+        add.handle_paste("PatientID");
+        assert_eq!(hint_text(&add), "→ PatientID (0010,0020) LO");
+        let mut add = TagAdd::new("file.dcm".to_string());
+        add.handle_paste("zzzzqqq");
+        assert_eq!(hint_text(&add), "");
     }
 
     #[test]

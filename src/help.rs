@@ -242,6 +242,7 @@ Multi-edit:
   ↑/↓/page-up/down     - Scroll the preview
   j/k                  - Scroll the preview (outside text fields)
   ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)
+  ↑/↓/ctrl+n/ctrl+p    - In the tag field: choose among the matching keywords (also when adding with a)
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 

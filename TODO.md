@@ -16,10 +16,10 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
-- [ ] Fuzzy tag search: cycle through the matches with ctrl+n/p and ↑/↓ while the tag field has focus (multi-edit and add) (in progress: dcmtagger-tag-cycle)
 
 ## Done
 
+- [x] Fuzzy tag search: cycle through the matches with ctrl+n/p and ↑/↓ while the tag field has focus (multi-edit and add)
 - [x] Multi-edit/add: tag keyword search case-insensitive and fuzzy (`pat id` finds PatientID)
 - [x] Undo back to the saved state leaves files marked modified; compare with the state at load/last save
 - [x] Title: drop the input path chip (overlaps the right title, the root node shows the path anyway)

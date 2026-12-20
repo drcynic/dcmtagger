@@ -115,7 +115,7 @@ Instance UID cannot be deleted.
 of its file (switchable to its study or the directory/hierarchy node above the file); on a tag header (sort orders 2 and 3)
 it is the whole series; on any other node the tag is typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
 scope is the files below the node. Keywords are found case-insensitively and fuzzy (`pat id` finds PatientID); the popup
-shows the match and up to three alternatives, the same applies to `a`. Modes: the same value for all files, a sequence (start + step, ordered by
+shows the chosen match and others to choose from with `↑`/`↓` or `ctrl+n`/`ctrl+p`; the same applies to `a`. Modes: the same value for all files, a sequence (start + step, ordered by
 InstanceNumber, tree order or slice position; text VRs put `{n}` where the counter goes) or the slice position
 (ImagePositionPatient projected onto the normal of ImageOrientationPatient, for DS/FL/FD). For numeric elements with
 several values (e.g. ImagePositionPatient) start and step have one `\`-separated value each (start: the first file's
@@ -129,6 +129,7 @@ change are skipped.
   ↑/↓/page-up/down     - Scroll the preview
   j/k                  - Scroll the preview (outside text fields)
   ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)
+  ↑/↓/ctrl+n/ctrl+p    - In the tag field: choose among the matching keywords (also when adding with a)
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 ```

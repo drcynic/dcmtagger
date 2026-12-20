@@ -1,27 +1,73 @@
 use dicom_core::dictionary::{DataDictionary, DataDictionaryEntryRef};
 use dicom_dictionary_std::StandardDataDictionary;
+use ratatui::style::Modifier;
+use ratatui::text::Span;
 
 use crate::tag_keywords::KEYWORDS;
+use crate::theme;
 
 pub type Entry = &'static DataDictionaryEntryRef<'static>;
 
-const MAX_ALTERNATIVES: usize = 3;
+/// Matches offered for choosing with ctrl+n/p or ↑/↓.
+const MAX_MATCHES: usize = 10;
+const SHOWN_MATCHES: usize = 4;
 
 static DICT: StandardDataDictionary = StandardDataDictionary;
 
-/// The entry of the exact keyword `text`, else of the best search match accepted by `usable`, with up to three other
-/// usable matches (none for an exact keyword).
-pub fn lookup(text: &str, usable: impl Fn(Entry) -> bool) -> Option<(Entry, Vec<&'static str>)> {
-    if let Some(entry) = DICT.by_name(text.trim()) {
-        return Some((entry, Vec::new()));
+/// The usable matches of a fuzzy keyword input, best first; empty for an exact keyword or a hex tag.
+pub fn matches(text: &str, usable: impl Fn(Entry) -> bool) -> Vec<&'static str> {
+    let text = text.trim();
+    if DICT.by_name(text).is_some() || crate::tag_edit::parse_tag(text).is_ok() {
+        return Vec::new();
     }
-    let mut candidates = search(text)
+    search(text)
         .into_iter()
-        .filter_map(|keyword| DICT.by_name(keyword))
-        .filter(|&entry| usable(entry));
-    let best = candidates.next()?;
-    let alternatives = candidates.take(MAX_ALTERNATIVES).map(|entry| entry.alias).collect();
-    Some((best, alternatives))
+        .filter(|keyword| DICT.by_name(keyword).is_some_and(&usable))
+        .take(MAX_MATCHES)
+        .collect()
+}
+
+/// The entry of the exact keyword `text`, else of the best usable match.
+pub fn lookup(text: &str, usable: impl Fn(Entry) -> bool) -> Option<Entry> {
+    DICT.by_name(text.trim())
+        .or_else(|| matches(text, usable).first().and_then(|keyword| DICT.by_name(keyword)))
+}
+
+/// The chosen match after a step of `delta`, wrapping around.
+pub fn step_choice(choice: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (choice as isize + delta).rem_euclid(count as isize) as usize
+}
+
+/// Position of the chosen match and up to four matches around it, the chosen one highlighted.
+pub fn match_spans(matches: &[&'static str], choice: usize) -> Vec<Span<'static>> {
+    if matches.len() < 2 {
+        return Vec::new();
+    }
+    let start = choice
+        .saturating_sub(SHOWN_MATCHES - 1)
+        .min(matches.len().saturating_sub(SHOWN_MATCHES));
+    let mut spans = vec![Span::styled(format!("  ↑↓ {}/{}  ", choice + 1, matches.len()), theme::muted())];
+    if start > 0 {
+        spans.push(Span::styled("… ", theme::muted()));
+    }
+    for (index, keyword) in matches.iter().enumerate().skip(start).take(SHOWN_MATCHES) {
+        if index > start {
+            spans.push(Span::styled(" · ", theme::muted()));
+        }
+        let style = if index == choice {
+            theme::accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            theme::muted()
+        };
+        spans.push(Span::styled(*keyword, style));
+    }
+    if start + SHOWN_MATCHES < matches.len() {
+        spans.push(Span::styled(" …", theme::muted()));
+    }
+    spans
 }
 
 /// Dictionary keywords matching `query`, best first: case-insensitive, spaces ignored for exact and prefix matches,
@@ -103,13 +149,43 @@ mod tests {
     }
 
     #[test]
-    fn lookup_prefers_exact_keywords_and_skips_unusable_matches() {
-        let (entry, alternatives) = lookup("PatientID", |_| true).unwrap();
-        assert_eq!((entry.alias, alternatives.len()), ("PatientID", 0));
-        let (entry, alternatives) = lookup("pat id", |entry| entry.alias != "PatientID").unwrap();
-        assert_ne!(entry.alias, "PatientID");
-        assert!(!alternatives.contains(&"PatientID") && alternatives.len() <= 3, "{alternatives:?}");
+    fn lookup_prefers_exact_keywords_and_matches_skip_unusable_entries() {
+        assert_eq!(lookup("PatientID", |_| true).unwrap().alias, "PatientID");
+        assert!(matches("PatientID", |_| true).is_empty());
+        assert!(matches("0010,0020", |_| true).is_empty());
+        let found = matches("pat id", |entry| entry.alias != "PatientID");
+        assert!(
+            !found.contains(&"PatientID") && !found.is_empty() && found.len() <= MAX_MATCHES,
+            "{found:?}"
+        );
+        assert_eq!(lookup("pat id", |entry| entry.alias != "PatientID").unwrap().alias, found[0]);
         assert!(lookup("zzzzqqq", |_| true).is_none());
+    }
+
+    #[test]
+    fn choice_wraps_and_the_shown_window_follows_it() {
+        assert_eq!(step_choice(0, -1, 5), 4);
+        assert_eq!(step_choice(4, 1, 5), 0);
+        assert_eq!(step_choice(0, 1, 0), 0);
+        let found = matches("pat", |_| true);
+        let text = |choice| {
+            match_spans(&found, choice)
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>()
+        };
+        assert!(
+            text(0).starts_with(&format!("  ↑↓ 1/{}  {} · ", found.len(), found[0])),
+            "{}",
+            text(0)
+        );
+        assert!(
+            text(6).contains(found[6]) && !text(6).contains(&format!(" {} ", found[0])),
+            "{}",
+            text(6)
+        );
+        assert!(text(6).starts_with(&format!("  ↑↓ 7/{}  … ", found.len())), "{}", text(6));
+        assert!(match_spans(&found[..1], 0).is_empty());
     }
 
     #[test]

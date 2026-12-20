@@ -396,25 +396,20 @@ fn is_settable_entry(entry: tag_search::Entry) -> bool {
     group != 0x0002 && group != 0xFFFE && entry.vr.exact().is_some_and(is_editable_vr)
 }
 
-/// Other keywords matching a fuzzy tag input (empty for hex tags and exact keywords).
-pub fn tag_alternatives(text: &str) -> Vec<&'static str> {
-    if tag_edit::parse_tag(text.trim()).is_ok() {
-        return Vec::new();
-    }
-    tag_search::lookup(text, is_settable_entry)
-        .map(|(_, alternatives)| alternatives)
-        .unwrap_or_default()
+/// The keywords a fuzzy tag input matches (empty for hex tags and exact keywords).
+pub fn tag_matches(text: &str) -> Vec<&'static str> {
+    tag_search::matches(text, is_settable_entry)
 }
 
-/// Resolves `gggg,eeee`, `(gggg,eeee)`, `ggggeeee` or a dictionary keyword (case-insensitive and fuzzy, see `tag_search`); the VR comes from the dictionary (`None` for
-/// tags it does not know).
+/// Resolves `gggg,eeee`, `(gggg,eeee)`, `ggggeeee` or a dictionary keyword (case-insensitive and fuzzy, see
+/// `tag_search`); the VR comes from the dictionary (`None` for tags it does not know).
 pub fn resolve_tag(text: &str) -> Result<(Tag, Option<VR>, String), String> {
     let text = text.trim();
     let dict = StandardDataDictionary;
     let (tag, entry) = match tag_edit::parse_tag(text) {
         Ok(tag) => (tag, dict.by_tag(tag)),
         Err(_) => {
-            let (entry, _) = tag_search::lookup(text, is_settable_entry)
+            let entry = tag_search::lookup(text, is_settable_entry)
                 .ok_or_else(|| format!("unknown tag or keyword {text:?}, enter (gggg,eeee) or a keyword"))?;
             (entry.tag.inner(), Some(entry))
         }
@@ -481,7 +476,8 @@ pub struct MultiEdit {
     target: Result<TargetTag, String>,
     /// Only for a selection without a tag: the tag is typed in.
     tag_input: Option<TextArea<'static>>,
-    tag_alternatives: Vec<&'static str>,
+    tag_matches: Vec<&'static str>,
+    tag_choice: usize,
     scopes: Vec<ScopeOption>,
     scope_index: usize,
     mode: ValueMode,
@@ -545,7 +541,8 @@ impl MultiEdit {
         };
         let mut multi_edit = Self {
             tag_input: element.is_none().then(|| text_area("")),
-            tag_alternatives: Vec::new(),
+            tag_matches: Vec::new(),
+            tag_choice: 0,
             focus: if element.is_none() { Field::Tag } else { Field::Mode },
             target,
             scopes: unique_scopes,
@@ -694,6 +691,12 @@ impl MultiEdit {
             KeyCode::Char('m') if ctrl => return self.try_apply(data),
             KeyCode::Tab => self.move_focus(1),
             KeyCode::BackTab => self.move_focus(-1),
+            KeyCode::Char('p') | KeyCode::Up if self.choosing_tag() && (ctrl || key_event.code == KeyCode::Up) => {
+                self.choose_tag_match(-1, data)
+            }
+            KeyCode::Char('n') | KeyCode::Down if self.choosing_tag() && (ctrl || key_event.code == KeyCode::Down) => {
+                self.choose_tag_match(1, data)
+            }
             KeyCode::Char('p') if ctrl => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char('n') if ctrl => self.scroll = self.scroll.saturating_add(1),
             KeyCode::Char('k') if vim => self.scroll = self.scroll.saturating_sub(1),
@@ -747,6 +750,11 @@ impl MultiEdit {
         self.update_preview(data);
     }
 
+    /// The tag field is focused and its input matches several keywords: ctrl+n/p and ↑/↓ choose among them.
+    fn choosing_tag(&self) -> bool {
+        self.focus == Field::Tag && self.tag_matches.len() > 1
+    }
+
     fn is_choice_focused(&self) -> bool {
         matches!(self.focus, Field::Scope | Field::Mode | Field::Order | Field::AddMissing)
     }
@@ -783,8 +791,20 @@ impl MultiEdit {
 
     fn update_target(&mut self, data: &DicomData) {
         let text = self.tag_input.as_ref().map(text_of).unwrap_or_default();
-        self.tag_alternatives = tag_alternatives(&text);
-        self.target = resolve_tag(&text).and_then(|(tag, vr, name)| {
+        self.tag_matches = tag_matches(&text);
+        self.tag_choice = 0;
+        self.resolve_target(&text, data);
+    }
+
+    fn choose_tag_match(&mut self, delta: isize, data: &DicomData) {
+        self.tag_choice = tag_search::step_choice(self.tag_choice, delta, self.tag_matches.len());
+        let text = self.tag_input.as_ref().map(text_of).unwrap_or_default();
+        self.resolve_target(&text, data);
+    }
+
+    fn resolve_target(&mut self, text: &str, data: &DicomData) {
+        let text = self.tag_matches.get(self.tag_choice).copied().unwrap_or(text);
+        self.target = resolve_tag(text).and_then(|(tag, vr, name)| {
             let existing = self.files().iter().find_map(|file| data.dataset(file)?.element(tag).ok());
             if let Some(existing) = existing
                 && !is_editable_vr(existing.vr())
@@ -965,12 +985,7 @@ impl MultiEdit {
                     input.render(input_area, buf);
                     if let Ok(target) = &self.target {
                         let mut line = target_line(target);
-                        if !self.tag_alternatives.is_empty() {
-                            line.push_span(Span::styled(
-                                format!("  · also {}", self.tag_alternatives.join(", ")),
-                                theme::muted(),
-                            ));
-                        }
+                        line.spans.extend(tag_search::match_spans(&self.tag_matches, self.tag_choice));
                         line.render(info_area, buf);
                     }
                 }
@@ -1420,22 +1435,35 @@ mod tests {
     }
 
     #[test]
-    fn typed_tag_is_found_case_insensitively_and_fuzzy_with_alternatives_shown() {
+    fn typed_tag_is_found_fuzzy_and_matches_are_chosen_with_ctrl_n_p_and_arrows() {
         assert_eq!(resolve_tag("pat id").unwrap().2, "PatientID");
         assert_eq!(resolve_tag("slicelocation").unwrap().2, "SliceLocation");
         assert_eq!(resolve_tag("slice thick").unwrap().2, "SliceThickness");
-        assert!(tag_alternatives("SliceLocation").is_empty());
-        assert!(tag_alternatives("0020,1041").is_empty());
+        assert!(tag_matches("SliceLocation").is_empty());
+        assert!(tag_matches("0020,1041").is_empty());
         let mut edit = popup(None);
         type_text(&mut edit, "pat id");
+        let matches = edit.tag_matches.clone();
+        assert_eq!(matches[0], "PatientID");
         assert_eq!(edit.target.as_ref().unwrap().tag, tags::PATIENT_ID);
-        let area = Rect::new(0, 0, 160, 30);
+        press_ctrl(&mut edit, 'n');
+        assert_eq!(edit.target.as_ref().unwrap().name, matches[1]);
+        press(&mut edit, KeyCode::Down);
+        assert_eq!(edit.target.as_ref().unwrap().name, matches[2]);
+        press(&mut edit, KeyCode::Up);
+        press_ctrl(&mut edit, 'p');
+        assert_eq!(edit.target.as_ref().unwrap().name, "PatientID");
+        press(&mut edit, KeyCode::Up);
+        assert_eq!(edit.target.as_ref().unwrap().name, *matches.last().unwrap(), "wraps around");
+        let area = Rect::new(0, 0, 200, 30);
         let mut buf = Buffer::empty(area);
         edit.render(area, &mut buf);
         let text: String = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
             .collect();
-        assert!(text.contains("PatientID") && text.contains("· also "), "{text}");
+        assert!(text.contains(&format!("↑↓ {}/{}", matches.len(), matches.len())), "{text}");
+        type_text(&mut edit, "e");
+        assert_eq!(edit.tag_choice, 0, "typing starts with the best match again");
     }
 
     #[test]
