@@ -549,3 +549,16 @@ fn title_shows_no_input_path() {
     assert!(!title.contains("dir"), "{title}");
     assert!(title.contains("dcmtagger"), "{title}");
 }
+
+#[test]
+fn undo_of_a_move_leaves_no_file_modified_and_redo_marks_them_again() {
+    let mut app = app();
+    mark_roe_and_select_doe(&mut app);
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(app.modified_files.len(), 2);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.modified_files.is_empty(), "{:?}", app.modified_files);
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(app.modified_files.len(), 2);
+}

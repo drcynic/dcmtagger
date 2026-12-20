@@ -10,7 +10,7 @@ use std::{fmt, fs, thread};
 
 use anyhow::{Context, Result, bail};
 use dicom_core::header::Header;
-use dicom_core::{Length, Tag};
+use dicom_core::{Length, PrimitiveValue, Tag};
 use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
 
@@ -488,6 +488,10 @@ impl DicomData {
         Ok(())
     }
 
+    pub fn shared_dataset(&self, key: &str) -> Option<&Arc<FileDicomObject<InMemDicomObject>>> {
+        self.datasets_by_filename.get(key)
+    }
+
     pub fn tail_filter(&self, key: &str) -> Option<&Arc<TailFilter>> {
         self.tail_filters.get(key)
     }
@@ -824,6 +828,45 @@ pub const STUDY_LAYOUT_TAGS: [Tag; 11] = [
 ];
 
 /// String value without surrounding whitespace and `\0` padding; `None` if missing or empty.
+/// Equality of file meta and elements; `PartialEq` of dicom-core 0.10 treats two undefined lengths as different (like NaN),
+/// so sequences never compare equal.
+pub fn same_file_object(a: &FileDicomObject<InMemDicomObject>, b: &FileDicomObject<InMemDicomObject>) -> bool {
+    a.meta() == b.meta() && same_object(a, b)
+}
+
+fn same_object(a: &InMemDicomObject, b: &InMemDicomObject) -> bool {
+    a.iter().count() == b.iter().count() && a.iter().zip(b.iter()).all(|(x, y)| same_element(x, y))
+}
+
+fn same_element(a: &TagElement, b: &TagElement) -> bool {
+    use dicom_core::DicomValue;
+    let (x, y) = (a.header(), b.header());
+    let same_len = x.len.get() == y.len.get();
+    x.tag == y.tag
+        && x.vr == y.vr
+        && match (a.value(), b.value()) {
+            (DicomValue::Primitive(x), DicomValue::Primitive(y)) => x == y || same_padded_strings(x, y),
+            (DicomValue::Sequence(x), DicomValue::Sequence(y)) => {
+                same_len && x.items().len() == y.items().len() && x.items().iter().zip(y.items()).all(|(i, j)| same_object(i, j))
+            }
+            (DicomValue::PixelSequence(x), DicomValue::PixelSequence(y)) => {
+                same_len && x.offset_table() == y.offset_table() && x.fragments() == y.fragments()
+            }
+            _ => false,
+        }
+}
+
+/// Strings that differ only in trailing padding (space or NUL) are written identically.
+fn same_padded_strings(x: &PrimitiveValue, y: &PrimitiveValue) -> bool {
+    let is_text = |v: &PrimitiveValue| matches!(v, PrimitiveValue::Str(_) | PrimitiveValue::Strs(_));
+    if !is_text(x) || !is_text(y) {
+        return false;
+    }
+    let (x, y) = (x.to_multi_str(), y.to_multi_str());
+    let trim = |s: &String| s.trim_end_matches([' ', '\0']).to_string();
+    x.len() == y.len() && x.iter().map(trim).eq(y.iter().map(trim))
+}
+
 pub fn trimmed_string(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
     let value = dataset.element(tag).ok()?.to_str().ok()?;
     let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());

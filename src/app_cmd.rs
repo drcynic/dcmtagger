@@ -105,6 +105,7 @@ impl BatchEditCmd {
                 tag: change.tag,
                 filename: change.filename.as_str().into(),
             };
+            app.remember_saved_state(&change.filename);
             let Some(dataset) = app.dicom_data.dicom_obj_for_source_mut(&source) else {
                 continue;
             };
@@ -126,12 +127,13 @@ impl BatchEditCmd {
             } else {
                 (&change.new_meta, &change.new_tail_filter)
             };
+            app.remember_saved_state(&change.filename);
             app.dicom_data.set_file_state(&change.filename, meta.clone(), tail_filter.clone());
             files.insert(change.filename.as_str());
         }
         for file in &files {
             app.refresh_image_dataset(file);
-            app.modified_files.insert(file.to_string());
+            app.update_modified(file);
         }
         app.refresh_after_batch(&sources, structural);
         app.clear_hierarchy_state();

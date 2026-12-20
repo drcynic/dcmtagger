@@ -282,6 +282,12 @@ enum HierarchyKey {
     Other { first_file: Arc<str>, depth: usize },
 }
 
+#[derive(Debug)]
+struct SavedFileState {
+    dataset: Arc<FileDicomObject<InMemDicomObject>>,
+    tail_filter: Option<Arc<deid::TailFilter>>,
+}
+
 /// Selection and open nodes of a tree, restorable in a rebuilt tree.
 #[derive(Debug, Default)]
 struct TreeState {
@@ -496,6 +502,8 @@ pub struct App<'a> {
     /// Kept across playbacks.
     cine_rate: CineRate,
     pub modified_files: BTreeSet<String>,
+    /// State at load or last save of the files changed since, to tell when undo restores it.
+    saved_states: HashMap<String, SavedFileState>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     /// Original → new UIDs of all anonymizations in this session.
     deid_uids: deid::UidMap,
@@ -2256,7 +2264,10 @@ impl<'a> App<'a> {
         let total = self.modified_files.len();
         let mut failures = Vec::new();
         self.modified_files.retain(|filename| match self.dicom_data.save_file(filename) {
-            Ok(()) => false,
+            Ok(()) => {
+                self.saved_states.remove(filename);
+                false
+            }
             Err(e) => {
                 failures.push(format!("{filename} ({e:#})"));
                 true
@@ -2268,6 +2279,43 @@ impl<'a> App<'a> {
             self.info(format!("Saved {saved} file(s)"));
         } else {
             self.error(format!("Saved {saved} of {total} file(s), failed: {}", failures.join("; ")));
+        }
+    }
+
+    /// Call before the first change of `file` since loading or saving it.
+    pub fn remember_saved_state(&mut self, file: &str) {
+        if self.saved_states.contains_key(file) || self.modified_files.contains(file) {
+            return;
+        }
+        let Some(dataset) = self.dicom_data.shared_dataset(file) else {
+            return;
+        };
+        let state = SavedFileState {
+            dataset: Arc::clone(dataset),
+            tail_filter: self.dicom_data.tail_filter(file).cloned(),
+        };
+        self.saved_states.insert(file.to_string(), state);
+    }
+
+    /// Marks `file` as modified unless it equals its state at load or last save again.
+    pub fn update_modified(&mut self, file: &str) {
+        let unchanged = self.saved_states.get(file).is_some_and(|saved| {
+            let same_tail = match (&saved.tail_filter, self.dicom_data.tail_filter(file)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            same_tail
+                && self
+                    .dicom_data
+                    .shared_dataset(file)
+                    .is_some_and(|current| Arc::ptr_eq(current, &saved.dataset) || dicom::same_file_object(current, &saved.dataset))
+        });
+        if unchanged {
+            self.saved_states.remove(file);
+            self.modified_files.remove(file);
+        } else {
+            self.modified_files.insert(file.to_string());
         }
     }
 
@@ -4842,6 +4890,28 @@ mod tests {
         let old_element = app.dicom_data.dicom_obj_for_source(&source).unwrap().element(tag).unwrap().clone();
         let new_element = crate::dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::from(value));
         app.execute_cmd(Box::new(BatchEditCmd::single(filename.to_string(), old_element, new_element)));
+    }
+
+    #[test]
+    fn files_are_modified_only_while_they_differ_from_the_saved_state() {
+        let mut app = new_app("testdata");
+        let original = app
+            .dicom_data
+            .dataset("test.dcm")
+            .unwrap()
+            .element(tags::PATIENT_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        edit_element(&mut app, "test.dcm", tags::PATIENT_NAME, VR::PN, "Changed^Name");
+        assert_eq!(app.modified_files, BTreeSet::from(["test.dcm".to_string()]));
+        app.undo_cmd();
+        assert!(app.modified_files.is_empty());
+        app.redo_cmd();
+        assert_eq!(app.modified_files.len(), 1);
+        edit_element(&mut app, "test.dcm", tags::PATIENT_NAME, VR::PN, &original);
+        assert!(app.modified_files.is_empty(), "editing the value back restores the saved state");
     }
 
     fn selected_source(app: &App) -> Option<(dicom_core::Tag, String)> {

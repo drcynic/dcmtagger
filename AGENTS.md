@@ -241,8 +241,9 @@ src/
   (`BatchEditCmd::with_file_changes`, used by anonymization; applied via `DicomData::set_file_state`).
 - `BatchEditCmd { label, changes: Vec<ElementChange>, select_file, file_changes }` (`new(label, changes)`, `single(filename, old, new)` for one replacement,
   `with_selection(file)`: if the selection was outside the file subtrees, select the parent of that file's node afterwards) is the
-  only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both mark
-  the files modified, refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
+  only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both update
+  `modified_files` (a file is modified only while it differs from its state at load/last save, kept in `App::saved_states` and
+  compared with `dicom::same_file_object`, which ignores string padding and works around `Length::Undefined != Length::Undefined`), refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
   (`Update: applied <label>` / `Undo: reverted <label>`). Build the changes with the real old elements and skip files whose value would not
   change, so undo restores exactly and untouched files are not marked modified.
 - `App::refresh_after_batch(sources: &[TagSource], structural)`: bumps the prebuild generation once, refreshes or drops the cached trees,

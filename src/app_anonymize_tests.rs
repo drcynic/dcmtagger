@@ -228,3 +228,15 @@ fn clean_descriptors_shows_the_review_list_after_applying() {
     assert!(matches!(app.mode, Mode::Browse));
     assert_eq!(app.modified_files.len(), 2);
 }
+
+#[test]
+fn undo_of_an_anonymization_leaves_no_file_modified() {
+    let dir = temp_copy_of_testdata("undo-modified");
+    let mut app = app(&dir);
+    select_root(&mut app);
+    press(&mut app, KeyCode::Char('A'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modified_files.len(), 2);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.modified_files.is_empty(), "{:?}", app.modified_files);
+}
