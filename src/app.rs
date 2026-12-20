@@ -470,6 +470,9 @@ pub struct App<'a> {
     move_confirmation_pending: Option<MoveKind>,
     show_debug_info: bool,
     show_image: bool,
+    hide_overlays: bool,
+    /// Set when the shown image must be uploaded again without decoding, applied by the next `update_image`.
+    reupload_image: bool,
     /// File and frame whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
     shown_image: Option<ImageKey>,
     shown_image_frames: u32,
@@ -788,6 +791,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('V') => self.toggle_visual_block(),
                 KeyCode::Esc => self.clear_visual_or_move_mark(),
                 KeyCode::Char('I') => self.toggle_images(),
+                KeyCode::Char('O') => self.toggle_overlays(),
                 KeyCode::Tab => self.enter_image_mode(),
                 KeyCode::Char(',') => self.step_frame(-1),
                 KeyCode::Char('.') => self.step_frame(1),
@@ -802,6 +806,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('I') => self.toggle_images(),
+                KeyCode::Char('O') => self.toggle_overlays(),
                 KeyCode::Left | KeyCode::Char('h') => self.pan_image(-1.0, 0.0),
                 KeyCode::Right | KeyCode::Char('l') => self.pan_image(1.0, 0.0),
                 KeyCode::Up | KeyCode::Char('k') => self.pan_image(0.0, -1.0),
@@ -1893,6 +1898,12 @@ impl<'a> App<'a> {
         }
     }
 
+    fn toggle_overlays(&mut self) {
+        self.hide_overlays = !self.hide_overlays;
+        self.info(format!("Overlays toggled to: {}", !self.hide_overlays));
+        self.reupload_image = self.decoded_image.as_ref().is_some_and(|decoded| !decoded.overlays.is_empty());
+    }
+
     fn invalidate_image(&mut self) {
         self.shown_image = None;
         self.decoded_image = None;
@@ -2145,8 +2156,11 @@ impl<'a> App<'a> {
                 self.shown_image = Some(key);
             }
         }
+        let reupload = std::mem::take(&mut self.reupload_image);
         if let Some(window) = self.pending_window.take() {
             self.set_window(window, out);
+        } else if reupload && self.decoded_image.is_some() {
+            self.upload_decoded_image(out);
         }
         if self.playback.is_none() && self.image.is_downscaled() && self.decoded_image.is_some() {
             self.upload_decoded_image(out);
@@ -2203,7 +2217,7 @@ impl<'a> App<'a> {
     /// full resolution once playback stops, so zoom and pan work without re-uploads again.
     fn upload_decoded_image(&mut self, out: &mut impl io::Write) {
         let Some(decoded) = &self.decoded_image else { return };
-        let full = decoded.to_rgb();
+        let full = decoded.to_rgb_with(!self.hide_overlays);
         let (width, height) = (full.width, full.height);
         let rgb = match self.playback.and_then(|_| self.cine_upload_size(width, height)) {
             Some((w, h)) => kitty_image::downscale_rgb(&full, w, h),
@@ -2635,6 +2649,9 @@ impl<'a> App<'a> {
                     format_window_value(decoded.window.center),
                     format_window_value(decoded.window.width)
                 );
+            }
+            if !decoded.overlays.is_empty() {
+                title += if self.hide_overlays { " overlay off " } else { " overlay " };
             }
             title += &format!(" zoom {:.1}x ", self.image_view.zoom);
         }
@@ -3441,6 +3458,7 @@ mod tests {
                 voi_function: kitty_image::VoiFunction::Linear,
                 voi_lut: None,
                 note: None,
+                overlays: Vec::new(),
             }),
             ..Default::default()
         };
@@ -3799,6 +3817,34 @@ mod tests {
         };
         let rows = render_image_panel_rows(&app, Rect::new(0, 0, 60, 10));
         assert!(rows[0].contains(" Image ") && !rows[0].contains("W/L"), "{rows:#?}");
+    }
+
+    #[test]
+    fn overlay_key_toggles_overlays_and_reuploads() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Char('O'));
+        assert!(app.hide_overlays && !app.reupload_image, "nothing to re-upload without overlays");
+        assert_eq!(update(&mut app), "");
+        press(&mut app, KeyCode::Char('O'));
+        assert!(!app.hide_overlays);
+
+        app.decoded_image.as_mut().unwrap().overlays = vec![kitty_image::OverlayLayer {
+            group: 0x6000,
+            pixels: vec![0],
+        }];
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 80, 10));
+        assert!(rows[0].contains(" overlay ") && !rows[0].contains("overlay off"), "{rows:#?}");
+        let visible = app.decoded_image.as_ref().unwrap().to_rgb_with(true);
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('O'));
+        assert!(app.hide_overlays && matches!(app.mode, Mode::Image));
+        assert_eq!(status_text(&app), "Overlays toggled to: false");
+        assert!(!update(&mut app).is_empty(), "the image is uploaded again");
+        assert_eq!(update(&mut app), "", "only once");
+        assert_ne!(app.decoded_image.as_ref().unwrap().to_rgb_with(!app.hide_overlays), visible);
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 80, 10));
+        assert!(rows[0].contains("overlay off"), "{rows:#?}");
     }
 
     #[test]

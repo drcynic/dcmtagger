@@ -624,6 +624,8 @@ pub struct DecodedImage {
     pub voi_lut: Option<Arc<LutTable>>,
     /// Dataset features that are ignored, e.g. an invalid VOI LUT; the image is shown anyway.
     pub note: Option<String>,
+    /// Overlay planes (60xx) of this frame, drawn over the windowed image by `to_rgb`.
+    pub overlays: Vec<OverlayLayer>,
 }
 
 impl DecodedImage {
@@ -633,6 +635,7 @@ impl DecodedImage {
         let mut notes = Vec::new();
         if color.is_color() {
             let frame = decode_frame_for(source, frame_index, &color, &mut notes)?;
+            let overlays = frame_overlays(source, frame_index, &mut notes);
             return Ok(Self {
                 frame,
                 window: COLOR_WINDOW,
@@ -642,11 +645,13 @@ impl DecodedImage {
                 voi_function: VoiFunction::Linear,
                 voi_lut: None,
                 note: joined_notes(notes),
+                overlays,
             });
         }
 
         let frame = decode_monochrome_frame(source, frame_index, &mut notes)?;
         let (voi, _) = frame_voi(dataset, frame_index, &mut notes);
+        let overlays = frame_overlays(source, frame_index, &mut notes);
         let (window, voi_function) = voi.window.unwrap_or_else(|| {
             (
                 min_max_fallback_window(frame_index, &frame, || decode_frame(source, 0)),
@@ -662,6 +667,7 @@ impl DecodedImage {
             voi_function,
             voi_lut: voi.lut,
             note: joined_notes(notes),
+            overlays,
         })
     }
 
@@ -681,6 +687,7 @@ impl DecodedImage {
             voi_function: self.voi_function,
             voi_lut: self.voi_lut.clone(),
             note: self.note.clone(),
+            overlays: frame_overlays(source, frame_index, &mut Vec::new()),
         };
         if !self.color.is_color()
             && let (voi, true) = frame_voi(dataset, frame_index, &mut Vec::new())
@@ -706,8 +713,13 @@ impl DecodedImage {
         self.voi_lut.is_some() && self.window == self.default_window
     }
 
+    #[cfg(test)]
     pub fn to_rgb(&self) -> RgbImage {
-        let rgb = match &self.color {
+        self.to_rgb_with(true)
+    }
+
+    pub fn to_rgb_with(&self, overlays: bool) -> RgbImage {
+        let mut rgb: Vec<u8> = match &self.color {
             ColorModel::Monochrome => {
                 let gray = match self.voi_lut.as_deref().filter(|_| self.uses_voi_lut()) {
                     Some(lut) => apply_voi_lut(&self.frame, lut, self.invert),
@@ -723,12 +735,156 @@ impl DecodedImage {
                 .collect(),
             ColorModel::Rgb | ColorModel::YbrFull => self.frame.values.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect(),
         };
+        if overlays {
+            for layer in &self.overlays {
+                let color = layer.color();
+                for &pixel in &layer.pixels {
+                    let start = pixel as usize * 3;
+                    if let Some(cell) = rgb.get_mut(start..start + 3) {
+                        cell.copy_from_slice(&color);
+                    }
+                }
+            }
+        }
         RgbImage {
             width: self.frame.width,
             height: self.frame.height,
             rgb,
         }
     }
+}
+
+const OVERLAY_COLORS: [[u8; 3]; 4] = [[255, 255, 0], [0, 255, 255], [255, 0, 255], [0, 255, 0]];
+
+/// Image pixels (row-major indices) set by one overlay group for one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayLayer {
+    pub group: u16,
+    pub pixels: Vec<u32>,
+}
+
+impl OverlayLayer {
+    pub fn color(&self) -> [u8; 3] {
+        OVERLAY_COLORS[usize::from((self.group - 0x6000) / 2) % OVERLAY_COLORS.len()]
+    }
+}
+
+/// Overlay planes of the Overlay Plane Module (PS3.3 C.9.2) that apply to `frame_index`; invalid planes are skipped
+/// with a note.
+fn frame_overlays(source: PixelSource, frame_index: u32, notes: &mut Vec<String>) -> Vec<OverlayLayer> {
+    let dataset = source.dataset;
+    let (Some(width), Some(height)) = (optional_uint(dataset, tags::COLUMNS), optional_uint(dataset, tags::ROWS)) else {
+        return Vec::new();
+    };
+    (0x6000u16..=0x601E)
+        .step_by(2)
+        .filter(|&group| has_attribute(dataset, Tag(group, 0x0010)) || has_attribute(dataset, Tag(group, 0x3000)))
+        .filter_map(|group| match overlay_pixels(source, group, (width, height), frame_index) {
+            Ok(pixels) => pixels.map(|pixels| OverlayLayer { group, pixels }),
+            Err(e) => {
+                notes.push(format!("overlay {group:04X}: {e}"));
+                None
+            }
+        })
+        .collect()
+}
+
+/// Rows and columns of the image covered by an overlay of `len` rows (or columns) starting at the 1-based `origin`.
+fn overlay_span(origin: i64, len: u32, image_len: u32) -> std::ops::Range<i64> {
+    let start = (1 - origin).max(0);
+    let end = i64::from(len).min(i64::from(image_len) - (origin - 1));
+    start..end.max(start)
+}
+
+fn overlay_pixels(source: PixelSource, group: u16, (width, height): (u32, u32), frame_index: u32) -> Result<Option<Vec<u32>>, String> {
+    let dataset = source.dataset;
+    let rows = optional_uint(dataset, Tag(group, 0x0010)).ok_or("missing OverlayRows")?;
+    let columns = optional_uint(dataset, Tag(group, 0x0011)).ok_or("missing OverlayColumns")?;
+    let origin = match dataset.element(Tag(group, 0x0050)).map(|e| e.to_multi_int::<i32>()) {
+        Err(_) => [1, 1],
+        Ok(Ok(values)) if values.len() == 2 => [values[0], values[1]],
+        Ok(_) => return Err("invalid OverlayOrigin".to_string()),
+    };
+    let (origin_row, origin_column) = (i64::from(origin[0]), i64::from(origin[1]));
+    let spans = (overlay_span(origin_row, rows, height), overlay_span(origin_column, columns, width));
+    let image_index = |y: i64, x: i64| ((origin_row - 1 + y) * i64::from(width) + origin_column - 1 + x) as u32;
+
+    let Ok(data) = dataset.element(Tag(group, 0x3000)) else {
+        let bits = embedded_overlay_bits(source, group, frame_index)?;
+        let mut pixels = Vec::new();
+        for y in spans.0.clone() {
+            for x in spans.1.clone() {
+                let index = image_index(y, x);
+                if bits(index as usize) {
+                    pixels.push(index);
+                }
+            }
+        }
+        return Ok(Some(pixels));
+    };
+
+    let overlay_frames = optional_uint(dataset, Tag(group, 0x0015));
+    let frame_origin = optional_uint(dataset, Tag(group, 0x0051));
+    let overlay_frame = match (overlay_frames, frame_origin) {
+        // Without these Type 1C attributes the overlay has one frame; it is shown on every frame of the image.
+        (None, None) => 0,
+        _ => match frame_index.checked_sub(frame_origin.unwrap_or(1).max(1) - 1) {
+            Some(k) if k < overlay_frames.unwrap_or(1) => k,
+            _ => return Ok(None),
+        },
+    };
+    let bytes: std::borrow::Cow<[u8]> = match data.value().primitive() {
+        Some(PrimitiveValue::U8(bytes)) => std::borrow::Cow::Borrowed(bytes),
+        Some(PrimitiveValue::U16(words)) => words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        _ => return Err("invalid OverlayData".to_string()),
+    };
+    let plane = u64::from(rows) * u64::from(columns);
+    let needed = plane * u64::from(overlay_frames.unwrap_or(1).max(1));
+    if (bytes.len() as u64) * 8 < needed {
+        return Err(format!(
+            "OverlayData too short ({} bytes, {} needed)",
+            bytes.len(),
+            needed.div_ceil(8)
+        ));
+    }
+    let offset = plane * u64::from(overlay_frame);
+    let mut pixels = Vec::new();
+    for y in spans.0 {
+        for x in spans.1.clone() {
+            let bit = offset + y as u64 * u64::from(columns) + x as u64;
+            if bytes[(bit / 8) as usize] >> (bit % 8) & 1 != 0 {
+                pixels.push(image_index(y, x));
+            }
+        }
+    }
+    Ok(Some(pixels))
+}
+
+/// Retired embedded overlay: bit OverlayBitPosition of each pixel cell outside the stored bits; native monochrome
+/// pixel data only.
+fn embedded_overlay_bits(source: PixelSource, group: u16, frame_index: u32) -> Result<impl Fn(usize) -> bool, String> {
+    let dataset = source.dataset;
+    let layout = pixel_layout(dataset)?;
+    let bits_allocated = optional_uint(dataset, Tag(group, 0x0100)).ok_or("missing OverlayData")?;
+    let bit_position = optional_uint(dataset, Tag(group, 0x0102)).unwrap_or(0);
+    if bits_allocated != layout.bits_allocated {
+        return Err("missing OverlayData".to_string());
+    }
+    let low_stored_bit = layout.high_bit + 1 - layout.bits_stored;
+    if bit_position >= layout.bits_allocated || (low_stored_bit..=layout.high_bit).contains(&bit_position) {
+        return Err(format!("embedded overlay bit {bit_position} not supported"));
+    }
+    let Some(Value::Primitive(pixels)) = dataset.element(tags::PIXEL_DATA).ok().map(|e| e.value()) else {
+        return Err("embedded overlay in compressed pixel data not supported".to_string());
+    };
+    if layout.samples_per_pixel != 1 {
+        return Err("embedded overlay in a color image not supported".to_string());
+    }
+    let samples = native_frame_samples(dataset, &layout, pixels, frame_index)?;
+    let RawSamples::Owned(raw) = samples.raw else {
+        return Err("embedded overlay not supported".to_string());
+    };
+    Ok(move |index: usize| raw.get(index).is_some_and(|&value| value >> bit_position & 1 != 0))
 }
 
 fn joined_notes(notes: Vec<String>) -> Option<String> {
@@ -3520,6 +3676,208 @@ mod tests {
         let image = decode_file(&file, 0).unwrap();
         assert_eq!(image.note, None);
         assert_eq!(image.frame.values, generated_values(1.0, 0.0, 0.0, 0));
+    }
+
+    fn put_overlay(obj: &mut InMemDicomObject, group: u16, size: (u16, u16), origin: [i16; 2], data: &[u8]) {
+        put_us(obj, Tag(group, 0x0010), size.0);
+        put_us(obj, Tag(group, 0x0011), size.1);
+        put_str(obj, Tag(group, 0x0040), VR::CS, "G");
+        obj.put(DataElement::new(Tag(group, 0x0050), VR::SS, PrimitiveValue::from(origin)));
+        put_us(obj, Tag(group, 0x0100), 1);
+        put_us(obj, Tag(group, 0x0102), 0);
+        obj.put(DataElement::new(Tag(group, 0x3000), VR::OB, PrimitiveValue::U8(data.into())));
+    }
+
+    fn overlay_test_image(rows: u16, columns: u16, frames: usize) -> InMemDicomObject {
+        let pixels: Vec<u8> = (0..usize::from(rows) * usize::from(columns) * frames)
+            .map(|i| (i * 10 % 200) as u8)
+            .collect();
+        let mut obj = dataset(Some(rows), Some(columns), 8, u8_pixels(&pixels));
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, &frames.to_string());
+        obj
+    }
+
+    /// The image without overlays with `pixels` (row, column) painted in `color`.
+    fn with_overlay_pixels(image: &DecodedImage, pixels: &[(u32, u32)], color: [u8; 3]) -> Vec<u8> {
+        let mut rgb = image.to_rgb_with(false).rgb;
+        for &(row, column) in pixels {
+            let start = ((row * image.frame.width + column) * 3) as usize;
+            rgb[start..start + 3].copy_from_slice(&color);
+        }
+        rgb
+    }
+
+    fn decoded(obj: &InMemDicomObject, frame: u32) -> DecodedImage {
+        DecodedImage::from_dataset_frame(PixelSource::native(obj), frame).unwrap()
+    }
+
+    const YELLOW: [u8; 3] = [255, 255, 0];
+    const CYAN: [u8; 3] = [0, 255, 255];
+
+    #[test]
+    fn overlay_is_drawn_at_its_origin() {
+        let mut obj = overlay_test_image(4, 4, 1);
+        put_overlay(&mut obj, 0x6000, (2, 2), [2, 3], &[0b1001]);
+        let image = decoded(&obj, 0);
+        assert_eq!(image.note, None);
+        assert_eq!(
+            image.overlays,
+            vec![OverlayLayer {
+                group: 0x6000,
+                pixels: vec![6, 11]
+            }]
+        );
+        assert_eq!(image.to_rgb().rgb, with_overlay_pixels(&image, &[(1, 2), (2, 3)], YELLOW));
+    }
+
+    #[test]
+    fn overlay_is_clipped_to_the_image() {
+        let mut obj = overlay_test_image(4, 4, 1);
+        put_overlay(&mut obj, 0x6000, (3, 3), [0, -1], &[0xFF, 0x01]);
+        let image = decoded(&obj, 0);
+        assert_eq!(image.to_rgb().rgb, with_overlay_pixels(&image, &[(0, 0), (1, 0)], YELLOW));
+
+        put_overlay(&mut obj, 0x6000, (3, 3), [4, 4], &[0xFF, 0x01]);
+        let image = decoded(&obj, 0);
+        assert_eq!(image.to_rgb().rgb, with_overlay_pixels(&image, &[(3, 3)], YELLOW));
+
+        put_overlay(&mut obj, 0x6000, (3, 3), [9, -9], &[0xFF, 0x01]);
+        assert_eq!(decoded(&obj, 0).overlays[0].pixels, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn overlay_data_as_words_is_packed_little_endian() {
+        let mut obj = overlay_test_image(2, 8, 1);
+        put_overlay(&mut obj, 0x6000, (2, 8), [1, 1], &[]);
+        obj.put(DataElement::new(
+            Tag(0x6000, 0x3000),
+            VR::OW,
+            PrimitiveValue::U16([0x8001][..].into()),
+        ));
+        assert_eq!(decoded(&obj, 0).overlays[0].pixels, vec![0, 15]);
+    }
+
+    #[test]
+    fn two_overlay_groups_have_different_colors() {
+        let mut obj = overlay_test_image(2, 2, 1);
+        put_overlay(&mut obj, 0x6000, (2, 2), [1, 1], &[0b0011]);
+        put_overlay(&mut obj, 0x6002, (2, 2), [1, 1], &[0b0110]);
+        let image = decoded(&obj, 0);
+        assert_eq!(image.overlays.len(), 2);
+        let mut expected = with_overlay_pixels(&image, &[(0, 0)], YELLOW);
+        for pixel in [1usize, 2] {
+            expected[pixel * 3..pixel * 3 + 3].copy_from_slice(&CYAN);
+        }
+        assert_eq!(image.to_rgb().rgb, expected);
+    }
+
+    #[test]
+    fn multi_frame_overlay_maps_to_image_frames() {
+        let mut obj = overlay_test_image(2, 2, 3);
+        put_overlay(&mut obj, 0x6000, (2, 2), [1, 1], &[0b0010_0001]);
+        put_str(&mut obj, Tag(0x6000, 0x0015), VR::IS, "2");
+        put_us(&mut obj, Tag(0x6000, 0x0051), 2);
+        let first = decoded(&obj, 0);
+        assert_eq!(first.overlays, vec![]);
+        let source = PixelSource::native(&obj);
+        assert_eq!(first.with_frame(source, 1).unwrap().overlays[0].pixels, vec![0]);
+        assert_eq!(first.with_frame(source, 2).unwrap().overlays[0].pixels, vec![1]);
+        assert_eq!(decoded(&obj, 2).overlays[0].pixels, vec![1]);
+    }
+
+    #[test]
+    fn single_frame_overlay_without_frame_attributes_applies_to_all_frames() {
+        let mut obj = overlay_test_image(2, 2, 3);
+        put_overlay(&mut obj, 0x6000, (2, 2), [1, 1], &[0b1000]);
+        for frame in 0..3 {
+            assert_eq!(decoded(&obj, frame).overlays[0].pixels, vec![3], "frame {frame}");
+        }
+        put_us(&mut obj, Tag(0x6000, 0x0051), 3);
+        assert_eq!(decoded(&obj, 0).overlays, vec![]);
+        assert_eq!(decoded(&obj, 2).overlays[0].pixels, vec![3]);
+    }
+
+    #[test]
+    fn hidden_overlays_leave_the_image_unchanged() {
+        let plain = overlay_test_image(2, 2, 1);
+        let mut obj = plain.clone();
+        put_overlay(&mut obj, 0x6000, (2, 2), [1, 1], &[0b1111]);
+        let with_overlay = decoded(&obj, 0);
+        assert_ne!(with_overlay.to_rgb(), decoded(&plain, 0).to_rgb());
+        assert_eq!(with_overlay.to_rgb_with(false), decoded(&plain, 0).to_rgb());
+    }
+
+    #[test]
+    fn window_change_keeps_the_overlay_color() {
+        let mut obj = overlay_test_image(2, 2, 1);
+        put_overlay(&mut obj, 0x6000, (2, 2), [1, 1], &[0b0001]);
+        let mut image = decoded(&obj, 0);
+        let before = image.to_rgb().rgb;
+        image.window = Window { center: 0.0, width: 1.0 };
+        let after = image.to_rgb().rgb;
+        assert_ne!(before[3..], after[3..]);
+        assert_eq!((&before[..3], &after[..3]), (&YELLOW[..], &YELLOW[..]));
+    }
+
+    #[test]
+    fn malformed_overlays_are_skipped_with_a_note() {
+        let mut obj = overlay_test_image(2, 2, 1);
+        put_overlay(&mut obj, 0x6000, (4, 4), [1, 1], &[0xFF]);
+        put_overlay(&mut obj, 0x6002, (2, 2), [1, 1], &[0xFF]);
+        obj.put(DataElement::new(Tag(0x6002, 0x0050), VR::SS, PrimitiveValue::from([1i16])));
+        put_us(&mut obj, Tag(0x6004, 0x0011), 2);
+        obj.put(DataElement::new(Tag(0x6004, 0x3000), VR::OB, PrimitiveValue::U8([0xFF][..].into())));
+        put_overlay(&mut obj, 0x6006, (2, 2), [1, 1], &[0xFF]);
+        put_str(&mut obj, Tag(0x6006, 0x0015), VR::IS, "3");
+        let image = decoded(&obj, 0);
+        assert_eq!(
+            image.note.as_deref(),
+            Some(
+                "overlay 6000: OverlayData too short (1 bytes, 2 needed); overlay 6002: invalid OverlayOrigin; \
+                 overlay 6004: missing OverlayRows; overlay 6006: OverlayData too short (1 bytes, 2 needed)"
+            )
+        );
+        assert_eq!(image.overlays, vec![]);
+        assert_eq!(image.to_rgb(), decoded(&overlay_test_image(2, 2, 1), 0).to_rgb());
+    }
+
+    #[test]
+    fn embedded_overlay_in_unused_bits() {
+        let mut obj = dataset(Some(1), Some(3), 16, u16_pixels(&[0x8100, 0x0100, 0x8FFF]));
+        put_us(&mut obj, tags::BITS_STORED, 12);
+        put_us(&mut obj, tags::HIGH_BIT, 11);
+        put_us(&mut obj, Tag(0x6000, 0x0010), 1);
+        put_us(&mut obj, Tag(0x6000, 0x0011), 3);
+        put_us(&mut obj, Tag(0x6000, 0x0100), 16);
+        put_us(&mut obj, Tag(0x6000, 0x0102), 15);
+        let image = decoded(&obj, 0);
+        assert_eq!((image.note.as_deref(), image.overlays[0].pixels.clone()), (None, vec![0, 2]));
+
+        put_us(&mut obj, Tag(0x6000, 0x0102), 11);
+        let image = decoded(&obj, 0);
+        assert_eq!(image.note.as_deref(), Some("overlay 6000: embedded overlay bit 11 not supported"));
+        assert_eq!(image.overlays, vec![]);
+
+        put_us(&mut obj, Tag(0x6000, 0x0100), 1);
+        assert_eq!(decoded(&obj, 0).note.as_deref(), Some("overlay 6000: missing OverlayData"));
+    }
+
+    #[test]
+    fn embedded_overlay_in_compressed_pixel_data_is_not_supported() {
+        let mut obj = dataset(Some(1), Some(2), 8, None);
+        put_us(&mut obj, Tag(0x6000, 0x0010), 1);
+        put_us(&mut obj, Tag(0x6000, 0x0011), 2);
+        put_us(&mut obj, Tag(0x6000, 0x0100), 8);
+        put_us(&mut obj, Tag(0x6000, 0x0102), 7);
+        put_us(&mut obj, tags::BITS_STORED, 7);
+        put_us(&mut obj, tags::HIGH_BIT, 6);
+        let file = with_fragments(&obj, "1.2.840.10008.1.2.1.98", vec![], vec![vec![1, 2]]);
+        let cache = FrameCache::default();
+        let image = DecodedImage::from_dataset_frame(PixelSource::file(&file, Some(&cache)), 0).unwrap();
+        assert_eq!(
+            image.note.as_deref(),
+            Some("overlay 6000: embedded overlay in compressed pixel data not supported")
+        );
     }
 
     #[test]

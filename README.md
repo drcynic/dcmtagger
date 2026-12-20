@@ -40,6 +40,7 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   u                    - Undo last edit
   r                    - Redo last edit
   I                    - Toggle image display (Kitty graphics protocol)
+  O                    - Toggle DICOM overlays (60xx) on the image
   /                    - Enter search mode
   ?                    - Show help
 ```
@@ -184,9 +185,12 @@ annotations are only warned about), and file and directory names stay as they ar
 
 ### Image
 
-Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom, window and (for multi-frame images) the frame and the playback rate are shown in the panel title.
+Image mode (`Tab`) controls the image panel; `Q`, `?`, `I` and `O` keep working. Zoom, window and (for multi-frame images) the frame and the playback rate are shown in the panel title.
 Playback runs at 1 to 60 fps (default 10) and stops when image mode is left, the help is opened or images are toggled off.
 A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series and for all frames of a file. Window/level only applies to monochrome images; for palette color, RGB and YBR images the W/L keys show a hint instead.
+Overlays (Overlay Plane Module, groups 6000–601E) are drawn over the windowed image in yellow, cyan, magenta and green (by group),
+per frame for multi-frame overlays; "overlay" in the panel title marks an image with overlays. Embedded overlays (retired) are
+shown for uncompressed monochrome images only.
 Supported transfer syntaxes: uncompressed (native and encapsulated), RLE Lossless, JPEG Baseline, JPEG Extended (8 bit only), JPEG Lossless
 and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "Image not supported" with the transfer syntax name.
 
@@ -198,6 +202,7 @@ and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "I
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
+  O                    - Toggle DICOM overlays (60xx)
   Space                - Play/stop a multi-frame image (loops)
   ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame

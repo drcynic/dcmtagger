@@ -128,7 +128,7 @@ src/
   lazily on the first search (or by the prebuild), dropped by `add_child`/`set_text`.
 - Image state in `App`: `show_image` (on by default), `shown_image`/`current_frame: Option<ImageKey { file, frame }>`, `shown_image_frames`,
   `image_dataset: Option<ImageDataset { file, dataset, frames: FrameCache }>` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
-  `image_status` (error text shown in the panel), `user_window` with its
+  `image_status` (error text shown in the panel), `hide_overlays`, `user_window` with its
   `WindowScope` (series or file), `image_view: ImageView` (zoom/pan), `playback: Option<Playback>` and `cine_rate: CineRate`.
 
 ### Data Flow
@@ -268,6 +268,12 @@ src/
   (rescale slope/intercept, modality LUT) → VOI (window/level from the dataset with VOI LUT function, VOI LUT; min/max fallback) → 8-bit RGB.
   MONOCHROME1 is inverted. Unsupported features are reported as a `note` under the image instead of failing.
 - Color models: `Monochrome`, `Palette` (palette color LUTs), `Rgb`, `YbrFull` (incl. 4:2:2); W/L only applies to monochrome.
+- Overlays (PS3.3 C.9.2, groups 6000–601E): `frame_overlays` collects the set pixels of each group for the decoded frame
+  (`DecodedImage::overlays`, image pixel indices, clipped at OverlayOrigin); `to_rgb_with(overlays)` paints them over the windowed
+  RGB (color per group), so re-windowing and cine downscaling keep them. Multi-frame overlays follow ImageFrameOrigin /
+  NumberOfFramesInOverlay; without both, a single overlay frame applies to every image frame. Embedded overlays (retired, bit
+  outside the stored bits) only for native monochrome data. Invalid planes are skipped with a `note`. `O` toggles them
+  (`App::hide_overlays`, re-upload via `reupload_image`); the panel title shows "overlay" / "overlay off".
 - Enhanced multi-frame: rescale and VOI attributes are looked up top level → shared → per-frame functional groups.
 - Upload: RGB via Kitty graphics protocol in 4096-byte chunks (`KittyImage::upload`), built in the reused `UploadBuffers` and written with a
   single `write_all`. `--image-transport auto|direct|zlib` (`ImageTransport`, default `auto` = zlib): zlib level 1 (`o=z`) for images of at

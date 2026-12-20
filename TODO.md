@@ -25,12 +25,12 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       order) instead of the first file; for a single multi-frame file the middle frame
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
-- [ ] Overlays (PS3.3 C.9, groups 6000–601E): draw OverlayData (60xx,3000, 1 bit) at OverlayOrigin over the image in a (in progress: dcmtagger-overlays)
-      contrasting color, per frame for multi-frame overlays (ImageFrameOrigin, NumberOfFramesInOverlay); embedded overlays in
-      unused pixel bits (retired) if cheap; toggle key; not: presentation states (separate GSPS files)
 
 ## Done
 
+- [x] Overlays (PS3.3 C.9, groups 6000–601E): draw OverlayData (60xx,3000, 1 bit) at OverlayOrigin over the image in a
+      contrasting color, per frame for multi-frame overlays (ImageFrameOrigin, NumberOfFramesInOverlay); embedded overlays in
+      unused pixel bits (retired) if cheap; toggle key; not: presentation states (separate GSPS files)
 - [x] Multi-edit tag field: Enter/Tab take the chosen match into the field; on re-entering the field its text is selected and typing replaces it
 - [x] Fuzzy tag search: cycle through the matches with ctrl+n/p and ↑/↓ while the tag field has focus (multi-edit and add)
 - [x] Multi-edit/add: tag keyword search case-insensitive and fuzzy (`pat id` finds PatientID)
