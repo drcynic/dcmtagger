@@ -6029,6 +6029,22 @@ mod tests {
     }
 
     #[test]
+    fn person_name_is_edited_in_component_fields_and_applied() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "a.dcm", tags::PATIENT_NAME);
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        press(&mut app, KeyCode::Tab);
+        replace_field_text(&mut app, "Jane");
+        press(&mut app, KeyCode::Down);
+        type_text(&mut app, "Q");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(value_of(&app, "a.dcm", tags::PATIENT_NAME).as_deref(), Some("Doe^Jane^Q"));
+        assert_eq!(value_of(&app, "b.dcm", tags::PATIENT_NAME).as_deref(), Some("Doe^John"));
+    }
+
+    #[test]
     fn multi_edit_is_refused_for_sequences_and_their_elements() {
         let mut app = multi_edit_app();
         select_element(&mut app, "a.dcm", tags::REFERENCED_IMAGE_SEQUENCE);

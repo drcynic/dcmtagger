@@ -90,6 +90,8 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
 
 Values are checked against their VR (DICOM PS3.5 6.2): format (DA, TM, DT, AS, CS, UI, PN, ...), length per value and the characters the file's Specific Character Set (0008,0005) can represent.
 OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL/OV values as numbers. Confirming an unchanged value changes nothing.
+Person names (PN) get one field per component (family, given, middle name, prefix, suffix); the value is joined with `^`
+without trailing empty components. A name with several values or ideographic/phonetic groups (`=`) is edited as raw text.
 In the tag orders (`2`/`3`) select the element node of a file below the tag header. Elements inside sequence items are
 edited in place; undo restores the whole sequence.
 
@@ -103,6 +105,7 @@ Instance UID cannot be deleted.
   Esc                  - Leave and discard changes
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
+  Tab/shift+Tab/↑/↓    - Next/previous person name (PN) component field
   \                    - Separates values of multi-valued elements
 ```
 
@@ -113,14 +116,18 @@ of its file (switchable to its study or the directory/hierarchy node above the f
 it is the whole series; on any other node the tag is typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
 scope is the files below the node. Modes: the same value for all files, a sequence (start + step, ordered by
 InstanceNumber, tree order or slice position; text VRs put `{n}` where the counter goes) or the slice position
-(ImagePositionPatient projected onto the normal of ImageOrientationPatient, for DS/FL/FD). Files without the tag get it
+(ImagePositionPatient projected onto the normal of ImageOrientationPatient, for DS/FL/FD). For numeric elements with
+several values (e.g. ImagePositionPatient) start and step have one `\`-separated value each (start: the first file's
+value, step: zeros). Person names are entered per component as in the editor; `{n}` works in any component. Files without the tag get it
 added unless "Add missing" is off. The preview shows every file with its old and new value; files whose value does not
 change are skipped.
 
 ```
-  Tab/shift+Tab        - Next/previous field
-  ←/→/Space            - Change the focused choice (scope, mode, order, add missing)
+  Tab/shift+Tab        - Next/previous field (a person name has one per component)
+  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing)
   ↑/↓/page-up/down     - Scroll the preview
+  j/k                  - Scroll the preview (outside text fields)
+  ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 ```

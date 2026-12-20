@@ -13,6 +13,7 @@ use ratatui::{
 use tui_textarea::{Input, TextArea};
 
 use crate::dicom::{self, TagElement};
+use crate::person_name::{self, PersonNameFields};
 use crate::theme;
 
 /// How the editor behaves for a given VR.
@@ -91,6 +92,10 @@ pub struct TagEdit {
     error_msg: Option<String>,
     /// The element does not exist yet, so confirming the initial (empty) value adds it.
     adding: bool,
+    /// PN values are edited in component fields unless the value does not fit them.
+    person_name: Option<PersonNameFields>,
+    /// Why a PN value is edited as raw text.
+    raw_person_name: Option<&'static str>,
 }
 
 impl TagEdit {
@@ -102,7 +107,17 @@ impl TagEdit {
     pub fn with_context(element: &TagElement, context: EditContext) -> Self {
         let element = element.clone();
         let edit_mode = edit_mode_for_vr(element.vr());
-        let lines = initial_text(&element);
+        let mut lines = initial_text(&element);
+        let (person_name, raw_person_name) = match element.vr() {
+            VR::PN => match PersonNameFields::new(&lines.join("\n")) {
+                Ok(fields) => {
+                    lines = vec![fields.value()];
+                    (Some(fields), None)
+                }
+                Err(reason) => (None, Some(reason)),
+            },
+            _ => (None, None),
+        };
 
         let mut text_area = TextArea::new(lines.clone());
         text_area.move_cursor(tui_textarea::CursorMove::Bottom);
@@ -119,6 +134,8 @@ impl TagEdit {
             context,
             error_msg: None,
             adding: false,
+            person_name,
+            raw_person_name,
         }
     }
 
@@ -132,6 +149,27 @@ impl TagEdit {
     /// - [`State::Updated`]  on (Alt+)Enter – carries the rebuilt [`TagElement`]
     /// - [`State::Editing`]  otherwise – key was forwarded to the text area
     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> State {
+        if let Some(fields) = self.person_name.as_mut() {
+            return match key_event.code {
+                KeyCode::Esc => State::Canceled,
+                KeyCode::Enter | KeyCode::Char('\n' | '\r') => self.try_commit(),
+                KeyCode::Char('m') if is_ctrl_shortcut(key_event.modifiers) => self.try_commit(),
+                KeyCode::Tab | KeyCode::Down => {
+                    fields.move_focus(1);
+                    State::Editing
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    fields.move_focus(-1);
+                    State::Editing
+                }
+                _ => {
+                    if fields.handle_key(key_event) {
+                        self.error_msg = None;
+                    }
+                    State::Editing
+                }
+            };
+        }
         match key_event.code {
             KeyCode::Esc => State::Canceled,
             KeyCode::Enter => self.handle_enter(key_event),
@@ -169,6 +207,10 @@ impl TagEdit {
     /// Inserts pasted text as a whole. In single-line modes a trailing line break is dropped, and text with
     /// further line breaks or characters that could not be typed at their position is rejected with an error.
     pub fn handle_paste(&mut self, text: &str) {
+        if let Some(fields) = self.person_name.as_mut() {
+            self.error_msg = fields.handle_paste(text).err();
+            return;
+        }
         let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
         if self.rule.is_some_and(|rule| rule.uppercase) {
             text.make_ascii_uppercase();
@@ -232,7 +274,9 @@ impl TagEdit {
 
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         let is_multiline = self.edit_mode == EditMode::Multiline;
-        let text_lines = if is_multiline || matches!(self.edit_mode, EditMode::Hex { .. }) {
+        let text_lines = if self.person_name.is_some() {
+            person_name::COMPONENTS as u16
+        } else if is_multiline || matches!(self.edit_mode, EditMode::Hex { .. }) {
             (self.text_area.lines().len() as u16).clamp(3, 8)
         } else {
             1u16
@@ -255,13 +299,17 @@ impl TagEdit {
         Clear.render(popup_area, buf);
 
         let confirm_key = if is_multiline { "alt+enter" } else { "enter" };
+        let mut hints = vec![(confirm_key, "confirm"), ("esc", "cancel")];
+        if self.person_name.is_some() {
+            hints.insert(1, ("tab/↑/↓", "component"));
+        }
         let outer_block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme::accent())
             .style(theme::base())
             .padding(Padding::horizontal(1))
             .title(Line::from(theme::chip(if self.adding { "Add Tag" } else { "Edit Tag" })))
-            .title_bottom(Line::from(theme::key_hints(&[(confirm_key, "confirm"), ("esc", "cancel")])).right_aligned());
+            .title_bottom(Line::from(theme::key_hints(&hints)).right_aligned());
 
         let inner_area = outer_block.inner(popup_area);
         outer_block.render(popup_area, buf);
@@ -314,20 +362,33 @@ impl TagEdit {
             4
         };
 
-        // Value label + textarea
+        if let Some(fields) = &self.person_name {
+            let field_rows = Layout::vertical([Constraint::Length(1); person_name::COMPONENTS]).split(rows[input_row_idx]);
+            for (i, &row) in field_rows.iter().enumerate() {
+                let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(row);
+                let focused = fields.focus() == i;
+                let style = if focused { theme::accent() } else { theme::muted() };
+                Span::styled(person_name::LABELS[i], style).render(label_col, buf);
+                fields.render_field(i, input_col, buf, focused);
+            }
+            return;
+        }
         let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[input_row_idx]);
         label("Value    ").render(label_col, buf);
         self.text_area.render(input_col, buf);
     }
 
     fn try_commit(&mut self) -> State {
-        let lines = self.text_area.lines();
-        if lines == self.initial_lines.as_slice() && !self.adding {
+        let lines = match &self.person_name {
+            Some(fields) => vec![fields.value()],
+            None => self.text_area.lines().to_vec(),
+        };
+        if lines == self.initial_lines && !self.adding {
             return State::Canceled;
         }
 
-        let result = build_value(self.element.vr(), lines).and_then(|value| {
-            self.check_context(lines, &value)?;
+        let result = build_value(self.element.vr(), &lines).and_then(|value| {
+            self.check_context(&lines, &value)?;
             Ok(value)
         });
         match result {
@@ -350,6 +411,10 @@ impl TagEdit {
     /// Short human-readable hint describing the VR constraints.
     fn vr_hint(&self) -> String {
         match &self.edit_mode {
+            EditMode::SingleLine if self.person_name.is_some() => "(person name, alphabetic group; max 64 characters)".to_string(),
+            EditMode::SingleLine if let Some(reason) = self.raw_person_name => {
+                format!("(person name as raw text, it has {reason}; ^ separates components, = groups, \\ values)")
+            }
             EditMode::Multiline | EditMode::SingleLine => match &self.rule {
                 Some(rule) if self.edit_mode == EditMode::Multiline => format!("({} — Alt+Enter to confirm)", rule.hint),
                 Some(rule) if rule.multi_valued => format!("({}; \\ separates values)", rule.hint),
@@ -2086,5 +2151,126 @@ mod tests {
             }
             assert_eq!(actual.to_multi_str().unwrap(), expected.to_multi_str().unwrap(), "{}", expected.vr());
         }
+    }
+
+    fn name_edit(value: &str) -> TagEdit {
+        TagEdit::new(&DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from(value)))
+    }
+
+    fn components(edit: &TagEdit) -> [String; person_name::COMPONENTS] {
+        edit.person_name.as_ref().expect("component fields").components()
+    }
+
+    #[test]
+    fn test_person_name_component_fields_keys_and_trimming() {
+        let mut edit = name_edit("Doe^John");
+        assert_eq!(components(&edit), ["Doe", "John", "", "", ""]);
+        type_text(&mut edit, "^=\\s");
+        edit.handle_key_event(key(KeyCode::Tab));
+        edit.handle_key_event(key(KeyCode::Down));
+        type_text(&mut edit, "Q");
+        edit.handle_key_event(key(KeyCode::Up));
+        type_text(&mut edit, "ny");
+        edit.handle_key_event(key(KeyCode::BackTab));
+        edit.handle_key_event(key(KeyCode::BackTab));
+        type_text(&mut edit, "Jr");
+        assert_eq!(components(&edit), ["Does", "Johnny", "Q", "", "Jr"]);
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), "Does^Johnny^Q^^Jr");
+
+        let mut edit = name_edit("Doe^John");
+        edit.handle_key_event(key(KeyCode::Tab));
+        for _ in 0..4 {
+            edit.handle_key_event(key(KeyCode::Backspace));
+        }
+        assert_eq!(updated_value(edit.handle_key_event(ctrl('m'))), "Doe");
+    }
+
+    #[test]
+    fn test_person_name_unchanged_is_no_change_even_with_trailing_separators() {
+        let mut edit = name_edit("Doe^John^^ ");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Canceled));
+        let mut edit = name_edit("Doe^John");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Esc)), State::Canceled));
+    }
+
+    #[test]
+    fn test_person_name_fields_reuse_pn_validation() {
+        let mut edit = name_edit("");
+        edit.handle_paste(&"x".repeat(60));
+        edit.handle_key_event(key(KeyCode::Tab));
+        type_text(&mut edit, "abcd");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Editing));
+        assert!(edit.error_msg.as_ref().unwrap().contains("64"), "{:?}", edit.error_msg);
+
+        let mut edit = TagEdit::with_context(
+            &DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("M")),
+            EditContext::with_specific_character_set(None),
+        );
+        type_text(&mut edit, "üller");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Editing));
+        assert!(edit.error_msg.as_ref().unwrap().contains("not representable"));
+    }
+
+    #[test]
+    fn test_person_name_paste() {
+        let mut edit = name_edit("");
+        edit.handle_paste("Doe^John^^Dr\r\nsecond line");
+        assert_eq!(components(&edit), ["Doe", "John", "", "Dr", ""]);
+        assert!(edit.error_msg.is_none());
+        edit.handle_key_event(key(KeyCode::Tab));
+        edit.handle_paste("A^B");
+        assert!(edit.error_msg.as_ref().unwrap().contains("'^'"));
+        edit.handle_paste("ny");
+        assert!(edit.error_msg.is_none());
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), "Doe^Johnny^^Dr");
+    }
+
+    #[test]
+    fn test_person_name_with_groups_or_several_values_is_raw_text() {
+        for value in ["Doe^John=山田^太郎", "Doe\\Roe"] {
+            let mut edit = name_edit(value);
+            assert!(edit.person_name.is_none(), "{value}");
+            assert_eq!(edit.text_area.lines(), [value]);
+            assert!(edit.vr_hint().contains("raw text"), "{}", edit.vr_hint());
+            type_text(&mut edit, "^X");
+            assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), format!("{value}^X"));
+        }
+    }
+
+    #[test]
+    fn test_person_name_render_shows_component_labels() {
+        let edit = name_edit("Doe^John");
+        let area = Rect::new(0, 0, 100, 20);
+        let mut buf = Buffer::empty(area);
+        edit.render(area, &mut buf);
+        let text: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect();
+        for label in person_name::LABELS {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        assert!(text.contains("Doe") && text.contains("John"), "{text}");
+    }
+
+    #[test]
+    fn test_adding_person_name_uses_component_fields() {
+        let mut edit = name_edit("").adding();
+        assert!(edit.person_name.is_some());
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), "");
+    }
+
+    #[test]
+    fn test_edited_person_name_write_read_round_trip() {
+        let mut edit = name_edit("Doe^John");
+        edit.handle_key_event(key(KeyCode::Tab));
+        edit.handle_key_event(key(KeyCode::Tab));
+        type_text(&mut edit, "Q");
+        edit.handle_key_event(key(KeyCode::Tab));
+        type_text(&mut edit, "Dr");
+        let element = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        let read_back = write_and_read_back("person_name", vec![element]);
+        let value = read_back.element(tags::PATIENT_NAME).unwrap().to_str().unwrap().into_owned();
+        assert_eq!(value.trim_end(), "Doe^John^Q^Dr");
+        assert_eq!(components(&name_edit(&value)), ["Doe", "John", "Q", "Dr", ""]);
     }
 }

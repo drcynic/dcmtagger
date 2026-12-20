@@ -15,6 +15,7 @@ use tui_textarea::{Input, TextArea};
 
 use crate::app_cmd::{BatchEditCmd, ElementChange};
 use crate::dicom::{self, DicomData, TagElement};
+use crate::person_name::{self, PersonNameFields};
 use crate::tag_edit;
 use crate::theme;
 use crate::tree_widget;
@@ -239,9 +240,20 @@ fn same_value(old: &DicomValue<InMemDicomObject>, new: &DicomValue<InMemDicomObj
 
 enum Generator<'a> {
     Same(&'a str),
-    IntegerSequence { start: i64, step: i64 },
-    DecimalSequence { start: f64, step: f64 },
-    TextSequence { template: &'a str, start: i64, step: i64 },
+    /// One start and step per value of a multi-valued element.
+    IntegerSequence {
+        start: Vec<i64>,
+        step: Vec<i64>,
+    },
+    DecimalSequence {
+        start: Vec<f64>,
+        step: Vec<f64>,
+    },
+    TextSequence {
+        template: &'a str,
+        start: i64,
+        step: i64,
+    },
     SlicePosition,
 }
 
@@ -255,16 +267,31 @@ impl<'a> Generator<'a> {
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| format!("{name}: enter a number"))
         };
+        fn list<T>(name: &str, text: &str, parse: impl Fn(&str, &str) -> Result<T, String>) -> Result<Vec<T>, String> {
+            text.split('\\').map(|value| parse(name, value)).collect()
+        }
+        fn same_count<T>(start: Vec<T>, step: Vec<T>) -> Result<(Vec<T>, Vec<T>), String> {
+            if start.len() == step.len() {
+                Ok((start, step))
+            } else {
+                Err(format!(
+                    "Start has {} value{}, Step {}; both need one per value",
+                    start.len(),
+                    plural(start.len()),
+                    step.len()
+                ))
+            }
+        }
         Ok(match (params.mode, kind) {
             (ValueMode::Same, _) => Generator::Same(params.value),
-            (ValueMode::Sequence, ValueKind::Integer) => Generator::IntegerSequence {
-                start: integer("Start", params.start)?,
-                step: integer("Step", params.step)?,
-            },
-            (ValueMode::Sequence, ValueKind::Decimal) => Generator::DecimalSequence {
-                start: decimal("Start", params.start)?,
-                step: decimal("Step", params.step)?,
-            },
+            (ValueMode::Sequence, ValueKind::Integer) => {
+                let (start, step) = same_count(list("Start", params.start, integer)?, list("Step", params.step, integer)?)?;
+                Generator::IntegerSequence { start, step }
+            }
+            (ValueMode::Sequence, ValueKind::Decimal) => {
+                let (start, step) = same_count(list("Start", params.start, decimal)?, list("Step", params.step, decimal)?)?;
+                Generator::DecimalSequence { start, step }
+            }
             (ValueMode::Sequence, ValueKind::Text) if params.value.contains(COUNTER) => Generator::TextSequence {
                 template: params.value,
                 start: integer("Start", params.start)?,
@@ -285,11 +312,24 @@ impl<'a> Generator<'a> {
                 .and_then(|offset| start.checked_add(offset))
                 .ok_or_else(|| "value out of range".to_string())
         };
-        match *self {
+        let join = |values: Result<Vec<String>, String>| values.map(|values| values.join("\\"));
+        match self {
             Generator::Same(text) => Ok(text.to_string()),
-            Generator::IntegerSequence { start, step } => counter(start, step).map(|v| v.to_string()),
-            Generator::DecimalSequence { start, step } => format_decimal(start + index as f64 * step, max_len),
-            Generator::TextSequence { template, start, step } => Ok(template.replace(COUNTER, &counter(start, step)?.to_string())),
+            Generator::IntegerSequence { start, step } => join(
+                start
+                    .iter()
+                    .zip(step)
+                    .map(|(&start, &step)| counter(start, step).map(|v| v.to_string()))
+                    .collect(),
+            ),
+            Generator::DecimalSequence { start, step } => join(
+                start
+                    .iter()
+                    .zip(step)
+                    .map(|(start, step)| format_decimal(start + index as f64 * step, max_len))
+                    .collect(),
+            ),
+            Generator::TextSequence { template, start, step } => Ok(template.replace(COUNTER, &counter(*start, *step)?.to_string())),
             Generator::SlicePosition => slice_position(dataset)
                 .ok_or_else(|| "no ImagePositionPatient/ImageOrientationPatient".to_string())
                 .and_then(|v| format_decimal(v, max_len)),
@@ -406,6 +446,8 @@ enum Field {
     Scope,
     Mode,
     Value,
+    /// A component of a person name value, replacing `Value`.
+    NamePart(usize),
     Start,
     Step,
     Order,
@@ -429,6 +471,10 @@ pub struct MultiEdit {
     mode: ValueMode,
     order: Order,
     value: TextArea<'static>,
+    /// Replaces `value` for PN targets whose value fits the component fields.
+    person_name: Option<PersonNameFields>,
+    /// Why a PN value is edited as raw text.
+    raw_person_name: Option<&'static str>,
     start: TextArea<'static>,
     step: TextArea<'static>,
     add_missing: bool,
@@ -490,6 +536,8 @@ impl MultiEdit {
             mode: ValueMode::Same,
             order: Order::InstanceNumber,
             value: text_area(initial_value),
+            person_name: None,
+            raw_person_name: None,
             start: text_area(start),
             step: text_area("1"),
             add_missing: true,
@@ -497,8 +545,68 @@ impl MultiEdit {
             preview: Ok(Vec::new()),
             message: None,
         };
+        multi_edit.prefill_multi_valued_sequence(data);
+        multi_edit.sync_person_name();
         multi_edit.update_preview(data);
         multi_edit
+    }
+
+    /// For a multi-valued numeric target: Start is the value of the first file in sequence order, Step zeros.
+    fn prefill_multi_valued_sequence(&mut self, data: &DicomData) {
+        let Ok(target) = &self.target else { return };
+        if !target.multi_valued || !matches!(self.kind(), ValueKind::Integer | ValueKind::Decimal) {
+            return;
+        }
+        let mut files: Vec<&str> = self.files().iter().map(String::as_str).collect();
+        sort_files(data, &mut files, self.order);
+        let Some(element) = files.iter().find_map(|file| data.dataset(file)?.element(target.tag).ok()) else {
+            return;
+        };
+        let values: Vec<String> = element
+            .to_multi_str()
+            .map(|values| values.iter().map(|v| v.trim().to_string()).collect())
+            .unwrap_or_default();
+        if values.len() < 2 {
+            return;
+        }
+        self.start = text_area(&values.join("\\"));
+        self.step = text_area(&vec!["0"; values.len()].join("\\"));
+    }
+
+    /// Switches the value between the PN component fields and the raw text field to match the target's VR.
+    fn sync_person_name(&mut self) {
+        let is_pn = self.target.as_ref().is_ok_and(|target| target.vr == Some(VR::PN));
+        match (is_pn, self.person_name.take()) {
+            (true, Some(fields)) => self.person_name = Some(fields),
+            (true, None) => match PersonNameFields::new(&text_of(&self.value)) {
+                Ok(fields) => {
+                    self.person_name = Some(fields);
+                    self.raw_person_name = None;
+                }
+                Err(reason) => self.raw_person_name = Some(reason),
+            },
+            (false, fields) => {
+                if let Some(fields) = fields {
+                    self.value = text_area(&fields.value());
+                }
+                self.raw_person_name = None;
+            }
+        }
+    }
+
+    fn value_text(&self) -> String {
+        match &self.person_name {
+            Some(fields) => fields.value(),
+            None => text_of(&self.value),
+        }
+    }
+
+    fn value_fields(&self) -> Vec<Field> {
+        if self.person_name.is_some() {
+            (0..person_name::COMPONENTS).map(Field::NamePart).collect()
+        } else {
+            vec![Field::Value]
+        }
     }
 
     fn files(&self) -> &[String] {
@@ -516,12 +624,12 @@ impl MultiEdit {
     fn modes(&self) -> Vec<ValueMode> {
         let multi_valued = self.target.as_ref().is_ok_and(|target| target.multi_valued);
         let mut modes = vec![ValueMode::Same];
-        if !multi_valued {
-            match self.kind() {
-                ValueKind::Integer | ValueKind::Text => modes.push(ValueMode::Sequence),
-                ValueKind::Decimal => modes.extend([ValueMode::Sequence, ValueMode::SlicePosition]),
-                ValueKind::Other => {}
-            }
+        match self.kind() {
+            ValueKind::Integer => modes.push(ValueMode::Sequence),
+            ValueKind::Text if !multi_valued => modes.push(ValueMode::Sequence),
+            ValueKind::Decimal if multi_valued => modes.push(ValueMode::Sequence),
+            ValueKind::Decimal => modes.extend([ValueMode::Sequence, ValueMode::SlicePosition]),
+            ValueKind::Text | ValueKind::Other => {}
         }
         modes
     }
@@ -536,10 +644,10 @@ impl MultiEdit {
         }
         fields.push(Field::Mode);
         match self.mode {
-            ValueMode::Same => fields.push(Field::Value),
+            ValueMode::Same => fields.extend(self.value_fields()),
             ValueMode::Sequence => {
                 if self.kind() == ValueKind::Text {
-                    fields.push(Field::Value);
+                    fields.extend(self.value_fields());
                 }
                 fields.extend([Field::Start, Field::Step, Field::Order]);
             }
@@ -559,20 +667,36 @@ impl MultiEdit {
         }
     }
 
+    /// Vim keys mirror the arrow keys outside text fields; Ctrl+n/p scroll the preview everywhere.
     pub fn handle_key_event(&mut self, key_event: KeyEvent, data: &DicomData) -> State {
         let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
+        let vim = !key_event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.is_choice_focused();
         match key_event.code {
             KeyCode::Esc => return State::Canceled,
             KeyCode::Enter | KeyCode::Char('\n' | '\r') => return self.try_apply(data),
             KeyCode::Char('m') if ctrl => return self.try_apply(data),
             KeyCode::Tab => self.move_focus(1),
             KeyCode::BackTab => self.move_focus(-1),
+            KeyCode::Char('p') if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Char('n') if ctrl => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::Char('k') if vim => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Char('j') if vim => self.scroll = self.scroll.saturating_add(1),
             KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(PAGE_ROWS),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(PAGE_ROWS),
+            KeyCode::Char('h') if vim => self.cycle_choice(-1),
+            KeyCode::Char('l') if vim => self.cycle_choice(1),
             KeyCode::Left if self.is_choice_focused() => self.cycle_choice(-1),
             KeyCode::Right | KeyCode::Char(' ') if self.is_choice_focused() => self.cycle_choice(1),
+            _ if matches!(self.focus, Field::NamePart(_)) => {
+                let Some(fields) = self.person_name.as_mut() else {
+                    return State::Editing;
+                };
+                if !fields.handle_key(key_event) {
+                    return State::Editing;
+                }
+            }
             _ => {
                 let Some(text_area) = self.focused_text_area() else {
                     return State::Editing;
@@ -591,6 +715,12 @@ impl MultiEdit {
 
     /// Inserts the first line of `text` into the focused text field.
     pub fn handle_paste(&mut self, text: &str, data: &DicomData) {
+        if let (Field::NamePart(_), Some(fields)) = (self.focus, self.person_name.as_mut()) {
+            let result = fields.handle_paste(text);
+            self.update_preview(data);
+            self.message = result.err();
+            return;
+        }
         let first_line = text.lines().next().unwrap_or_default().to_string();
         let Some(text_area) = self.focused_text_area() else { return };
         text_area.insert_str(first_line);
@@ -608,6 +738,9 @@ impl MultiEdit {
         let fields = self.fields();
         let index = fields.iter().position(|&field| field == self.focus).unwrap_or(0);
         self.focus = fields[(index as isize + delta).rem_euclid(fields.len() as isize) as usize];
+        if let (Field::NamePart(part), Some(fields)) = (self.focus, self.person_name.as_mut()) {
+            fields.set_focus(part);
+        }
     }
 
     fn cycle_choice(&mut self, delta: isize) {
@@ -651,6 +784,8 @@ impl MultiEdit {
         if !self.modes().contains(&self.mode) {
             self.mode = ValueMode::Same;
         }
+        self.prefill_multi_valued_sequence(data);
+        self.sync_person_name();
     }
 
     fn update_preview(&mut self, data: &DicomData) {
@@ -659,7 +794,7 @@ impl MultiEdit {
             self.preview = Ok(Vec::new());
             return;
         };
-        let (value, start, step) = (text_of(&self.value), text_of(&self.start), text_of(&self.step));
+        let (value, start, step) = (self.value_text(), text_of(&self.start), text_of(&self.step));
         let params = Params {
             tag: target.tag,
             vr: target.vr,
@@ -725,8 +860,8 @@ impl MultiEdit {
                 Line::from(theme::key_hints(&[
                     ("enter", "apply"),
                     ("tab", "field"),
-                    ("←/→", "choose"),
-                    ("↑/↓", "scroll"),
+                    ("←/→ h/l", "choose"),
+                    ("↑/↓ j/k ctrl+n/p", "scroll"),
                     ("esc", "cancel"),
                 ]))
                 .right_aligned(),
@@ -747,6 +882,8 @@ impl MultiEdit {
         }
         if let Some(message) = self.message.clone().or_else(|| self.target.as_ref().err().cloned()) {
             Line::from(Span::styled(format!("✗ {message}"), Style::default().fg(theme::RED))).render(form_rows[rows.len()], buf);
+        } else if let Some(reason) = self.raw_person_name {
+            Span::styled(format!("Person name edited as raw text, it has {reason}"), theme::muted()).render(form_rows[rows.len()], buf);
         }
         self.render_preview(summary_area, preview_area, buf);
     }
@@ -759,6 +896,7 @@ impl MultiEdit {
             Field::Mode => "Mode",
             Field::Value if self.mode == ValueMode::Sequence => "Template",
             Field::Value => "Value",
+            Field::NamePart(part) => person_name::LABELS[part],
             Field::Start => "Start",
             Field::Step => "Step",
             Field::Order => "Order",
@@ -828,6 +966,11 @@ impl MultiEdit {
             Field::Order => choice(self.order.label().to_string()).render(value_area, buf),
             Field::AddMissing => choice(if self.add_missing { "[x]" } else { "[ ]" }.to_string()).render(value_area, buf),
             Field::Value => render_text_area(&self.value, buf),
+            Field::NamePart(part) => {
+                if let Some(fields) = &self.person_name {
+                    fields.render_field(part, value_area, buf, focused);
+                }
+            }
             Field::Start => render_text_area(&self.start, buf),
             Field::Step => render_text_area(&self.step, buf),
         }
@@ -1265,5 +1408,194 @@ mod tests {
         assert!(text.contains("SliceLocation"), "{text}");
         assert!(text.contains("4 files · 2 changed · 1 added · 1 skipped"), "{text}");
         assert!(text.contains("+ d.dcm"), "{text}");
+    }
+
+    fn press_ctrl(edit: &mut MultiEdit, c: char) -> State {
+        edit.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), &series_data())
+    }
+
+    #[test]
+    fn vim_keys_navigate_outside_text_fields_and_type_inside() {
+        let manufacturer = element(tags::MANUFACTURER, VR::LO, "Acme");
+        let mut edit = popup(Some(&manufacturer));
+        assert_eq!(edit.focus, Field::Mode);
+        press(&mut edit, KeyCode::Char('j'));
+        press(&mut edit, KeyCode::Char('j'));
+        assert_eq!(edit.scroll, 2);
+        press(&mut edit, KeyCode::Char('k'));
+        assert_eq!(edit.scroll, 1);
+        press(&mut edit, KeyCode::Char('l'));
+        assert_eq!(edit.mode, ValueMode::Sequence);
+        press(&mut edit, KeyCode::Char('h'));
+        assert_eq!(edit.mode, ValueMode::Same);
+
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::Value);
+        type_text(&mut edit, "hjkl");
+        assert_eq!(text_of(&edit.value), "Acmehjkl");
+        assert_eq!((edit.scroll, edit.mode), (1, ValueMode::Same));
+
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::AddMissing);
+        press(&mut edit, KeyCode::Char('l'));
+        assert!(!edit.add_missing);
+        press(&mut edit, KeyCode::Char('h'));
+        assert!(edit.add_missing);
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_p_scroll_in_every_field() {
+        let manufacturer = element(tags::MANUFACTURER, VR::LO, "Acme");
+        let mut edit = popup(Some(&manufacturer));
+        press_ctrl(&mut edit, 'n');
+        assert_eq!(edit.scroll, 1);
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::Value);
+        press_ctrl(&mut edit, 'n');
+        press_ctrl(&mut edit, 'n');
+        assert_eq!(edit.scroll, 3);
+        press_ctrl(&mut edit, 'p');
+        assert_eq!(edit.scroll, 2);
+        assert_eq!(text_of(&edit.value), "Acme");
+        assert_eq!(edit.value.cursor(), (0, 4));
+    }
+
+    #[test]
+    fn person_name_is_edited_in_component_fields() {
+        let name = element(tags::PATIENT_NAME, VR::PN, "Doe^John");
+        let mut edit = popup(Some(&name));
+        assert!(!edit.fields().contains(&Field::Value));
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::NamePart(0));
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::NamePart(1));
+        for _ in 0..4 {
+            press(&mut edit, KeyCode::Backspace);
+        }
+        type_text(&mut edit, "Ja^ne");
+        press(&mut edit, KeyCode::Tab);
+        press(&mut edit, KeyCode::Tab);
+        press(&mut edit, KeyCode::Tab);
+        assert_eq!(edit.focus, Field::NamePart(4));
+        edit.handle_paste("J=r", &series_data());
+        assert!(edit.message.as_ref().unwrap().contains("'='"), "{:?}", edit.message);
+        let State::Apply(cmd) = press(&mut edit, KeyCode::Enter) else {
+            panic!("not applied: {:?}", edit.message);
+        };
+        let new = cmd.changes[0].new.as_ref().unwrap();
+        assert_eq!(new.to_str().unwrap(), "Doe^Jane");
+        assert_eq!(cmd.changes.len(), 4);
+    }
+
+    #[test]
+    fn person_name_sequence_substitutes_the_counter_in_a_component() {
+        let name = element(tags::PATIENT_NAME, VR::PN, "Doe^John");
+        let mut edit = popup(Some(&name));
+        press(&mut edit, KeyCode::Right);
+        assert_eq!(edit.mode, ValueMode::Sequence);
+        press(&mut edit, KeyCode::Tab);
+        press(&mut edit, KeyCode::Tab);
+        type_text(&mut edit, " {n}");
+        let rows = edit.preview.as_ref().unwrap();
+        let values: Vec<_> = rows.iter().map(|row| row.new.clone().unwrap_or_default()).collect();
+        assert_eq!(values.len(), 4);
+        assert!(values.iter().all(|value| value.starts_with("Doe^John ")), "{values:?}");
+        assert!(values.contains(&"Doe^John 4".to_string()), "{values:?}");
+    }
+
+    #[test]
+    fn person_name_with_groups_or_several_values_stays_raw_text() {
+        for value in ["Doe^John=Ideo", "Doe\\Roe"] {
+            let name = element(tags::PATIENT_NAME, VR::PN, value);
+            let mut edit = popup(Some(&name));
+            assert!(edit.person_name.is_none(), "{value}");
+            assert!(edit.raw_person_name.is_some(), "{value}");
+            let area = Rect::new(0, 0, 120, 30);
+            let mut buf = Buffer::empty(area);
+            edit.render(area, &mut buf);
+            let text: String = (0..area.height)
+                .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+                .collect();
+            assert!(text.contains("Person name edited as raw text"), "{text}");
+        }
+    }
+
+    #[test]
+    fn typed_person_name_tag_switches_to_component_fields_and_back() {
+        let mut edit = popup(None);
+        type_text(&mut edit, "PatientName");
+        assert!(edit.person_name.is_some());
+        assert!(edit.fields().contains(&Field::NamePart(4)));
+        press(&mut edit, KeyCode::Char('X'));
+        assert!(edit.person_name.is_none());
+        assert!(edit.fields().contains(&Field::Value));
+    }
+
+    #[test]
+    fn multi_valued_decimal_sequence_works_per_value() {
+        let files = files();
+        let params = Params {
+            start: "-125\\-125\\-50",
+            step: "0\\0\\2.5",
+            order: Order::Tree,
+            files: &files[..3],
+            ..params(tags::IMAGE_POSITION_PATIENT, VR::DS, &files, ValueMode::Sequence)
+        };
+        assert_eq!(new_values(&params), ["-125\\-125\\-50", "-125\\-125\\-47.5", "-125\\-125\\-45"]);
+
+        let mismatch = Params {
+            step: "0\\2.5",
+            ..params.clone()
+        };
+        assert!(
+            compute_preview(&series_data(), &mismatch)
+                .unwrap_err()
+                .contains("Start has 3 values, Step 2")
+        );
+        let invalid = Params { step: "0\\x\\1", ..params };
+        assert_eq!(compute_preview(&series_data(), &invalid).unwrap_err(), "Step: enter a number");
+    }
+
+    #[test]
+    fn multi_valued_integer_sequence_works_per_value() {
+        let files = files();
+        let params = Params {
+            start: "0\\256\\256\\0",
+            step: "0\\1\\-1\\0",
+            order: Order::Tree,
+            ..params(tags::ACQUISITION_MATRIX, VR::US, &files, ValueMode::Sequence)
+        };
+        assert_eq!(
+            new_values(&params),
+            ["0\\256\\256\\0", "0\\257\\255\\0", "0\\258\\254\\0", "0\\259\\253\\0"]
+        );
+        let rows = compute_preview(&series_data(), &params).unwrap();
+        assert_eq!(
+            rows[1].element.as_ref().unwrap().value().primitive(),
+            Some(&PrimitiveValue::U16(vec![0, 257, 255, 0].into()))
+        );
+        let fractional = Params {
+            step: "0\\1\\0.5\\0",
+            ..params
+        };
+        assert_eq!(compute_preview(&series_data(), &fractional).unwrap_err(), "Step: enter an integer");
+    }
+
+    #[test]
+    fn multi_valued_target_prefills_start_from_the_first_file_and_zero_steps() {
+        let position = element(tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\5");
+        let mut edit = popup(Some(&position));
+        assert_eq!(edit.modes(), [ValueMode::Same, ValueMode::Sequence]);
+        assert_eq!(text_of(&edit.start), "0\\0\\-2.5");
+        assert_eq!(text_of(&edit.step), "0\\0\\0");
+        press(&mut edit, KeyCode::Right);
+        press(&mut edit, KeyCode::Tab);
+        press(&mut edit, KeyCode::Tab);
+        press(&mut edit, KeyCode::End);
+        press(&mut edit, KeyCode::Backspace);
+        type_text(&mut edit, "1.5");
+        let rows = edit.preview.as_ref().unwrap();
+        let values: Vec<_> = rows.iter().map(|row| row.new.clone().unwrap_or_default()).collect();
+        assert_eq!(values, ["0\\0\\-2.5", "0\\0\\-1", "0\\0\\0.5", "0\\0\\2"]);
     }
 }

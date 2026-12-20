@@ -233,12 +233,15 @@ Edit:
   Esc                  - Leave and discard changes
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
+  Tab/shift+Tab/↑/↓    - Next/previous person name (PN) component field
   \                    - Separates values of multi-valued elements
 
 Multi-edit:
-  Tab/shift+Tab        - Next/previous field
-  ←/→/Space            - Change the focused choice (scope, mode, order, add missing)
+  Tab/shift+Tab        - Next/previous field (a person name has one per component)
+  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing)
   ↑/↓/page-up/down     - Scroll the preview
+  j/k                  - Scroll the preview (outside text fields)
+  ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)
   Enter                - Apply to all listed files as one undo step (blocked while a file shows an error)
   Esc                  - Leave and discard changes
 

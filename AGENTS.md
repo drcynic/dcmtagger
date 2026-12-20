@@ -76,6 +76,7 @@ src/
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
 ├── tag_add.rs       Add popup: tag (hex or keyword) and VR of a new element, then the edit popup takes the value
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
+├── person_name.rs   PN component fields (Family/Given/Middle/Prefix/Suffix): split/join, filtered typing and paste; used by both edit popups
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
@@ -161,6 +162,10 @@ src/
    SOP Class/Instance UID and groups 0002/7FE0) and selects a neighbor. `DicomData::refresh_nodes_for` returns `false` if the nodes below
    a sequence no longer match its items; then the active tree is rebuilt (`rebuild_keeping_state` / `rebuild_tag_tree`) and cached trees are dropped.
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
+   PN values are edited in five `person_name::PersonNameFields` (Tab/Shift+Tab/↑/↓ switch; `^`, `=`, `\` are not typed; a pasted
+   `A^B^…` in the family field fills all fields), joined with `^` without trailing empty components and validated like typed PN text.
+   Values with `\` (VM > 1), `=` (ideographic/phonetic groups), control characters or more than 5 components stay one raw text field
+   (`raw_person_name` holds the reason shown in the VR hint).
 4. `State::Updated(elem)` → `BatchEditCmd::single(filename, old, new)` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
    All data changes go through `BatchEditCmd` (see "Batch edits" below): it writes the elements, marks the files as modified, calls
    `App::refresh_image_dataset` per file and then `App::refresh_after_batch(sources, structural)` once
@@ -194,7 +199,11 @@ src/
     whole series via `series_files_of`) and the tag is typed in (`resolve_tag`: hex or keyword, VR from the dictionary or an existing element).
     Elements inside sequences, `SQ` and binary VRs are refused. `multi_edit::compute_preview` (pure) builds one row per file from the values
     before the edit: same value, sequence (start + i × step; integer VRs need integer start/step, decimals via `format_decimal`, text VRs
-    substitute `{n}`; ordered by InstanceNumber, tree order or slice position) or slice position (IPP · (row × col) of IOP, DS/FL/FD only).
+    substitute `{n}`; ordered by InstanceNumber, tree order or slice position) or slice position (IPP · (row × col) of IOP, DS/FL/FD only,
+    single-valued). Multi-valued numeric targets (e.g. ImagePositionPatient) get the sequence per value: start/step `\`-separated with equal
+    counts (else a popup error), prefilled with the first file's value in order and zeros (`prefill_multi_valued_sequence`). PN targets use
+    `Field::NamePart(0..5)` instead of `Field::Value` (`sync_person_name`; raw fallback as in the edit popup); `{n}` works in any component.
+    Keys: `j`/`k` scroll and `h`/`l` change the choice on non-text fields, Ctrl+n/p scroll everywhere.
     Values go through `tag_edit::build_value` and `check_in_dataset` (character set of each file); rows are Changed / Added /
     Unchanged / Missing (adding off) / Error. Enter applies only without errors and with at least one change, as one `BatchEditCmd` of
     the changed and added files.

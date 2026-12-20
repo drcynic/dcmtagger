@@ -19,14 +19,14 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
 - [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
-- [ ] Multi-edit popup: vim keys and Ctrl+n/Ctrl+p, PN component fields (in progress: dcmtagger-pn-fields)
-      vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
-      scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`
-      multi-valued numeric elements (e.g. ImagePositionPatient) get component-wise Sequence mode (start/step `\`-separated)
 - [ ] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …); starts after the multi-edit/PN task is merged
 
 ## Done
 
+- [x] Multi-edit popup: vim keys and Ctrl+n/Ctrl+p, PN component fields
+      vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
+      scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`
+      multi-valued numeric elements (e.g. ImagePositionPatient) get component-wise Sequence mode (start/step `\`-separated)
 - [x] Startup: only the top level is expanded (root open, no sub nodes), first top-level node selected
 - [x] Anonymize/de-identify datasets according to DICOM PS3.15 Annex E (Attribute Confidentiality Profiles): Basic Profile plus (concept: `docs/plans/anonymization.md`)
       selectable options (e.g. retain UIDs/dates/device identity, clean descriptors); larger task, needs a plan

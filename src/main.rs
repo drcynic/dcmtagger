@@ -10,6 +10,7 @@ mod help;
 mod kitty_image;
 mod move_files;
 mod multi_edit;
+mod person_name;
 mod pixel_codec;
 mod receiver_form;
 mod receivers;
