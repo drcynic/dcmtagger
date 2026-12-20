@@ -238,6 +238,7 @@ impl<'a> App<'a> {
         if event::poll(std::time::Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(key_event) if key_event.kind == KeyEventKind::Press => self.handle_key_event(key_event),
+                Event::Paste(text) => self.handle_paste(&text),
                 _ => {}
             };
         }
@@ -338,6 +339,18 @@ impl<'a> App<'a> {
                 KeyCode::Down | KeyCode::Char('j') => help_overlay.scroll_down(),
                 _ => {}
             },
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        match self.mode {
+            Mode::Search => {
+                let first_line = text.lines().next().unwrap_or_default();
+                let modified = self.text_area.insert_str(first_line);
+                self.apply_search_text_edit(modified);
+            }
+            Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
+            Mode::Browse | Mode::Help(_) => {}
         }
     }
 
@@ -663,7 +676,12 @@ impl<'a> App<'a> {
     }
 
     fn edit_search_text(&mut self, key_event: KeyEvent) {
-        if !self.text_area.input(Input::from(key_event)) {
+        let modified = self.text_area.input(Input::from(key_event));
+        self.apply_search_text_edit(modified);
+    }
+
+    fn apply_search_text_edit(&mut self, modified: bool) {
+        if !modified {
             return;
         }
         if self.text_area.lines() == ["/"] {
@@ -1169,6 +1187,29 @@ mod tests {
         assert!(matches!(app.mode, Mode::Search));
         assert_eq!(search_line(&app), "/ab");
         assert_eq!(app.input_text.as_deref(), Some("/ab"));
+    }
+
+    #[test]
+    fn paste_into_search_inserts_first_line_and_searches() {
+        let mut app = search_app();
+        type_text(&mut app, "/");
+
+        app.handle_paste("ab\ncd");
+
+        assert!(matches!(app.mode, Mode::Search));
+        assert_eq!(search_line(&app), "/ab");
+        assert_eq!(app.input_text.as_deref(), Some("/ab"));
+    }
+
+    #[test]
+    fn paste_in_browse_mode_is_ignored() {
+        let mut app = search_app();
+
+        app.handle_paste("q/1");
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert!(!app.exit);
+        assert_eq!(search_line(&app), "");
     }
 
     #[test]

@@ -73,49 +73,65 @@ impl TagEdit {
     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> State {
         match key_event.code {
             KeyCode::Esc => State::Canceled,
-            KeyCode::Enter => {
-                // Alt+Enter in multiline mode confirms; plain Enter inserts a newline.
-                // Single-line/numeric: plain Enter always confirms.
-                match &self.edit_mode {
-                    EditMode::Multiline => {
-                        if key_event.modifiers.contains(KeyModifiers::ALT) {
-                            self.try_commit()
-                        } else {
-                            self.text_area.input(Input::from(key_event));
-                            State::Editing
-                        }
-                    }
-                    _ => self.try_commit(),
-                }
+            KeyCode::Enter => self.handle_enter(key_event),
+            // tui-textarea inserts a newline for these, so they must not bypass the Enter handling.
+            KeyCode::Char('\n' | '\r') => self.handle_enter(KeyEvent::new(KeyCode::Enter, key_event.modifiers)),
+            KeyCode::Char('m') if key_event.modifiers == KeyModifiers::CONTROL => {
+                self.handle_enter(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             }
+            KeyCode::Tab if self.edit_mode != EditMode::Multiline => State::Editing,
             KeyCode::Char(c) => {
-                let (row, col) = self.text_area.cursor();
-                let (component, col_in_component) = component_at(&self.text_area.lines()[row], col);
-                let is_numeric = matches!(
-                    self.edit_mode,
-                    EditMode::UnsignedInt { .. } | EditMode::SignedInt { .. } | EditMode::Float { .. }
-                );
-
-                let accepted = match &self.edit_mode {
-                    _ if is_numeric && c == VALUE_SEPARATOR => true,
-                    EditMode::UnsignedInt { .. } => is_unsigned_char(c),
-                    EditMode::SignedInt { .. } => is_signed_char(c, &component, col_in_component),
-                    EditMode::Float { .. } => is_float_char(c, &component),
-                    EditMode::AttributeTag => is_tag_char(c),
-                    _ => true,
-                };
-
-                if accepted {
+                if accepts_char(&self.edit_mode, &self.text_area, c) {
                     self.text_area.input(Input::from(key_event));
                     self.error_msg = None;
                 }
-
                 State::Editing
             }
             _ => {
                 self.text_area.input(Input::from(key_event));
                 State::Editing
             }
+        }
+    }
+
+    /// Inserts pasted text as a whole. In single-line modes a trailing line break is dropped, and text with
+    /// further line breaks or characters that could not be typed at their position is rejected with an error.
+    pub fn handle_paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.edit_mode == EditMode::Multiline {
+            self.text_area.insert_str(&text);
+            self.error_msg = None;
+            return;
+        }
+
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        if text.contains('\n') {
+            self.error_msg = Some("Pasted text must be a single line".to_string());
+            return;
+        }
+        let mut preview = self.text_area.clone();
+        preview.cut();
+        for c in text.chars() {
+            if !accepts_char(&self.edit_mode, &preview, c) {
+                self.error_msg = Some(format!(
+                    "Pasted text contains {c:?}, which is not allowed for VR {}",
+                    self.element.vr()
+                ));
+                return;
+            }
+            preview.insert_char(c);
+        }
+        self.text_area.insert_str(text);
+        self.error_msg = None;
+    }
+
+    /// Alt+Enter in multiline mode confirms and plain Enter inserts a newline; in all other modes Enter confirms.
+    fn handle_enter(&mut self, key_event: KeyEvent) -> State {
+        if self.edit_mode == EditMode::Multiline && !key_event.modifiers.contains(KeyModifiers::ALT) {
+            self.text_area.input(Input::from(key_event));
+            State::Editing
+        } else {
+            self.try_commit()
         }
     }
 
@@ -422,6 +438,24 @@ fn component_at(line: &str, cursor_col: usize) -> (String, usize) {
         .position(|&c| c == VALUE_SEPARATOR)
         .map_or(chars.len(), |i| col + i);
     (chars[start..end].iter().collect(), col - start)
+}
+
+/// Is `c` admissible at the cursor position of `text_area` in `edit_mode`?
+fn accepts_char(edit_mode: &EditMode, text_area: &TextArea, c: char) -> bool {
+    let (row, col) = text_area.cursor();
+    let (component, col_in_component) = component_at(&text_area.lines()[row], col);
+    let is_numeric = matches!(
+        edit_mode,
+        EditMode::UnsignedInt { .. } | EditMode::SignedInt { .. } | EditMode::Float { .. }
+    );
+    match edit_mode {
+        _ if is_numeric && c == VALUE_SEPARATOR => true,
+        EditMode::UnsignedInt { .. } => is_unsigned_char(c),
+        EditMode::SignedInt { .. } => is_signed_char(c, &component, col_in_component),
+        EditMode::Float { .. } => is_float_char(c, &component),
+        EditMode::AttributeTag => is_tag_char(c),
+        EditMode::Multiline | EditMode::SingleLine => !c.is_control(),
+    }
 }
 
 /// Is this character admissible while typing an unsigned integer?
@@ -798,6 +832,138 @@ mod tests {
         clear(&mut edit);
         type_text(&mut edit, "-1.5.\\-2.5e3e");
         assert_eq!(edit.text_area.lines(), ["-1.5\\-2.5e3"]);
+    }
+
+    fn edit_with_text(tag: Tag, vr: VR, text: &str) -> TagEdit {
+        let mut edit = TagEdit::new(&DataElement::new(tag, vr, PrimitiveValue::from(text)));
+        clear(&mut edit);
+        edit
+    }
+
+    #[test]
+    fn test_paste_valid_numeric_text_is_inserted() {
+        let mut edit = edit_with_text(tags::SELECTOR_FD_VALUE, VR::FD, "");
+        edit.handle_paste("-1.5\\2e3\r\n");
+        assert_eq!(edit.text_area.lines(), ["-1.5\\2e3"]);
+        assert_eq!(edit.error_msg, None);
+        let updated = updated_element(edit.handle_key_event(key(KeyCode::Enter)));
+        assert_eq!(
+            updated.value().primitive(),
+            Some(&PrimitiveValue::F64([-1.5, 2e3].into_iter().collect()))
+        );
+    }
+
+    #[test]
+    fn test_paste_with_invalid_chars_is_rejected_unchanged() {
+        let mut edit = edit_with_text(tags::ROWS, VR::US, "");
+        type_text(&mut edit, "12");
+        edit.handle_paste("3a4");
+        assert_eq!(edit.text_area.lines(), ["12"]);
+        assert_eq!(
+            edit.error_msg.as_deref(),
+            Some("Pasted text contains 'a', which is not allowed for VR US")
+        );
+
+        type_text(&mut edit, "3");
+        assert_eq!(edit.error_msg, None);
+        assert_eq!(edit.text_area.lines(), ["123"]);
+    }
+
+    #[test]
+    fn test_paste_respects_position_dependent_filters() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "5");
+        edit.handle_paste("-3");
+        assert_eq!(edit.text_area.lines(), ["5"]);
+        assert!(edit.error_msg.is_some());
+
+        edit.handle_paste("\\-3");
+        assert_eq!(edit.text_area.lines(), ["5\\-3"]);
+
+        let mut edit = edit_with_text(tags::SELECTOR_FD_VALUE, VR::FD, "");
+        type_text(&mut edit, "1.5");
+        edit.handle_paste(".5");
+        assert_eq!(edit.text_area.lines(), ["1.5"]);
+    }
+
+    #[test]
+    fn test_paste_replaces_selection_before_filtering() {
+        let mut edit = edit_with_text(tags::SELECTOR_SS_VALUE, VR::SS, "");
+        type_text(&mut edit, "-7");
+        edit.text_area.select_all();
+        edit.handle_paste("-9");
+        assert_eq!(edit.text_area.lines(), ["-9"]);
+    }
+
+    #[test]
+    fn test_paste_multiple_lines_into_single_line_mode_is_rejected() {
+        let mut edit = edit_with_text(tags::STUDY_DESCRIPTION, VR::LO, "ABC");
+        edit.handle_paste("first\nsecond");
+        edit.handle_paste("first\rsecond");
+        assert_eq!(edit.text_area.lines(), [""]);
+        assert_eq!(edit.error_msg.as_deref(), Some("Pasted text must be a single line"));
+
+        edit.handle_paste("tab\there");
+        assert_eq!(edit.text_area.lines(), [""]);
+    }
+
+    #[test]
+    fn test_paste_into_attribute_tag_mode() {
+        let mut edit = edit_with_text(tags::SELECTOR_AT_VALUE, VR::AT, "");
+        edit.handle_paste("(0008,0020)\n");
+        assert_eq!(edit.text_area.lines(), ["(0008,0020)"]);
+        edit.handle_paste("\\(0010,0010x)");
+        assert_eq!(edit.text_area.lines(), ["(0008,0020)"]);
+        assert!(edit.error_msg.is_some());
+    }
+
+    #[test]
+    fn test_paste_multiline_keeps_line_breaks() {
+        let mut edit = edit_with_text(tags::IMAGE_COMMENTS, VR::LT, "");
+        edit.handle_paste("first\r\nsecond\rthird");
+        assert_eq!(edit.text_area.lines(), ["first", "second", "third"]);
+        assert_eq!(updated_value(edit.handle_key_event(alt_enter())), "first\r\nsecond\r\nthird");
+    }
+
+    #[test]
+    fn test_newline_keys_confirm_in_single_line_mode() {
+        for event in [
+            key(KeyCode::Char('\n')),
+            key(KeyCode::Char('\r')),
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL),
+        ] {
+            let mut edit = edit_with_text(tags::STUDY_DESCRIPTION, VR::LO, "");
+            type_text(&mut edit, "AB");
+            assert_eq!(updated_value(edit.handle_key_event(event)), "AB");
+        }
+
+        let mut edit = edit_with_text(tags::ROWS, VR::US, "");
+        type_text(&mut edit, "1x");
+        let state = edit.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+        assert_eq!(updated_element(state).value().primitive(), Some(&PrimitiveValue::from(1u16)));
+    }
+
+    #[test]
+    fn test_newline_keys_insert_line_in_multiline_mode() {
+        let mut edit = edit_with_text(tags::IMAGE_COMMENTS, VR::LT, "");
+        type_text(&mut edit, "a");
+        edit.handle_key_event(key(KeyCode::Char('\n')));
+        edit.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+        type_text(&mut edit, "b");
+        assert_eq!(edit.text_area.lines(), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn test_tab_is_ignored_in_single_line_modes() {
+        for (tag, vr) in [
+            (tags::STUDY_DESCRIPTION, VR::LO),
+            (tags::ROWS, VR::US),
+            (tags::SELECTOR_AT_VALUE, VR::AT),
+        ] {
+            let mut edit = edit_with_text(tag, vr, "");
+            edit.handle_key_event(key(KeyCode::Tab));
+            assert_eq!(edit.text_area.lines(), [""], "{vr}");
+        }
     }
 
     fn write_and_read_back(test_name: &str, elements: Vec<TagElement>) -> dicom_object::DefaultDicomObject {

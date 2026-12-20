@@ -21,7 +21,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
-- [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies) (in progress: dcmtagger-paste-filter)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
 - [ ] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now (in progress: dcmtagger-nested-edit-block)
@@ -30,6 +29,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies)
 - [x] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference
 - [x] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal
 - [x] Help overlay lines do not wrap and are cut off in narrow terminals
