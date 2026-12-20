@@ -6,7 +6,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Open
 
-- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`)
+- [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset) (concept: `docs/plans/multi-file-edit.md`) (in progress: dcmtagger-multi-file-edit)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [ ] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
@@ -16,8 +16,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
-- [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task) (concept: `docs/plans/compressed-decode.md`)
-- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`)
+- [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task) (concept: `docs/plans/compressed-decode.md`) (in progress: dcmtagger-compressed-decode)
+- [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`) (in progress: dcmtagger-visible-nodes)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
@@ -29,6 +29,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
+- [ ] Edit all tag types, phases A + C: string VR validation and multi-values, binary VRs (`docs/plans/edit-all-tag-types.md`) (in progress: dcmtagger-edit-tags-ac)
+- [ ] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`) (in progress: dcmtagger-send-p1)
 
 ## Done
 
