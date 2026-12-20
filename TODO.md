@@ -65,8 +65,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [x] Update AGENTS.md architecture/known issues to the current code (status.rs, image mode, cine, pipeline, edit rules)
 - [x] Cine: `space play` footer hint is also shown for single-frame images
 - [x] Manual check of cine playback (confirmed working by the user in WezTerm with enhanced CT data)
-- [x] Cine playback in image mode (requested 2026-12-20): `Space` play/stop, while playing `,`/`.` slower/faster; test data
-      `/Users/cynic/dev/atlas/dicom-data/ciartic-data/enhanced-ct` (local only)
+- [x] Cine playback in image mode (requested 2026-12-20): `Space` play/stop, while playing `,`/`.` slower/faster; tested with local
+      enhanced CT data
 - [x] Manual check with a real multi-frame file (confirmed working by the user with enhanced CT data)
 
 - [x] Select the first file node at startup so an image is visible right away (requested 2026-12-20)
