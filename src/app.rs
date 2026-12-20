@@ -83,10 +83,21 @@ enum ImageAction {
     Clear,
 }
 
+/// What a user-adjusted window applies to: all files of a series, or only the file if it has no SeriesInstanceUID.
+#[derive(Debug, Clone, PartialEq)]
+enum WindowScope {
+    Series(String),
+    File(String),
+}
+
 fn series_instance_uid(dataset: &InMemDicomObject) -> Option<String> {
     let uid = dataset.element(tags::SERIES_INSTANCE_UID).ok()?.to_str().ok()?;
     let uid = uid.trim_end_matches(['\0', ' ']);
     (!uid.is_empty()).then(|| uid.to_string())
+}
+
+fn window_scope(dataset: &InMemDicomObject, file: &str) -> WindowScope {
+    series_instance_uid(dataset).map_or_else(|| WindowScope::File(file.to_string()), WindowScope::Series)
 }
 
 fn format_window_value(value: f64) -> String {
@@ -127,15 +138,16 @@ pub struct App<'a> {
     /// File and frame whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
     shown_image: Option<ImageKey>,
     shown_image_frames: u32,
-    /// Frame chosen with the frame keys; dropped when another file is selected, so a new file starts at frame 0.
+    /// File and frame the frame keys and `image_view` belong to; another file, or the same file after no image was
+    /// shown, starts at frame 0 with the default view.
     current_frame: Option<ImageKey>,
     image: KittyImage,
     /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
     image_status: Option<String>,
-    shown_image_series: Option<String>,
-    /// Window set with the W/L keys, kept for further files of the same series.
-    user_window: Option<(Option<String>, Window)>,
+    shown_window_scope: Option<WindowScope>,
+    /// Window set with the W/L keys, kept for reloads within its scope.
+    user_window: Option<(WindowScope, Window)>,
     /// Window change from a key press, applied (re-windowed and uploaded) by the next `update_image`.
     pending_window: Option<Window>,
     image_view: ImageView,
@@ -154,9 +166,6 @@ impl<'a> App<'a> {
         let mut text_area = TextArea::new(Vec::new());
         text_area.set_cursor_style(Style::default());
 
-        let image = KittyImage::new_dummy(100, 100);
-        image.upload(&mut std::io::stdout())?;
-
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
         let mut status = StatusLine::default();
@@ -170,7 +179,6 @@ impl<'a> App<'a> {
             tree_widget,
             text_area,
             show_debug_info: param.debug,
-            image,
             status,
             ..Default::default()
         })
@@ -181,7 +189,9 @@ impl<'a> App<'a> {
             terminal.draw(|frame| self.draw(frame))?;
             self.handle_events()?;
         }
-        self.image.delete(&mut std::io::stdout())?;
+        if self.has_uploaded_image() {
+            self.image.delete(&mut std::io::stdout())?;
+        }
 
         Ok(())
     }
@@ -592,7 +602,7 @@ impl<'a> App<'a> {
             width: (current.width + width_steps * step).max(1.0),
         };
         self.pending_window = Some(window);
-        self.user_window = Some((self.shown_image_series.clone(), window));
+        self.user_window = self.shown_window_scope.clone().map(|scope| (scope, window));
     }
 
     fn reset_window(&mut self) {
@@ -629,17 +639,27 @@ impl<'a> App<'a> {
     }
 
     fn wanted_image(&mut self) -> Option<ImageKey> {
-        let file = self.selected_file()?.to_string();
-        if self.current_frame.as_ref().is_some_and(|key| key.file != file) {
+        let Some(file) = self.selected_file() else {
             self.current_frame = None;
+            return None;
+        };
+        if self.current_frame.as_ref().is_none_or(|key| key.file != file) {
+            self.current_frame = Some(ImageKey {
+                file: file.to_string(),
+                frame: 0,
+            });
+            self.image_view = ImageView::default();
         }
-        let frame = self.current_frame.as_ref().map_or(0, |key| key.frame);
-        Some(ImageKey { file, frame })
+        self.current_frame.clone()
     }
 
+    /// File the selected node belongs to; the root belongs to no file.
     fn selected_file(&self) -> Option<&str> {
-        let node = self.tree_widget.nodes.get(self.tree_widget.selected_id)?;
-        node.source.as_ref().map(|source| source.filename.as_str())
+        let tree = &self.tree_widget;
+        if tree.selected_id == tree.root_id {
+            return None;
+        }
+        tree.nearest_source(tree.selected_id).map(|source| source.filename.as_str())
     }
 
     fn update_image(&mut self, out: &mut impl io::Write) {
@@ -647,8 +667,12 @@ impl<'a> App<'a> {
         match image_action(self.show_image, self.shown_image.as_ref(), wanted) {
             ImageAction::Keep => {}
             ImageAction::Clear => {
-                let _ = self.image.delete(out);
+                if self.has_uploaded_image() {
+                    let _ = self.image.delete(out);
+                    self.image = KittyImage::default();
+                }
                 self.invalidate_image();
+                self.current_frame = None;
             }
             ImageAction::Load(key) => {
                 let previous = self
@@ -658,26 +682,23 @@ impl<'a> App<'a> {
                 let frame_change = previous.is_some();
                 let dataset = self.dicom_data.dicom_obj_and_path_for_filename(&key.file).0;
                 self.shown_image_frames = dataset.map_or(1, |dataset| kitty_image::number_of_frames(dataset));
+                self.shown_window_scope = dataset.map(|dataset| window_scope(dataset, &key.file));
                 let decoded = match (dataset, previous) {
-                    (Some(dataset), Some(previous)) => previous.with_frame(dataset, key.frame).map(|decoded| (decoded, None)),
-                    (Some(dataset), None) => {
-                        DecodedImage::from_dataset_frame(dataset, key.frame).map(|decoded| (decoded, series_instance_uid(dataset)))
-                    }
+                    (Some(dataset), Some(previous)) => previous.with_frame(dataset, key.frame),
+                    (Some(dataset), None) => DecodedImage::from_dataset_frame(dataset, key.frame),
                     (None, _) => Err("File not loaded".to_string()),
                 };
                 match decoded {
-                    Ok((decoded, _)) if frame_change => {
+                    Ok(decoded) if frame_change => {
                         self.decoded_image = Some(decoded);
                         self.image_status = None;
                         self.upload_decoded_image(out);
                     }
-                    Ok((mut decoded, series)) => {
+                    Ok(mut decoded) => {
                         match &self.user_window {
-                            Some((user_series, window)) if series.is_some() && *user_series == series => decoded.window = *window,
+                            Some((scope, window)) if self.shown_window_scope.as_ref() == Some(scope) => decoded.window = *window,
                             _ => self.user_window = None,
                         }
-                        self.shown_image_series = series;
-                        self.image_view = ImageView::default();
                         self.decoded_image = Some(decoded);
                         self.image_status = None;
                         self.upload_decoded_image(out);
@@ -700,6 +721,10 @@ impl<'a> App<'a> {
             decoded.window = window;
             self.upload_decoded_image(out);
         }
+    }
+
+    fn has_uploaded_image(&self) -> bool {
+        self.image.width() > 0
     }
 
     fn upload_decoded_image(&mut self, out: &mut impl io::Write) {
@@ -1063,7 +1088,7 @@ impl<'a> App<'a> {
             };
             let cell_ratio = self.cell_ratio.unwrap_or(kitty_image::DEFAULT_CELL_WIDTH_OVER_HEIGHT);
             let _ = self.image.place(out, self.image_area, cell_ratio, self.image_view);
-        } else {
+        } else if self.has_uploaded_image() {
             let _ = self.image.hide(out);
         }
     }
@@ -1843,6 +1868,59 @@ mod tests {
         assert_eq!(window(&app), second_default);
     }
 
+    fn remove_series(app: &mut App, filename: &str) {
+        let source = TagSource {
+            tag: tags::SERIES_INSTANCE_UID,
+            filename: filename.to_string(),
+        };
+        app.dicom_data
+            .dicom_obj_for_source_mut(&source)
+            .unwrap()
+            .remove_element(tags::SERIES_INSTANCE_UID);
+    }
+
+    fn edit_without_change(app: &mut App, node_id: tree_widget::Id) {
+        let source = app.tree_widget.nodes[node_id].source.as_ref().unwrap();
+        let element = app
+            .dicom_data
+            .dicom_obj_for_source(source)
+            .unwrap()
+            .element(source.tag)
+            .unwrap()
+            .clone();
+        let filename = source.filename.clone();
+        app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
+    }
+
+    #[test]
+    fn user_window_without_series_is_kept_for_the_same_file_only() {
+        let mut app = image_app();
+        remove_series(&mut app, "test.dcm");
+        remove_series(&mut app, "test2.dcm");
+        let first = tag_nodes_of(&app, "test.dcm")[0];
+        let second = tag_nodes_of(&app, "test2.dcm")[0];
+        select_and_update(&mut app, first);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('L'));
+        update(&mut app);
+        let adjusted = window(&app);
+        press(&mut app, KeyCode::Tab);
+
+        edit_without_change(&mut app, first);
+        select_and_update(&mut app, first);
+        assert_eq!(window(&app), adjusted);
+        app.undo_cmd();
+        select_and_update(&mut app, first);
+        assert_eq!(window(&app), adjusted);
+        app.redo_cmd();
+        select_and_update(&mut app, first);
+        assert_eq!(window(&app), adjusted);
+
+        select_and_update(&mut app, second);
+        assert_eq!(window(&app), app.decoded_image.as_ref().unwrap().default_window);
+        assert_eq!(app.user_window, None);
+    }
+
     #[test]
     fn footer_shows_image_hints_in_image_mode() {
         let mut app = shown_image_app();
@@ -1880,6 +1958,51 @@ mod tests {
     }
 
     #[test]
+    fn file_and_group_nodes_show_the_image_of_their_file() {
+        let mut app = image_app();
+        let root_id = app.tree_widget.root_id;
+        let file_nodes = app.tree_widget.nodes[root_id].children.clone();
+        assert_eq!(file_nodes.len(), 2);
+        let second_file = file_nodes[1];
+        let group = app.tree_widget.nodes[second_file].children[0];
+        assert!(app.tree_widget.nodes[second_file].source.is_none() && app.tree_widget.nodes[group].source.is_none());
+
+        select_and_update(&mut app, second_file);
+        assert_eq!(app.shown_image_file(), Some("test2.dcm"));
+        assert!(app.decoded_image.is_some());
+        select_and_update(&mut app, file_nodes[0]);
+        assert_eq!(app.shown_image_file(), Some("test.dcm"));
+        select_and_update(&mut app, group);
+        assert_eq!(app.shown_image_file(), Some("test2.dcm"));
+        select_and_update(&mut app, root_id);
+        assert_eq!(app.shown_image_file(), None);
+    }
+
+    #[test]
+    fn tag_header_node_shows_the_image_of_its_first_file() {
+        let mut app = image_app();
+        app.sort_by_tag(0);
+        let tree = &app.tree_widget;
+        let header = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.source.is_none() && node.children.len() == 2 && node.children.iter().all(|&child| tree.nodes[child].source.is_some())
+            })
+            .map(|(id, _)| id)
+            .unwrap();
+        let first_child = tree.nodes[header].children[0];
+        let first_file = tree.nodes[first_child].source.as_ref().unwrap().filename.clone();
+
+        select_and_update(&mut app, header);
+        assert_eq!(app.shown_image_file(), Some(first_file.as_str()));
+
+        let root_id = app.tree_widget.root_id;
+        select_and_update(&mut app, root_id);
+        assert_eq!(app.shown_image_file(), None);
+    }
+
+    #[test]
     fn image_and_status_are_cleared_for_node_without_file() {
         let mut app = image_app();
         let node_id = tag_nodes_of(&app, "test.dcm")[0];
@@ -1891,6 +2014,40 @@ mod tests {
 
         assert_eq!(app.shown_image_file(), None);
         assert_eq!(app.image_status, None);
+    }
+
+    #[test]
+    fn no_image_is_uploaded_or_placed_before_one_is_shown() {
+        let mut app = App::new(AppParameter {
+            input_path: "testdata".to_string(),
+            debug: false,
+            skip_pixel_data: false,
+        })
+        .unwrap();
+        assert!(!app.has_uploaded_image());
+
+        let mut out = Vec::new();
+        app.update_image(&mut out);
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        app.show_image = true;
+        app.shown_image = Some(key("test.dcm", 0));
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+
+        app.shown_image = None;
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        let upload = String::from_utf8(select_and_update(&mut app, node_id)).unwrap();
+        assert!(upload.starts_with("\x1b_Ga=t,"), "{upload:?}");
+        let mut out = Vec::new();
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        assert!(String::from_utf8(out).unwrap().contains("a=p"));
+
+        let root_id = app.tree_widget.root_id;
+        assert!(select_and_update(&mut app, root_id).starts_with(b"\x1b_Ga=d"));
+        assert!(!app.has_uploaded_image());
+        let mut out = Vec::new();
+        app.place_image(&mut out, Rect::new(40, 0, 40, 40));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -2426,7 +2583,8 @@ mod tests {
         file.write_to_file(dir.join(name)).unwrap();
     }
 
-    /// `multi.dcm` has 3 frames of 1x2 pixels without a window; `single.dcm` has one frame.
+    /// `multi.dcm` has 3 frames of 1x2 pixels without a window; `single.dcm` has one frame; the pixel data of
+    /// `broken.dcm` ends after its second of 3 frames.
     fn frames_app() -> App<'static> {
         static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2435,6 +2593,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         write_frames_file(&dir, "multi.dcm", 3, &[0, 100, 50, 200, 10, 20]);
         write_frames_file(&dir, "single.dcm", 1, &[0, 100]);
+        write_frames_file(&dir, "broken.dcm", 3, &[0, 100, 50, 200]);
         let dicom_data = DicomData::new(&dir, false).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let tree_widget = dicom_data.tree_sorted_by_filename();
@@ -2529,6 +2688,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_frame_keeps_window_and_zoom_for_the_next_frame() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "broken.dcm");
+        app.enter_image_mode();
+        press(&mut app, KeyCode::Char('+'));
+        press_and_update(&mut app, KeyCode::Char('H'));
+        let window = app.decoded_image.as_ref().unwrap().window;
+        let zoom = app.image_view.zoom;
+        assert!(zoom > 1.0);
+
+        press_and_update(&mut app, KeyCode::End);
+        assert_eq!(shown_frame(&app), Some(2));
+        assert_eq!(app.decoded_image, None);
+        assert!(app.image_status.is_some());
+
+        press_and_update(&mut app, KeyCode::Char(','));
+        assert_eq!(shown_frame(&app), Some(1));
+        assert_eq!(frame_values(&app), vec![50.0, 200.0]);
+        assert_eq!(app.decoded_image.as_ref().unwrap().window, window);
+        assert_eq!(app.image_view.zoom, zoom);
+    }
+
+    #[test]
+    fn edit_undo_and_redo_keep_zoom_and_pan_until_another_file_is_shown() {
+        let mut app = shown_image_app();
+        let node_id = app.tree_widget.selected_id;
+        app.place_image(&mut Vec::new(), Rect::new(40, 0, 40, 40));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('+'));
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Tab);
+        let view = app.image_view;
+        assert!(view.zoom > 1.0 && view.pan_x > 0.0, "{view:?}");
+
+        edit_without_change(&mut app, node_id);
+        select_and_update(&mut app, node_id);
+        assert_eq!(app.image_view, view);
+        app.undo_cmd();
+        select_and_update(&mut app, node_id);
+        assert_eq!(app.image_view, view);
+        app.redo_cmd();
+        select_and_update(&mut app, node_id);
+        assert_eq!(app.image_view, view);
+
+        let other_file = tag_nodes_of(&app, "test2.dcm")[0];
+        select_and_update(&mut app, other_file);
+        assert_eq!(app.image_view, ImageView::default());
+    }
+
+    #[test]
     fn min_max_window_stays_stable_across_frames() {
         let mut app = frames_app();
         select_file_and_update(&mut app, "multi.dcm");
@@ -2557,6 +2766,32 @@ mod tests {
         assert_eq!(app.shown_image_file(), Some("multi.dcm"));
         assert_eq!(shown_frame(&app), Some(0));
         assert_eq!(frame_values(&app), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn showing_no_file_resets_frame_and_view() {
+        let mut app = frames_app();
+        select_file_and_update(&mut app, "multi.dcm");
+        app.image_view.zoom = 2.0;
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert_eq!(shown_frame(&app), Some(1));
+
+        let root_id = app.tree_widget.root_id;
+        select_and_update(&mut app, root_id);
+        assert_eq!(app.shown_image_file(), None);
+        select_file_and_update(&mut app, "multi.dcm");
+        assert_eq!(shown_frame(&app), Some(0));
+        assert_eq!(frame_values(&app), vec![0.0, 100.0]);
+        assert_eq!(app.image_view, ImageView::default());
+
+        app.image_view.zoom = 2.0;
+        press_and_update(&mut app, KeyCode::Char('.'));
+        app.toggle_images();
+        update_frames_image(&mut app);
+        app.toggle_images();
+        update_frames_image(&mut app);
+        assert_eq!(shown_frame(&app), Some(0));
+        assert_eq!(app.image_view, ImageView::default());
     }
 
     #[test]

@@ -20,18 +20,19 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale (in progress: dcmtagger-image-color-lut)
 - [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note (in progress: dcmtagger-image-color-lut-2)
-- [ ] `App::new` uploads a 100x100 dummy image at startup (in progress: dcmtagger-image-state-fixes-4)
 - [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
       (also tmux/WezTerm), W/L speed on large images, image mode border/title
-- [ ] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit) (in progress: dcmtagger-image-state-fixes)
-- [ ] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets (in progress: dcmtagger-image-state-fixes-2)
-- [ ] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0 (in progress: dcmtagger-image-state-fixes-3)
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
-- [ ] Show the image for every node that belongs to a file (sort order 1 file and group nodes, sort order 2/3 tag header → first file); (in progress: dcmtagger-image-state-fixes-5)
-      only the root shows no image (requested 2026-12-20)
+- [ ] Image: if frame 0 fails to decode and the dataset has no window, all frames fail (min/max fallback is always taken from frame 0)
 
 ## Done
 
+- [x] Show the image for every node that belongs to a file (sort order 1 file and group nodes, sort order 2/3 tag header → first file);
+      only the root shows no image (requested 2026-12-20)
+- [x] `App::new` uploads a 100x100 dummy image at startup
+- [x] Image: moving to a node without file and back to the same file restores the previous frame instead of frame 0
+- [x] Image: after a frame fails to decode, the next good frame loads from scratch (hand-adjusted W/L and zoom/pan lost); after edit/undo/redo zoom/pan resets
+- [x] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit)
 - [x] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [x] Status messages with a level (decided 2026-12-20): errors, warnings and info (saved, quit warning, edit refusals, ...)

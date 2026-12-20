@@ -76,6 +76,28 @@ impl TreeWidget {
         false
     }
 
+    /// Source of the node itself, else of its nearest ancestor, else of its first descendant in tree order.
+    pub fn nearest_source(&self, node_id: Id) -> Option<&TagSource> {
+        let mut id = Some(node_id);
+        while let Some(current) = id
+            && let Some(node) = self.nodes.get(current)
+        {
+            if node.source.is_some() {
+                return node.source.as_ref();
+            }
+            id = node.parent_id;
+        }
+        let mut stack = vec![node_id];
+        while let Some(current) = stack.pop() {
+            let node = self.nodes.get(current)?;
+            if node.source.is_some() {
+                return node.source.as_ref();
+            }
+            stack.extend(node.children.iter().rev());
+        }
+        None
+    }
+
     pub fn is_open(&self, node_id: &Id) -> bool {
         self.open_nodes.contains(node_id)
     }
@@ -714,6 +736,32 @@ mod tests {
         assert!(tree.has_ancestor_with_source(item_id));
         assert!(tree.has_ancestor_with_source(nested_id));
         assert!(!tree.has_ancestor_with_source(tree.root_id));
+    }
+
+    #[test]
+    fn nearest_source_prefers_own_then_ancestor_then_first_descendant() {
+        let source = |tag, filename: &str| {
+            Some(TagSource {
+                tag,
+                filename: filename.to_string(),
+            })
+        };
+        let mut tree = TreeWidget::new("root".to_string());
+        let file_id = tree.add_child("a.dcm", tree.root_id, None);
+        let empty_group_id = tree.add_child("0002", file_id, None);
+        let group_id = tree.add_child("0008", file_id, None);
+        let seq_id = tree.add_child("sequence", group_id, source(dicom_core::Tag(0x0008, 0x1115), "a.dcm"));
+        let item_id = tree.add_child("Item 1", seq_id, None);
+        tree.add_child("nested", item_id, source(dicom_core::Tag(0x0008, 0x1150), "nested.dcm"));
+        tree.add_child("b.dcm", tree.root_id, None);
+
+        let filename = |id| tree.nearest_source(id).map(|s| s.filename.as_str());
+        assert_eq!(filename(seq_id), Some("a.dcm"));
+        assert_eq!(filename(item_id), Some("a.dcm"));
+        assert_eq!(filename(group_id), Some("a.dcm"));
+        assert_eq!(filename(file_id), Some("a.dcm"));
+        assert_eq!(filename(empty_group_id), None);
+        assert_eq!(filename(tree.root_id), Some("a.dcm"));
     }
 
     fn sample_tree() -> (TreeWidget, Id, Id, Id) {
