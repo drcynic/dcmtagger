@@ -237,6 +237,8 @@ pub enum ColorModel {
     Monochrome,
     Palette(Arc<PaletteLut>),
     Rgb,
+    /// YBR_FULL or YBR_FULL_422; 4:2:2 pixel pairs are already expanded when decoding.
+    YbrFull,
 }
 
 impl ColorModel {
@@ -349,7 +351,7 @@ impl DecodedImage {
                 .iter()
                 .flat_map(|&v| [lut.red.lookup(v), lut.green.lookup(v), lut.blue.lookup(v)])
                 .collect(),
-            ColorModel::Rgb => self.frame.values.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect(),
+            ColorModel::Rgb | ColorModel::YbrFull => self.frame.values.iter().map(|&v| v.clamp(0.0, 255.0) as u8).collect(),
         };
         RgbImage {
             width: self.frame.width,
@@ -409,6 +411,10 @@ pub fn color_model(dataset: &InMemDicomObject) -> Result<ColorModel, String> {
         (1, Some("PALETTE COLOR")) => Ok(ColorModel::Palette(Arc::new(palette_from_dataset(dataset)?))),
         (1, _) => Ok(ColorModel::Monochrome),
         (3, Some("RGB")) => Ok(ColorModel::Rgb),
+        (3, Some("YBR_FULL" | "YBR_FULL_422")) => Ok(ColorModel::YbrFull),
+        (3, Some(other @ ("YBR_PARTIAL_422" | "YBR_PARTIAL_420" | "YBR_ICT" | "YBR_RCT"))) => Err(format!(
+            "Image not supported: photometric interpretation {other} (only used with compressed or retired encodings)"
+        )),
         (3, other) => Err(format!(
             "Image not supported: photometric interpretation {}",
             other.unwrap_or("missing")
@@ -512,6 +518,7 @@ struct StoredFrame {
     height: u32,
     samples_per_pixel: u32,
     bits_stored: u32,
+    signed: bool,
     /// Interleaved samples, sign-extended if PixelRepresentation is 1.
     values: Vec<i32>,
 }
@@ -522,14 +529,18 @@ fn decode_frame_for(dataset: &InMemDicomObject, frame_index: u32, color: &ColorM
     }
     let stored = decode_stored_frame(dataset, frame_index)?;
     let values = match color {
-        ColorModel::Rgb => {
-            let max = f64::from((1u32 << stored.bits_stored) - 1);
-            stored
-                .values
-                .iter()
-                .map(|&v| (f64::from(v.max(0)) * 255.0 / max).round() as f32)
-                .collect()
-        }
+        ColorModel::Rgb => stored
+            .values
+            .iter()
+            .map(|&v| color_sample_to_8_bit(v, &stored).round() as f32)
+            .collect(),
+        ColorModel::YbrFull => stored
+            .values
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|ybr| ybr_full_to_rgb(ybr.map(|v| color_sample_to_8_bit(v, &stored))))
+            .collect(),
         _ => stored.values.iter().map(|&v| v as f32).collect(),
     };
     Ok(RawFrame {
@@ -537,6 +548,20 @@ fn decode_frame_for(dataset: &InMemDicomObject, frame_index: u32, color: &ColorM
         height: stored.height,
         values,
     })
+}
+
+/// Scales a color sample to 0..=255. Signed samples (PixelRepresentation 1, not allowed for color images by most
+/// IODs) are offset by half the range, so a signed Cb/Cr of 0 maps to the neutral 128 of the YBR formulas.
+fn color_sample_to_8_bit(value: i32, stored: &StoredFrame) -> f64 {
+    let max = f64::from((1u32 << stored.bits_stored) - 1);
+    let offset = if stored.signed { 1i32 << (stored.bits_stored - 1) } else { 0 };
+    f64::from((value + offset).max(0)) * 255.0 / max
+}
+
+/// PS3.3 C.7.6.3.1.2, inverse of the YBR_FULL equations.
+fn ybr_full_to_rgb([y, cb, cr]: [f64; 3]) -> [f32; 3] {
+    let (cb, cr) = (cb - 128.0, cr - 128.0);
+    [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb].map(|v| v.round().clamp(0.0, 255.0) as f32)
 }
 
 /// Decodes one frame of uncompressed monochrome pixel data into modality values.
@@ -581,6 +606,15 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
     if width == 0 || height == 0 {
         return Err("Image not supported: empty image".to_string());
     }
+    let ybr_422 = samples_per_pixel == 3 && optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION).as_deref() == Some("YBR_FULL_422");
+    if ybr_422 && width % 2 != 0 {
+        return Err(format!("Image not supported: YBR_FULL_422 with odd width {width}"));
+    }
+    if ybr_422 && optional_uint(dataset, tags::PLANAR_CONFIGURATION) == Some(1) {
+        return Err("Image not supported: YBR_FULL_422 with planar configuration 1".to_string());
+    }
+    // PS3.3 C.7.6.3.1.2: uncompressed 4:2:2 stores Y1 Y2 Cb Cr per horizontal pixel pair.
+    let stored_samples_per_pixel = if ybr_422 { 2 } else { samples_per_pixel };
 
     let available = match (bits_allocated, pixels) {
         (16, PrimitiveValue::U16(v)) => v.len(),
@@ -603,15 +637,15 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
     }
 
     let pixel_count = width as usize * height as usize;
-    let frame_len = pixel_count * samples_per_pixel as usize;
+    let frame_len = pixel_count * stored_samples_per_pixel as usize;
     let start = frame_index as usize * frame_len;
     let end = start + frame_len;
     if available < end {
         return Err(if frame_index == 0 {
-            let samples = if samples_per_pixel == 1 {
+            let samples = if stored_samples_per_pixel == 1 {
                 String::new()
             } else {
-                format!("x{samples_per_pixel}")
+                format!("x{stored_samples_per_pixel}")
             };
             format!("Image not supported: {available} pixels found, {width}x{height}{samples} expected")
         } else {
@@ -641,7 +675,14 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
         _ => return Err("Image not supported: unexpected pixel data type".to_string()),
     };
 
-    if samples_per_pixel == 3 && optional_uint(dataset, tags::PLANAR_CONFIGURATION) == Some(1) {
+    if ybr_422 {
+        raw = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[y1, y2, cb, cr]| [y1, cb, cr, y2, cb, cr])
+            .collect();
+    } else if samples_per_pixel == 3 && optional_uint(dataset, tags::PLANAR_CONFIGURATION) == Some(1) {
         raw = (0..frame_len).map(|i| raw[(i % 3) * pixel_count + i / 3]).collect();
     }
 
@@ -652,6 +693,7 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
         height,
         samples_per_pixel,
         bits_stored,
+        signed,
         values,
     })
 }
@@ -891,11 +933,138 @@ mod tests {
             rgb_image_from_dataset(&obj),
             Err("Image not supported: photometric interpretation missing".to_string())
         );
-        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "YBR_FULL");
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "HSV");
         assert_eq!(
             rgb_image_from_dataset(&obj),
-            Err("Image not supported: photometric interpretation YBR_FULL".to_string())
+            Err("Image not supported: photometric interpretation HSV".to_string())
         );
+    }
+
+    #[test]
+    fn compressed_or_retired_ybr_variants_are_not_supported() {
+        for photometric in ["YBR_PARTIAL_422", "YBR_PARTIAL_420", "YBR_ICT", "YBR_RCT"] {
+            let mut obj = rgb_dataset(1, 2, 0, &[0; 6]);
+            put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, photometric);
+            assert_eq!(
+                rgb_image_from_dataset(&obj),
+                Err(format!(
+                    "Image not supported: photometric interpretation {photometric} (only used with compressed or retired encodings)"
+                ))
+            );
+        }
+    }
+
+    fn ybr_dataset(photometric: &str, columns: u16, planar_configuration: u16, pixels: &[u8]) -> InMemDicomObject {
+        let mut obj = rgb_dataset(1, columns, planar_configuration, pixels);
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, photometric);
+        obj
+    }
+
+    fn rgb_to_ybr_full([r, g, b]: [f64; 3]) -> [u8; 3] {
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        let cb = -0.1687 * r - 0.3313 * g + 0.5 * b + 128.0;
+        let cr = 0.5 * r - 0.4187 * g - 0.0813 * b + 128.0;
+        [y, cb, cr].map(|v| v.round().clamp(0.0, 255.0) as u8)
+    }
+
+    fn assert_close(actual: &[u8], expected: &[u8]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(a.abs_diff(*e) <= 1, "{actual:?} != {expected:?}");
+        }
+    }
+
+    #[test]
+    fn ybr_full_round_trip() {
+        let colors = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [0, 0, 0],
+            [255, 255, 255],
+            [200, 100, 50],
+        ];
+        let pixels: Vec<u8> = colors.iter().flat_map(|c| rgb_to_ybr_full(c.map(f64::from))).collect();
+        let obj = ybr_dataset("YBR_FULL", colors.len() as u16, 0, &pixels);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.color, ColorModel::YbrFull);
+        assert!(image.color.is_color());
+        assert_close(&image.to_rgb().rgb, &colors.concat());
+    }
+
+    #[test]
+    fn ybr_full_planar_and_clamping() {
+        let obj = ybr_dataset("YBR_FULL", 2, 1, &[128, 255, 128, 0, 128, 255]);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![128, 128, 128, 255, 208, 28]);
+    }
+
+    #[test]
+    fn ybr_full_422_pixel_pairs() {
+        let red = rgb_to_ybr_full([255.0, 0.0, 0.0]);
+        let gray = rgb_to_ybr_full([100.0, 100.0, 100.0]);
+        let obj = ybr_dataset("YBR_FULL_422", 4, 0, &[red[0], red[0], red[1], red[2], 50, 150, gray[1], gray[2]]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.color, ColorModel::YbrFull);
+        assert_close(&image.to_rgb().rgb, &[255, 0, 0, 255, 0, 0, 50, 50, 50, 150, 150, 150]);
+    }
+
+    #[test]
+    fn ybr_full_422_multi_frame_and_truncated() {
+        let mut obj = ybr_dataset("YBR_FULL_422", 2, 0, &[1, 2, 128, 128, 3, 4, 128, 128]);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert_eq!(image.with_frame(&obj, 1).unwrap().to_rgb().rgb, vec![3, 3, 3, 4, 4, 4]);
+
+        let obj = ybr_dataset("YBR_FULL_422", 2, 0, &[1, 2, 128]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: 3 pixels found, 2x1x2 expected".to_string())
+        );
+    }
+
+    #[test]
+    fn ybr_full_422_errors() {
+        let obj = ybr_dataset("YBR_FULL_422", 3, 0, &[0; 6]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: YBR_FULL_422 with odd width 3".to_string())
+        );
+        let obj = ybr_dataset("YBR_FULL_422", 2, 1, &[0; 4]);
+        assert_eq!(
+            rgb_image_from_dataset(&obj),
+            Err("Image not supported: YBR_FULL_422 with planar configuration 1".to_string())
+        );
+    }
+
+    #[test]
+    fn ybr_full_16_bit() {
+        let mut obj = dataset(Some(1), Some(1), 16, u16_pixels(&[0xFFFF, 0x8000, 0x8000]));
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, 3);
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "YBR_FULL");
+        assert_close(&rgb_image_from_dataset(&obj).unwrap().rgb, &[255, 255, 255]);
+    }
+
+    #[test]
+    fn signed_rgb_is_offset_by_half_range() {
+        let mut obj = rgb_dataset(1, 2, 0, &[0x80, 0x00, 0x7F, 0xFF, 0x01, 0x40]);
+        put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![0, 128, 255, 127, 129, 192]);
+
+        let mut obj = dataset(Some(1), Some(1), 16, u16_pixels(&[0xF800, 0x0000, 0x07FF]));
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, 3);
+        put_us(&mut obj, tags::BITS_STORED, 12);
+        put_us(&mut obj, tags::HIGH_BIT, 11);
+        put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "RGB");
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![0, 128, 255]);
+    }
+
+    #[test]
+    fn signed_ybr_full_has_neutral_chroma_at_zero() {
+        let mut obj = ybr_dataset("YBR_FULL", 1, 0, &[0x00, 0x00, 0x00]);
+        put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
+        assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![128, 128, 128]);
     }
 
     fn rgb_dataset(rows: u16, columns: u16, planar_configuration: u16, pixels: &[u8]) -> InMemDicomObject {
