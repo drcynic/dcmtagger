@@ -6,7 +6,6 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 
 ## Open
 
-  - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined): (concept: `docs/plans/edit-all-tag-types.md`)
   - [x] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
   - [ ] Sequences (`SQ`), currently blocked

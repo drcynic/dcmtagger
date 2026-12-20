@@ -138,7 +138,7 @@ src/
    thread from a `DicomData` clone; `run` polls the channel each loop (`receive_prebuilt_trees`). Every data change increments the shared
    `generation`; results of an older generation, of the active order or of an already cached order are dropped, an outdated build stops
    before its next tree. Missing orders are requested again after invalidations. Large trees are freed in a background thread.
-3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
+3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ`, no pixel data (group 7FE0) and binary values only up to 4096 bytes (`tag_edit::editability`); string VRs are validated per PS3.5 6.2.
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
 4. `State::Updated(elem)` → `BatchEditCmd::single(filename, old, new)` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
    All data changes go through `BatchEditCmd` (see "Batch edits" below): it writes the elements, marks the files as modified, calls
