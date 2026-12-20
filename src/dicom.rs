@@ -681,6 +681,45 @@ impl DicomData {
         self.files_grouped_with(&[key], true)
     }
 
+    /// Keys of the files in the same patient, study and series bucket as `key` (as grouped by `tree_sorted_by_study`), by key.
+    pub fn same_series_keys(&self, key: &str) -> Vec<&str> {
+        let series_of = |dataset: &Dataset| {
+            (
+                patient_key(dataset),
+                trimmed_string(dataset, tags::STUDY_INSTANCE_UID),
+                trimmed_string(dataset, tags::SERIES_INSTANCE_UID),
+            )
+        };
+        let Some(wanted) = self.dataset(key).map(series_of) else {
+            return Vec::new();
+        };
+        self.datasets_by_filename
+            .iter()
+            .filter(|(_, dataset)| series_of(dataset) == wanted)
+            .map(|(filename, _)| filename.as_str())
+            .collect()
+    }
+
+    /// The file in the middle of `files` (upper middle for even counts), ordered by InstanceNumber if all files have
+    /// one, else by slice position if all have one, else as given.
+    pub fn middle_file<'f>(&self, files: &[&'f str]) -> Option<&'f str> {
+        let ordered_by = |key: fn(&Dataset) -> Option<f64>| -> Option<Vec<(f64, &'f str)>> {
+            let mut keyed = files
+                .iter()
+                .map(|&file| Some((key(self.dataset(file)?)?, file)))
+                .collect::<Option<Vec<_>>>()?;
+            keyed.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            Some(keyed)
+        };
+        let middle = files.len() / 2;
+        match ordered_by(|dataset| int_value(dataset, tags::INSTANCE_NUMBER).map(|number| number as f64))
+            .or_else(|| ordered_by(|dataset| crate::multi_edit::slice_position(dataset)))
+        {
+            Some(ordered) => ordered.get(middle).map(|&(_, file)| file),
+            None => files.get(middle).copied(),
+        }
+    }
+
     fn files_grouped_with(&self, keys: &[&str], whole_study: bool) -> Vec<String> {
         let keys: HashSet<&str> = keys.iter().copied().collect();
         let contains_key = |series: &SeriesGroup| series.files.iter().any(|&(filename, _)| keys.contains(filename));

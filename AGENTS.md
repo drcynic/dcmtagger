@@ -67,6 +67,7 @@ src/
 ├── app.rs           App state, modes, key handling, rendering (tree, image panel, footer), undo/redo, image/cine state
 ├── app_send_tests.rs Tests of the send integration (child module of app, kept out of app.rs to limit merge conflicts)
 ├── app_anonymize_tests.rs Tests of the anonymize integration (child module of app)
+├── app_middle_image_tests.rs Tests of the image chosen for nodes above the files (child module of app)
 ├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
 ├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
 ├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
@@ -258,7 +259,12 @@ src/
   shown and keeps it in `image_dataset` for frame steps and cine; read errors are shown in the image panel. After an edit, undo or redo of
   that file `App::refresh_image_dataset` merges the edited header with the cached pixel data (no disk read) and clears the frame cache.
 - Pixel access goes through `PixelSource { dataset, transfer_syntax, cache }` (`PixelSource::file`; tests use `PixelSource::native`).
-- Every node that belongs to a file shows that file's image (tag header and patient/study/series nodes → first file); the root shows none. `I` toggles the panel.
+- Every node that belongs to a file shows frame 0 of that file's image; the root shows none. `I` toggles the panel. A node above the
+  files (directory, patient/study/series, tag header) shows the middle file (upper middle for even counts) of the first series below it
+  (series of the first file below in tree order, `DicomData::same_series_keys`, restricted to the file nodes below the node; in tag order
+  hierarchy nodes hold whole series), ordered by InstanceNumber if all files have one, else slice position, else tree order
+  (`DicomData::middle_file`); a single file below shows its middle frame. `App::node_image` chooses it, `App::selected_image` caches
+  the result of the selected node keyed by `TreeWidget::serial`, node id and prebuild generation.
 - Transfer syntaxes: native, Encapsulated Uncompressed, RLE Lossless, JPEG Baseline/Extended (8-bit only)/Lossless/Lossless SV1. Others
   report "Image not supported: <name> (<uid>)". `pixel_codec` maps frames to fragments (Extended Offset Table → Basic Offset Table → 1:1 →
   single frame → JPEG SOI split) and returns interleaved full-resolution samples, so 4:2:2 expansion and planar reordering only apply to

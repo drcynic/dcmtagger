@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dicom::TagSource;
 use ratatui::{
@@ -80,9 +81,17 @@ pub struct TreeWidget {
     open_changed: bool,
     file_nodes: HashMap<Arc<str>, Id>,
     search_index: Option<SearchIndex>,
+    /// Distinguishes trees, whose node ids may coincide.
+    serial: u64,
 }
 
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
 impl TreeWidget {
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     pub fn new(root_text: String) -> Self {
         let mut nodes = SlotMap::new();
         let root_id = nodes.insert(TreeNode::new(root_text, None));
@@ -92,6 +101,7 @@ impl TreeWidget {
             selected_id: root_id,
             open_nodes: HashSet::new(),
             nodes,
+            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             ..Default::default()
         }
     }
@@ -667,6 +677,20 @@ impl TreeWidget {
                 files.insert(file.to_string());
             } else {
                 stack.extend(&node.children);
+            }
+        }
+        files
+    }
+
+    /// Keys of the file nodes at or below `node_id` in tree order, not descending into them.
+    pub fn file_nodes_below(&self, node_id: Id) -> Vec<&str> {
+        let mut files = Vec::new();
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            match &node.file {
+                Some(file) => files.push(&**file),
+                None => stack.extend(node.children.iter().rev()),
             }
         }
         files

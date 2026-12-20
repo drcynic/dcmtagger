@@ -21,13 +21,13 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       back to the saved state (see `App::saved_states`)
 - [ ] Overview of all current modifications: a popup/mode listing per file the changed, added and removed elements
       (old → new), ideally as a diff view, with navigation to the element in the tree; larger task, needs a plan
-- [ ] Image preview on a series or directory node: show the middle slice (by InstanceNumber/slice position, else tree (in progress: dcmtagger-middle-slice)
-      order) instead of the first file; for a single multi-frame file the middle frame
 - [ ] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
 
 ## Done
 
+- [x] Image preview on a series or directory node: show the middle slice (by InstanceNumber/slice position, else tree
+      order) instead of the first file; for a single multi-frame file the middle frame
 - [x] Overlays (PS3.3 C.9, groups 6000–601E): draw OverlayData (60xx,3000, 1 bit) at OverlayOrigin over the image in a
       contrasting color, per frame for multi-frame overlays (ImageFrameOrigin, NumberOfFramesInOverlay); embedded overlays in
       unused pixel bits (retired) if cheap; toggle key; not: presentation states (separate GSPS files)

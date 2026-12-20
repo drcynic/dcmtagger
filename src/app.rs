@@ -310,6 +310,15 @@ struct ImageKey {
     frame: u32,
 }
 
+/// The image chosen for a node of a tree at a data generation (`App::node_image`).
+#[derive(Debug)]
+struct NodeImage {
+    tree: u64,
+    generation: u64,
+    node: tree_widget::Id,
+    key: Option<ImageKey>,
+}
+
 #[derive(Debug, PartialEq)]
 enum ImageAction {
     Keep,
@@ -479,6 +488,8 @@ pub struct App<'a> {
     /// File and frame the frame keys and `image_view` belong to; another file, or the same file after no image was
     /// shown, starts at frame 0 with the default view.
     current_frame: Option<ImageKey>,
+    /// Image of the last selected node, so the middle file below a hierarchy node is not searched on every draw.
+    selected_node_image: Option<NodeImage>,
     image: KittyImage,
     /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
@@ -2077,19 +2088,84 @@ impl<'a> App<'a> {
     }
 
     fn wanted_image(&mut self) -> Option<ImageKey> {
-        let Some(file) = self.selected_file() else {
+        let Some(key) = self.selected_image() else {
             self.current_frame = None;
             return None;
         };
-        if self.current_frame.as_ref().is_none_or(|key| key.file != file) {
-            self.current_frame = Some(ImageKey {
-                file: file.to_string(),
-                frame: 0,
-            });
+        if self.current_frame.as_ref().is_none_or(|current| current.file != key.file) {
+            self.current_frame = Some(key);
             self.image_view = ImageView::default();
             self.stop_playback();
         }
         self.current_frame.clone()
+    }
+
+    fn selected_image(&mut self) -> Option<ImageKey> {
+        let (tree, generation, node) = (self.tree_widget.serial(), self.prebuild.generation(), self.tree_widget.selected_id);
+        match &self.selected_node_image {
+            Some(cached) if cached.tree == tree && cached.generation == generation && cached.node == node => cached.key.clone(),
+            _ => {
+                let key = self.node_image(node);
+                self.selected_node_image = Some(NodeImage {
+                    tree,
+                    generation,
+                    node,
+                    key: key.clone(),
+                });
+                key
+            }
+        }
+    }
+
+    /// Image shown for a node: none for the root, frame 0 of the file a node inside a file belongs to, and for a node
+    /// above the files the middle file of the first series below it (the middle frame if that is the only file).
+    fn node_image(&self, node_id: tree_widget::Id) -> Option<ImageKey> {
+        let tree = &self.tree_widget;
+        if node_id == tree.root_id {
+            return None;
+        }
+        let file_of = |node: &tree_widget::TreeNode| {
+            node.file
+                .clone()
+                .or_else(|| node.source.as_ref().map(|source| source.filename.clone()))
+        };
+        let own_file = tree.ancestors_and_self(node_id).into_iter().find_map(|id| file_of(&tree.nodes[id]));
+        if let Some(file) = own_file {
+            return Some(ImageKey {
+                file: file.to_string(),
+                frame: 0,
+            });
+        }
+        let mut stack = vec![node_id];
+        let first = loop {
+            let node = tree.nodes.get(stack.pop()?)?;
+            if let Some(file) = file_of(node) {
+                break file;
+            }
+            stack.extend(node.children.iter().rev());
+        };
+        let series = self.dicom_data.same_series_keys(&first);
+        // Without file nodes (tag order) every hierarchy node holds whole series.
+        let files = if tree.file_node(&first).is_some() {
+            let series: HashSet<&str> = series.into_iter().collect();
+            let mut below = tree.file_nodes_below(node_id);
+            below.retain(|file| series.contains(file));
+            below
+        } else {
+            series
+        };
+        let file = self.dicom_data.middle_file(&files).unwrap_or(&first);
+        let frame = match files.len() {
+            1 => self
+                .dicom_data
+                .dataset(file)
+                .map_or(0, |dataset| kitty_image::number_of_frames(dataset) / 2),
+            _ => 0,
+        };
+        Some(ImageKey {
+            file: file.to_string(),
+            frame,
+        })
     }
 
     /// File the selected node belongs to; the root belongs to no file.
@@ -2790,6 +2866,10 @@ mod move_tests;
 #[cfg(test)]
 #[path = "app_anonymize_tests.rs"]
 mod anonymize_tests;
+
+#[cfg(test)]
+#[path = "app_middle_image_tests.rs"]
+mod middle_image_tests;
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
@@ -3869,9 +3949,11 @@ mod tests {
     }
 
     #[test]
-    fn tag_header_node_shows_the_image_of_its_first_file() {
+    fn tag_header_node_shows_the_image_of_the_middle_file_of_its_series() {
         let mut app = image_app();
         make_single_series(&mut app);
+        set_element(&mut app, "test.dcm", tags::INSTANCE_NUMBER, VR::IS, "1");
+        set_element(&mut app, "test2.dcm", tags::INSTANCE_NUMBER, VR::IS, "2");
         app.sort_by_tag(0);
         let tree = &app.tree_widget;
         let header = tree
@@ -3882,11 +3964,19 @@ mod tests {
             })
             .map(|(id, _)| id)
             .unwrap();
-        let first_child = tree.nodes[header].children[0];
-        let first_file = tree.nodes[first_child].source.as_ref().unwrap().filename.clone();
+
+        assert_eq!(
+            tree.nodes[tree.nodes[header].children[0]]
+                .source
+                .as_ref()
+                .unwrap()
+                .filename
+                .as_ref(),
+            "test.dcm"
+        );
 
         select_and_update(&mut app, header);
-        assert_eq!(app.shown_image_file(), Some(&*first_file));
+        assert_eq!(app.shown_image_file(), Some("test2.dcm"));
 
         let root_id = app.tree_widget.root_id;
         select_and_update(&mut app, root_id);
