@@ -5,7 +5,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Open
 
-- [ ] Additional sort order by study/series, not only file-based
+- [ ] Additional sort order by study/series, not only file-based (in progress: dcmtagger-study-series-sort)
 - [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
