@@ -23,6 +23,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Manual check with a real multi-frame file: `,`/`.`/Home/End reload speed, no flicker, title layout in a narrow panel
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported
+- [ ] Select the first file node at startup so an image is visible right away (requested 2026-12-20) (in progress: dcmtagger-startup-select)
 
 ## Done
 
