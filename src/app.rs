@@ -20,7 +20,9 @@ use ratatui::{
 };
 use tui_textarea::{Input, TextArea};
 
+use crate::anonymize_dialog::{self, AnonymizeDialog};
 use crate::app_cmd::{AppCmd, BatchEditCmd, ElementChange};
+use crate::deid;
 use crate::dicom::{self, DicomData, ElementOp, ElementPath, SeqStep, TagSource};
 use crate::help::HelpOverlay;
 use crate::move_files::{self, MoveKind};
@@ -63,6 +65,7 @@ enum Mode {
     MultiEdit(Box<MultiEdit>),
     Image,
     Send(Box<SendPopup>),
+    Anonymize(Box<AnonymizeDialog>),
 }
 
 /// The element the open edit popup writes; `adding` if it does not exist yet.
@@ -456,6 +459,8 @@ pub struct App<'a> {
     cine_rate: CineRate,
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
+    /// Original → new UIDs of all anonymizations in this session.
+    deid_uids: deid::UidMap,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     send: SendState,
     edit_target: Option<EditTarget>,
@@ -571,7 +576,7 @@ impl<'a> App<'a> {
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::AddElement(_) => &[("enter", "next"), ("esc", "cancel")],
-            Mode::MultiEdit(_) => &[("enter", "apply"), ("esc", "cancel")],
+            Mode::MultiEdit(_) | Mode::Anonymize(_) => &[("enter", "apply"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
             Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
             Mode::Image => {
@@ -676,6 +681,7 @@ impl<'a> App<'a> {
                 }
                 KeyCode::Char('m') => self.open_multi_edit(),
                 KeyCode::Char('a') => self.add_at_selection(),
+                KeyCode::Char('A') => self.open_anonymize_dialog(),
                 KeyCode::Up if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_prev_sibling(),
                 KeyCode::Char('K') => self.move_to_prev_sibling(),
                 KeyCode::Down if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_next_sibling(),
@@ -791,6 +797,10 @@ impl<'a> App<'a> {
                 let action = popup.handle_key_event(key_event, &mut self.send);
                 self.apply_send_action(action);
             }
+            Mode::Anonymize(ref mut dialog) => {
+                let state = dialog.handle_key_event(key_event);
+                self.apply_anonymize_state(state);
+            }
             Mode::MultiEdit(ref mut multi_edit) => match multi_edit.handle_key_event(key_event, &self.dicom_data) {
                 multi_edit::State::Apply(cmd) => {
                     self.mode = Mode::Browse;
@@ -819,6 +829,7 @@ impl<'a> App<'a> {
             Mode::AddElement(ref mut popup) => popup.handle_paste(text),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.handle_paste(text, &self.dicom_data),
             Mode::Send(ref mut popup) => popup.handle_paste(text),
+            Mode::Anonymize(ref mut dialog) => dialog.handle_paste(text),
             Mode::Browse | Mode::Help(_) | Mode::Image => {}
         }
     }
@@ -1297,6 +1308,49 @@ impl<'a> App<'a> {
         }
         let multi_edit = MultiEdit::new(element, scopes, &self.dicom_data);
         self.mode = Mode::MultiEdit(Box::new(multi_edit));
+    }
+
+    /// Opens the anonymize popup for the files below the selected node (whole series in the tag-sorted orders).
+    fn open_anonymize_dialog(&mut self) {
+        let id = self.tree_widget.selected_id;
+        let files = self.files_under(id);
+        let label = match files.as_slice() {
+            [file] => format!("file {file}"),
+            _ => {
+                let text = self.tree_widget.nodes.get(id).map_or("", |node| node.text.as_str());
+                theme::truncate_with_ellipsis(text.lines().next().unwrap_or_default().trim(), 60)
+            }
+        };
+        let all: Vec<String> = self.dicom_data.dataset_keys().map(str::to_string).collect();
+        let selection = anonymize_dialog::Target { label, files };
+        let all = anonymize_dialog::Target {
+            label: "all loaded files".to_string(),
+            files: all,
+        };
+        self.mode = Mode::Anonymize(Box::new(AnonymizeDialog::new(selection, all, &self.dicom_data)));
+    }
+
+    fn apply_anonymize_state(&mut self, state: anonymize_dialog::State) {
+        let (files, options) = match state {
+            anonymize_dialog::State::Editing => return,
+            anonymize_dialog::State::Canceled => {
+                self.mode = Mode::Browse;
+                return;
+            }
+            anonymize_dialog::State::Apply { files, options } => (files, options),
+        };
+        let result = deid::anonymize_files(&self.dicom_data, &files, &options, &mut self.deid_uids);
+        self.execute_cmd(Box::new(result.cmd));
+        self.info(format!(
+            "Anonymized {} file{} ({} new UIDs) – w to save, u to undo",
+            result.files,
+            if result.files == 1 { "" } else { "s" },
+            result.new_uids
+        ));
+        match &mut self.mode {
+            Mode::Anonymize(dialog) if !result.review.is_empty() => dialog.show_review(result.review.into_iter().collect()),
+            _ => self.mode = Mode::Browse,
+        }
     }
 
     /// Files below `id` in tree order; in the tag-sorted orders always whole series, since files without a shown tag
@@ -1831,7 +1885,8 @@ impl<'a> App<'a> {
         }
         match self.dicom_data.dataset(file) {
             Some(header) => {
-                cached.dataset = dicom::with_pixel_data_of(header, &cached.dataset);
+                cached.dataset =
+                    dicom::with_pixel_data_of(header, &cached.dataset, self.dicom_data.tail_filter(file).map(|filter| &**filter));
                 cached.frames = FrameCache::default();
             }
             None => self.image_dataset = None,
@@ -2255,7 +2310,7 @@ impl<'a> App<'a> {
     fn image_covered_by_overlay(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Help(_) | Mode::Edit(_) | Mode::AddElement(_) | Mode::MultiEdit(_) | Mode::Send(_)
+            Mode::Help(_) | Mode::Edit(_) | Mode::AddElement(_) | Mode::MultiEdit(_) | Mode::Send(_) | Mode::Anonymize(_)
         )
     }
 
@@ -2380,6 +2435,10 @@ mod send_tests;
 #[path = "app_move_tests.rs"]
 mod move_tests;
 
+#[cfg(test)]
+#[path = "app_anonymize_tests.rs"]
+mod anonymize_tests;
+
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let window_size = crossterm::terminal::window_size().ok();
@@ -2439,6 +2498,7 @@ impl<'a> Widget for &mut App<'a> {
             Mode::AddElement(ref popup) => popup.render(area, buf),
             Mode::Send(ref mut popup) => popup.render(area, buf, &self.send),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.render(area, buf),
+            Mode::Anonymize(ref mut dialog) => dialog.render(area, buf),
             _ => {}
         }
 

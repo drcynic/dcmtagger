@@ -64,7 +64,11 @@ src/
 ├── main.rs          Entry point: parse CLI, load data (progress on stderr), ratatui::init, bracketed paste (also disabled from the panic hook), App::run, restore
 ├── app.rs           App state, modes, key handling, rendering (tree, image panel, footer), undo/redo, image/cine state
 ├── app_send_tests.rs Tests of the send integration (child module of app, kept out of app.rs to limit merge conflicts)
+├── app_anonymize_tests.rs Tests of the anonymize integration (child module of app)
 ├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
+├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
+├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
+├── deid_table.rs    Generated from the PS3.15 DocBook XML by tools/gen_deid_table.py (Table E.1-1 rules, E.3.10-1 safe private); do not edit
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
@@ -88,11 +92,12 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
   orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
-- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `AddElement(Box<TagAdd>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)`.
+- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `AddElement(Box<TagAdd>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)` | `Anonymize(Box<AnonymizeDialog>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
-  (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `skipped_files` (with reason).
+  (headers only, i.e. all elements before PixelData), `file_stamps` (mtime + size per file at load/last save), `skipped_files` (with reason),
+  `tail_filters` (anonymized files: `deid::TailFilter` applied by `with_pixel_data_of` to the elements after PixelData read from disk).
   `Clone` is cheap (shared headers, `dicom_obj_for_source_mut` copies a header on write via `Arc::make_mut`); used as snapshot for the prebuild.
   Tag statistics (distinct values / max length per tag) are not stored; they are computed per series while building the tag order.
 - File key: the path relative to `root_path` with `/` separators (`lung-ct/IM0001`; the bare file name for a flat directory or a single-file
@@ -201,12 +206,23 @@ src/
     and SeriesInstanceUIDs for partly moved series (UID generator passed in, `uid::new_uid` in the app), copies SpecificCharacterSet for
     non-ASCII values if the destination has the default one (refuses other differing charsets) and skips unchanged elements. The first press
     only warns (`move_confirmation_pending`, taken on every key like the quit confirmation), the second executes one `BatchEditCmd`.
+12. Anonymize: `A` → `App::open_anonymize_dialog` (target: `files_under(selected)`, `a` toggles all files). Enter →
+    `deid::anonymize_files` (sequential; ~0.5 s for 11k headers in release) builds one `BatchEditCmd` of top-level element changes
+    (sequences replaced as whole cleaned elements) plus one `FileChange` per file (file meta with MediaStorageSOPInstanceUID = new
+    SOPInstanceUID and AE titles/private information dropped, and the tail filter). Rules come from `deid_table` (regenerate with
+    `python3 -I tools/gen_deid_table.py part15.xml > src/deid_table.rs` from a downloaded PS3.15 DocBook XML, review the diff).
+    Resolution: enabled option columns override the basic column (K before C); composites X/Z → Z, Z/D, X/D, X/Z/D → D,
+    X/Z/U* → U; C means date shift (Modified Dates), safe-private check (Retain Safe Private) or keep + review list (others).
+    Private elements are removed unless retained as safe (creator kept with its block); unsafe private sequences are kept only
+    if something survives cleaning. `App::deid_uids` maps UIDs for the whole session. Group 7FE0 is never touched.
 
 ### Batch edits (`app_cmd.rs`, shared by multi-edit, move series and anonymization)
 
 - `ElementChange { filename, tag, old: Option<TagElement>, new: Option<TagElement> }`: one top-level element of one file; `None` means
   absent, so `Some → Some` replaces, `None → Some` inserts and `Some → None` removes (`is_structural` for the latter two).
-- `BatchEditCmd { label, changes: Vec<ElementChange>, select_file }` (`new(label, changes)`, `single(filename, old, new)` for one replacement,
+- `FileChange { filename, old_meta, new_meta, old_tail_filter, new_tail_filter }`: file meta group and tail filter of one file
+  (`BatchEditCmd::with_file_changes`, used by anonymization; applied via `DicomData::set_file_state`).
+- `BatchEditCmd { label, changes: Vec<ElementChange>, select_file, file_changes }` (`new(label, changes)`, `single(filename, old, new)` for one replacement,
   `with_selection(file)`: if the selection was outside the file subtrees, select the parent of that file's node afterwards) is the
   only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both mark
   the files modified, refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
@@ -238,7 +254,7 @@ src/
   least 16 KiB raw. Zoom/pan only re-send the placement with a source rectangle (`compute_placement`), no re-upload; W/L changes re-window
   the cached `DecodedImage` and re-upload. Cell ratio and cell pixel size from `window_size()`.
 - The image is reloaded only when file or frame changes (`image_action`), after edits/undo/redo and sort changes.
-- The placement is hidden while the help overlay, edit popup or multi-edit popup is open, and restored without re-upload.
+- The placement is hidden while the help overlay, edit popup, multi-edit, send or anonymize popup is open, and restored without re-upload.
 - Image mode (`Tab`, only when an image is shown): pan, zoom, W/L, frames, cine; keys see `README.md` / `help.rs`. A user-adjusted window
   is kept for the same series (or the same file without SeriesInstanceUID) and across frames.
 - Multi-frame: `,`/`.` step frames (also in browse mode), "Frame n/N" in the panel title.

@@ -184,6 +184,7 @@ const fn raw_help_text() -> &'static str {
   m                    - Set a tag in many files at once (series of the selected file, or files below the node)
   a                    - Add an element next to the selection (on a sequence: add an empty item)
   d                    - Delete the selected element or sequence item
+  A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
@@ -246,6 +247,13 @@ Move:
   p                    - Move marked files into the study of the selected node (press twice)
   P                    - Move marked files to the patient of the selected node as a new study (press twice)
   Esc                  - Clear the move mark
+
+Anonymize:
+  j/k/↑/↓/Tab          - Move between target, options and fields
+  Space/←/→            - Toggle the focused option, or the target between selection and all files
+  a                    - Toggle the target between selection and all loaded files
+  Enter                - Anonymize the target as one undo step
+  Esc                  - Leave without changes (after applying: any key closes the review list)
 
 Image:
   h/←/l/→              - Pan left/right (when zoomed in)

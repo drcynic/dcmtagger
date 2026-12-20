@@ -1,5 +1,9 @@
+mod anonymize_dialog;
 mod app;
 mod app_cmd;
+mod deid;
+#[rustfmt::skip]
+mod deid_table;
 mod dicom;
 mod dimse;
 mod help;

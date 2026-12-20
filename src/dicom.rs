@@ -14,6 +14,7 @@ use dicom_core::{Length, Tag};
 use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
 
+use crate::deid::TailFilter;
 use crate::tree_widget;
 
 pub type TagElement = dicom_core::DataElement<InMemDicomObject, Vec<u8>>;
@@ -152,6 +153,8 @@ pub struct DicomData {
     /// Modification time and size of each file at load (or last save), to detect changes on disk before saving.
     file_stamps: HashMap<String, FileStamp>,
     skipped_files: Vec<SkippedFile>,
+    /// Anonymized files: filter for the elements after PixelData read from disk.
+    tail_filters: HashMap<String, Arc<TailFilter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,11 +322,23 @@ fn read_header(path: &Path) -> Result<Dataset> {
     Ok(dicom_object::OpenFileOptions::new().read_until(tags::PIXEL_DATA).open_file(path)?)
 }
 
-/// `header` with PixelData and all following elements of `full`, the whole file it was read from.
-pub fn with_pixel_data_of(header: &Dataset, full: &Dataset) -> Dataset {
+/// `header` with PixelData and all following elements of `full`, the whole file it was read from; the elements after
+/// PixelData pass through `tail_filter` if there is one.
+pub fn with_pixel_data_of(header: &Dataset, full: &Dataset, tail_filter: Option<&TailFilter>) -> Dataset {
     let mut merged = header.clone();
+    let mut tail = InMemDicomObject::new_empty();
     for elem in full.iter().filter(|elem| elem.header().tag >= tags::PIXEL_DATA) {
-        merged.put(elem.clone());
+        if elem.header().tag == tags::PIXEL_DATA || tail_filter.is_none() {
+            merged.put(elem.clone());
+        } else {
+            tail.put(elem.clone());
+        }
+    }
+    if let Some(tail_filter) = tail_filter {
+        tail_filter.apply(&mut tail);
+        for elem in tail {
+            merged.put(elem);
+        }
     }
     merged
 }
@@ -379,6 +394,7 @@ impl DicomData {
             datasets_by_filename,
             file_stamps,
             skipped_files,
+            tail_filters: HashMap::new(),
         })
     }
 
@@ -433,7 +449,7 @@ impl DicomData {
         let header = self.dataset(key).context("file not loaded")?;
         let path = fs::canonicalize(self.file_path(key))?;
         let full = dicom_object::open_file(&path)?;
-        Ok(with_pixel_data_of(header, &full))
+        Ok(with_pixel_data_of(header, &full, self.tail_filter(key).map(|filter| &**filter)))
     }
 
     /// `full_dataset`, refusing if the file changed on disk since it was loaded or last saved.
@@ -469,6 +485,22 @@ impl DicomData {
         written?;
         self.file_stamps.insert(key.to_string(), file_stamp(&path)?);
         Ok(())
+    }
+
+    pub fn tail_filter(&self, key: &str) -> Option<&Arc<TailFilter>> {
+        self.tail_filters.get(key)
+    }
+
+    /// Sets the file meta group and the tail filter of the file `key`.
+    pub fn set_file_state(&mut self, key: &str, meta: dicom_object::meta::FileMetaTable, tail_filter: Option<Arc<TailFilter>>) {
+        let Some(dataset) = self.datasets_by_filename.get_mut(key) else {
+            return;
+        };
+        *Arc::make_mut(dataset).meta_mut() = meta;
+        match tail_filter {
+            Some(filter) => self.tail_filters.insert(key.to_string(), filter),
+            None => self.tail_filters.remove(key),
+        };
     }
 
     pub fn dicom_obj_for_source(&self, source: &TagSource) -> Option<&FileDicomObject<InMemDicomObject>> {

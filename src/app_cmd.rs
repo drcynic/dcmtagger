@@ -1,8 +1,11 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use dicom_core::Tag;
+use dicom_object::meta::FileMetaTable;
 
 use crate::app::App;
+use crate::deid::TailFilter;
 use crate::dicom::{TagElement, TagSource};
 
 pub trait AppCmd: std::fmt::Debug {
@@ -26,6 +29,17 @@ impl ElementChange {
     }
 }
 
+/// The parts of one file outside its top-level elements before and after a change: the file meta group and the filter
+/// for the elements after PixelData that are read from disk.
+#[derive(Debug, Clone)]
+pub struct FileChange {
+    pub filename: String,
+    pub old_meta: FileMetaTable,
+    pub new_meta: FileMetaTable,
+    pub old_tail_filter: Option<Arc<TailFilter>>,
+    pub new_tail_filter: Option<Arc<TailFilter>>,
+}
+
 /// Any number of element changes (replace, insert, remove) across files as one undo step with one tree refresh.
 #[derive(Debug, Clone)]
 pub struct BatchEditCmd {
@@ -34,6 +48,7 @@ pub struct BatchEditCmd {
     pub changes: Vec<ElementChange>,
     /// Selected (with its parent) after the refresh if the selection was outside the file subtrees, e.g. a moved file.
     pub select_file: Option<String>,
+    pub file_changes: Vec<FileChange>,
 }
 
 impl BatchEditCmd {
@@ -42,11 +57,17 @@ impl BatchEditCmd {
             label: label.into(),
             changes,
             select_file: None,
+            file_changes: Vec::new(),
         }
     }
 
     pub fn with_selection(mut self, file: String) -> Self {
         self.select_file = Some(file);
+        self
+    }
+
+    pub fn with_file_changes(mut self, file_changes: Vec<FileChange>) -> Self {
+        self.file_changes = file_changes;
         self
     }
 
@@ -96,6 +117,15 @@ impl BatchEditCmd {
             structural |= change.is_structural();
             files.insert(change.filename.as_str());
             sources.push(source);
+        }
+        for change in &self.file_changes {
+            let (meta, tail_filter) = if undo {
+                (&change.old_meta, &change.old_tail_filter)
+            } else {
+                (&change.new_meta, &change.new_tail_filter)
+            };
+            app.dicom_data.set_file_state(&change.filename, meta.clone(), tail_filter.clone());
+            files.insert(change.filename.as_str());
         }
         for file in &files {
             app.refresh_image_dataset(file);

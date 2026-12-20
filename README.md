@@ -34,6 +34,7 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   m                    - Set a tag in many files at once (series of the selected file, or files below the node)
   a                    - Add an element next to the selection (on a sequence: add an empty item)
   d                    - Delete the selected element or sequence item
+  A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
   w                    - Save modified files
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
@@ -142,6 +143,26 @@ other sequences (e.g. RequestAttributesSequence), the Clinical Trial modules and
   p                    - Move marked files into the study of the selected node (press twice)
   P                    - Move marked files to the patient of the selected node as a new study (press twice)
   Esc                  - Clear the move mark
+```
+
+### Anonymize
+
+`A` de-identifies the files below the selected node (the root means all files; in sort orders 2 and 3 whole series) following
+the DICOM PS3.15 Annex E Basic Application Level Confidentiality Profile, with the table generated from the standard (edition in
+DeidentificationMethod). Options: Retain Safe Private, Retain UIDs, Retain Device Identity, Retain Institution Identity, Retain
+Patient Characteristics, Retain Longitudinal Temporal Information with Full Dates or with Modified Dates (all dates shifted by one
+offset in days, random by default; times are kept) and Clean Descriptors (descriptors are kept and listed for manual review).
+An optional pseudonym replaces PatientName and PatientID. UIDs are replaced by new `2.25.` UIDs, consistently across files,
+nested references and later runs in the same session; private elements are removed unless retained as safe. The change is
+one undo step in memory and overwrites the originals only when saved with `w`. Pixel data is never changed (burned-in
+annotations are only warned about), and file and directory names stay as they are.
+
+```
+  j/k/↑/↓/Tab          - Move between target, options and fields
+  Space/←/→            - Toggle the focused option, or the target between selection and all files
+  a                    - Toggle the target between selection and all loaded files
+  Enter                - Anonymize the target as one undo step
+  Esc                  - Leave without changes (after applying: any key closes the review list)
 ```
 
 ### Image
