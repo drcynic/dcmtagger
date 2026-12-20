@@ -1493,8 +1493,9 @@ mod tests {
         assert_eq!(
             changed,
             [
-                (&"0010 PatientName (PN, 11)".to_string(), "0010 PatientName (PN, 6)"),
-                (&"Edited^Name[11] - test.dcm".to_string(), "Atlas [6] - test.dcm")
+                (&"0010 PatientName (PN)".to_string(), "0010 PatientName (PN, 6)"),
+                (&"Edited^Name[11] - test.dcm".to_string(), "Atlas [6] - test.dcm"),
+                (&"Atlas     [6] - test2.dcm".to_string(), "Atlas [6] - test2.dcm")
             ]
         );
 
@@ -1504,8 +1505,59 @@ mod tests {
         assert!(app.tree_widget.nodes[node_id].text.starts_with("Edited^Name"));
 
         app.sort_by_tag(1);
+        app.redo_cmd();
         app.undo_cmd();
+        app.redo_cmd();
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(1)));
+    }
+
+    fn patient_name_texts(tree: &tree_widget::TreeWidget) -> Vec<&str> {
+        let tag = dicom_dictionary_std::tags::PATIENT_NAME;
+        let element_ids: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.source.as_ref().is_some_and(|s| s.tag == tag))
+            .map(|(id, _)| id)
+            .collect();
+        let header_id = element_ids.first().and_then(|&id| tree.nodes[id].parent_id);
+        header_id
+            .into_iter()
+            .chain(element_ids)
+            .map(|id| tree.nodes[id].text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn edits_update_differing_values_filter_on_rebuild() {
+        let mut app = search_app();
+        app.sort_by_tag(1);
+        assert!(patient_name_texts(&app.tree_widget).is_empty());
+
+        app.sort_by_filename();
+        edit_patient_name_in_filename_order(&mut app);
+        app.sort_by_tag(1);
+        assert_eq!(
+            patient_name_texts(&app.tree_widget),
+            ["0010 PatientName (PN)", "Edited^Name[11] - test.dcm", "Atlas     [6] - test2.dcm"]
+        );
+
+        app.undo_cmd();
+        assert_eq!(
+            patient_name_texts(&app.tree_widget),
+            patient_name_texts(&app.dicom_data.tree_sorted_by_tag(0)),
+            "nodes are kept until a rebuild, but their texts reflect the fresh statistics"
+        );
+        assert_eq!(
+            patient_name_texts(&app.tree_widget),
+            ["0010 PatientName (PN, 6)", "Atlas [6] - test.dcm", "Atlas [6] - test2.dcm"]
+        );
+        app.sort_by_tag(1);
+        assert!(patient_name_texts(&app.tree_widget).is_empty());
+
+        app.redo_cmd();
+        assert!(patient_name_texts(&app.tree_widget).is_empty(), "nodes are only added by a rebuild");
+        app.sort_by_tag(1);
+        assert_eq!(patient_name_texts(&app.tree_widget).len(), 3);
     }
 
     #[test]

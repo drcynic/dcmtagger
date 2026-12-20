@@ -59,6 +59,7 @@ impl TagEditCmd {
         if let Some(dataset) = app.dicom_data.dicom_obj_for_source_mut(&source) {
             dataset.put_element(element);
         }
+        app.dicom_data.recompute_stats_for(tag);
         app.refresh_nodes_for(&source);
         app.modified_files.insert(self.filename.clone());
         app.handler_text = format!("{helper_text} {}", source.tag,);

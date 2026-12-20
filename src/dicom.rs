@@ -24,7 +24,7 @@ pub struct DicomData {
     root_path: PathBuf,
     root_is_dir: bool,
     datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>,
-    num_values_and_max_length_by_tag: HashMap<Tag, (usize, Option<u32>)>,
+    num_values_and_max_length_by_tag: HashMap<Tag, TagStats>,
     skipped_files: Vec<SkippedFile>,
 }
 
@@ -169,25 +169,23 @@ impl DicomData {
         self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(is_multi_frame)
     }
 
-    /// Updates the texts of the top-level element nodes of `source` (and their tag header in the tag-sorted layout)
-    /// to what a rebuild of the tree would produce, without invalidating node ids.
-    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
-        let Some(elem) = self
-            .dicom_obj_for_source(source)
-            .and_then(|dataset| dataset.element(source.tag).ok())
-        else {
-            return;
+    /// Must be called after every write of an element with `tag`, so that the tag-sorted layout stays in sync.
+    pub fn recompute_stats_for(&mut self, tag: Tag) {
+        match num_distinct_values_and_max_length_for(&self.datasets_by_filename, tag) {
+            Some(stats) => self.num_values_and_max_length_by_tag.insert(tag, stats),
+            None => self.num_values_and_max_length_by_tag.remove(&tag),
         };
+    }
+
+    /// Updates the texts of the top-level element nodes of `source` (in the tag-sorted layout all element nodes of its
+    /// tag, whose field width depends on the other files, and their tag header) to what a rebuild of the tree would
+    /// produce, without invalidating node ids. Does not add or remove nodes, even if the number of distinct values changed.
+    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
         let tag_sorted = tag_sorted && self.has_tag_sorted_layout();
         let max_length = self
             .num_values_and_max_length_by_tag
             .get(&source.tag)
             .and_then(|&(_, max_length)| max_length);
-        let element_text = if tag_sorted {
-            tag_sorted_element_text(elem, &source.filename, max_length)
-        } else {
-            element_text(elem, source.tag)
-        };
         let header_text = self
             .datasets_by_filename
             .values()
@@ -200,14 +198,28 @@ impl DicomData {
             .filter(|(_, node)| {
                 node.source
                     .as_ref()
-                    .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
+                    .is_some_and(|s| s.tag == source.tag && (tag_sorted || s.filename == source.filename))
             })
             .map(|(id, _)| id)
             .filter(|&id| !tree_widget.has_ancestor_with_source(id))
             .collect();
         for id in matching_ids {
+            let Some(node_source) = tree_widget.nodes[id].source.as_ref() else {
+                continue;
+            };
+            let Some(elem) = self
+                .dicom_obj_for_source(node_source)
+                .and_then(|dataset| dataset.element(node_source.tag).ok())
+            else {
+                continue;
+            };
+            let element_text = if tag_sorted {
+                tag_sorted_element_text(elem, &node_source.filename, max_length)
+            } else {
+                element_text(elem, node_source.tag)
+            };
             let node = &mut tree_widget.nodes[id];
-            node.text.clone_from(&element_text);
+            node.text = element_text;
             if tag_sorted
                 && let Some(parent_id) = node.parent_id
                 && let Some(header_text) = &header_text
@@ -568,29 +580,54 @@ fn pixel_sequence_key(offset_table: &[u32], fragments: &[Vec<u8>]) -> Vec<u8> {
     key
 }
 
-pub fn num_distinct_values_and_max_length_by_tag(
-    datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
-) -> HashMap<Tag, (usize, Option<u32>)> {
-    let mut values_by_tag: HashMap<Tag, (HashSet<DistinctValueKey>, HashSet<u32>)> = HashMap::new();
+type TagStats = (usize, Option<u32>);
 
-    for dataset in datasets_by_filename.values() {
-        for elem in dataset.iter() {
-            let tag = elem.header().tag;
+#[derive(Default)]
+struct TagStatsAccumulator<'a> {
+    values: HashSet<DistinctValueKey<'a>>,
+    lengths: HashSet<u32>,
+}
 
-            if elem.is_sequence_delimiter() {
-                //
-            } else {
-                let values_set = values_by_tag.entry(tag).or_default();
-                values_set.0.insert(distinct_value_key(elem));
-                values_set.1.insert(elem.header().len.0);
-            }
+impl<'a> TagStatsAccumulator<'a> {
+    fn add(&mut self, elem: &'a TagElement) {
+        if !elem.is_sequence_delimiter() {
+            self.values.insert(distinct_value_key(elem));
+            self.lengths.insert(elem.header().len.0);
         }
     }
 
-    values_by_tag
+    fn stats(&self) -> Option<TagStats> {
+        (!self.values.is_empty()).then(|| {
+            let max_length = max_defined_length(&self.lengths).filter(|_| self.lengths.len() > 1);
+            (self.values.len(), max_length)
+        })
+    }
+}
+
+pub fn num_distinct_values_and_max_length_by_tag(
+    datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
+) -> HashMap<Tag, TagStats> {
+    let mut accumulators_by_tag: HashMap<Tag, TagStatsAccumulator> = HashMap::new();
+    for dataset in datasets_by_filename.values() {
+        for elem in dataset.iter() {
+            accumulators_by_tag.entry(elem.header().tag).or_default().add(elem);
+        }
+    }
+    accumulators_by_tag
         .iter()
-        .map(|(&tag, (values, lengths))| (tag, (values.len(), max_defined_length(lengths).filter(|_| lengths.len() > 1))))
+        .filter_map(|(&tag, accumulator)| accumulator.stats().map(|stats| (tag, stats)))
         .collect()
+}
+
+fn num_distinct_values_and_max_length_for(
+    datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
+    tag: Tag,
+) -> Option<TagStats> {
+    let mut accumulator = TagStatsAccumulator::default();
+    for elem in datasets_by_filename.values().filter_map(|dataset| dataset.element(tag).ok()) {
+        accumulator.add(elem);
+    }
+    accumulator.stats()
 }
 
 fn max_defined_length(lengths: &HashSet<u32>) -> Option<u32> {
@@ -1229,6 +1266,36 @@ mod tests {
             differ.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::PATIENT_NAME],
             (2, Some(4))
         );
+    }
+
+    #[test]
+    fn test_recompute_stats_for_matches_full_computation_after_edits() {
+        let tag = dicom_dictionary_std::tags::PATIENT_NAME;
+        let mut dicom_data = dicom_data_from(
+            "dir",
+            vec![
+                ("a.dcm", in_mem_dataset(vec![text_element("Doe^John")])),
+                ("b.dcm", in_mem_dataset(vec![text_element("Doe^John")])),
+            ],
+        );
+        assert_eq!(dicom_data.num_values_and_max_length_by_tag[&tag], (1, None));
+
+        for (value, expected) in [("Smith^Jonathan", (2, Some(14))), ("Doe^John", (1, None))] {
+            let source = TagSource {
+                tag,
+                filename: "a.dcm".to_string(),
+            };
+            dicom_data
+                .dicom_obj_for_source_mut(&source)
+                .unwrap()
+                .put_element(text_element(value));
+            dicom_data.recompute_stats_for(tag);
+            assert_eq!(dicom_data.num_values_and_max_length_by_tag[&tag], expected);
+            assert_eq!(
+                dicom_data.num_values_and_max_length_by_tag,
+                num_distinct_values_and_max_length_by_tag(&dicom_data.datasets_by_filename)
+            );
+        }
     }
 
     fn num_distinct_values(tag: Tag, elements: Vec<TagElement>) -> usize {
