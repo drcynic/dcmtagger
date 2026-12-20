@@ -18,7 +18,7 @@ jobs:
           lfs: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98
         with:
           components: rustfmt, clippy
 
