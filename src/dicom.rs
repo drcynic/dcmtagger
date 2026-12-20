@@ -333,6 +333,14 @@ pub fn get_value_string(elem: &TagElement) -> String {
     }
 }
 
+/// Full, untruncated value as shown in the edit popup; trailing DICOM padding is removed.
+pub fn get_editable_value_string(elem: &TagElement) -> String {
+    match elem.value() {
+        dicom_core::DicomValue::Primitive(primitive_value) => primitive_value.to_str().into_owned(),
+        _ => get_value_string(elem),
+    }
+}
+
 pub fn num_distinct_values_and_max_length_by_tag(
     datasets_by_filename: &BTreeMap<String, FileDicomObject<InMemDicomObject>>,
 ) -> HashMap<Tag, (usize, Option<u32>)> {

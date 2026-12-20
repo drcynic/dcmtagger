@@ -38,6 +38,7 @@ pub enum State {
 pub struct TagEdit {
     element: TagElement,
     text_area: TextArea<'static>,
+    initial_lines: Vec<String>,
     edit_mode: EditMode,
     error_msg: Option<String>,
 }
@@ -48,7 +49,7 @@ impl TagEdit {
         let edit_mode = edit_mode_for_vr(element.vr());
         let lines = initial_text(&element);
 
-        let mut text_area = TextArea::new(lines);
+        let mut text_area = TextArea::new(lines.clone());
         text_area.move_cursor(tui_textarea::CursorMove::End);
         text_area.set_cursor_line_style(Style::default());
         text_area.set_style(Style::default().fg(theme::FG).bg(theme::SURFACE));
@@ -56,13 +57,14 @@ impl TagEdit {
         Self {
             element,
             text_area,
+            initial_lines: lines,
             edit_mode,
             error_msg: None,
         }
     }
 
     /// Returns the editing [`State`] after processing the key:
-    /// - [`State::Canceled`] on Esc – discard changes
+    /// - [`State::Canceled`] on Esc – discard changes, or on (Alt+)Enter without changes
     /// - [`State::Updated`]  on (Alt+)Enter – carries the rebuilt [`TagElement`]
     /// - [`State::Editing`]  otherwise – key was forwarded to the text area
     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> State {
@@ -196,6 +198,9 @@ impl TagEdit {
 
     fn try_commit(&mut self) -> State {
         let lines = self.text_area.lines();
+        if lines == self.initial_lines.as_slice() {
+            return State::Canceled;
+        }
 
         // Validate numeric VRs before accepting
         match &self.edit_mode {
@@ -295,7 +300,7 @@ fn edit_mode_for_vr(vr: VR) -> EditMode {
 
 /// Initial text to show in the editor for a given element.
 fn initial_text(element: &TagElement) -> Vec<String> {
-    let raw = dicom::get_value_string(element);
+    let raw = dicom::get_editable_value_string(element);
     // Normalize line endings (\r\n or \r → \n) then split.
     raw.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -359,5 +364,96 @@ fn is_float_char(c: char, current_text: &str) -> bool {
         '.' => !current_text.contains('.'),
         'e' | 'E' => !current_text.to_lowercase().contains('e'),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_dictionary_std::tags;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn alt_enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)
+    }
+
+    fn updated_value(state: State) -> String {
+        match state {
+            State::Updated(elem) => elem.to_str().unwrap().into_owned(),
+            other => panic!("expected State::Updated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_initial_text_long_single_value_untruncated() {
+        let value = "A".repeat(200);
+        let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from(value.as_str()));
+        assert_eq!(initial_text(&elem), vec![value]);
+    }
+
+    #[test]
+    fn test_initial_text_long_multi_value_untruncated() {
+        let parts: Vec<String> = (0..20).map(|i| format!("TYPE{i:02}")).collect();
+        let elem = DataElement::new(tags::IMAGE_TYPE, VR::CS, PrimitiveValue::Strs(parts.iter().cloned().collect()));
+        assert_eq!(initial_text(&elem), vec![parts.join("\\")]);
+    }
+
+    #[test]
+    fn test_initial_text_long_multiline_untruncated() {
+        let line1 = "x".repeat(100);
+        let line2 = "y".repeat(100);
+        let elem = DataElement::new(tags::IMAGE_COMMENTS, VR::LT, PrimitiveValue::from(format!("{line1}\r\n{line2}")));
+        assert_eq!(initial_text(&elem), vec![line1, line2]);
+    }
+
+    #[test]
+    fn test_confirm_unchanged_long_value_is_no_change() {
+        let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from("B".repeat(120)));
+        let mut edit = TagEdit::new(&elem);
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Canceled));
+    }
+
+    #[test]
+    fn test_confirm_unchanged_multi_value_is_no_change() {
+        let elem = DataElement::new(
+            tags::IMAGE_TYPE,
+            VR::CS,
+            PrimitiveValue::Strs(["ORIGINAL", "PRIMARY"].into_iter().map(String::from).collect()),
+        );
+        let mut edit = TagEdit::new(&elem);
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Enter)), State::Canceled));
+    }
+
+    #[test]
+    fn test_confirm_unchanged_multiline_is_no_change() {
+        let elem = DataElement::new(
+            tags::IMAGE_COMMENTS,
+            VR::LT,
+            PrimitiveValue::from(format!("{}\n{}", "x".repeat(90), "y".repeat(90))),
+        );
+        let mut edit = TagEdit::new(&elem);
+        assert!(matches!(edit.handle_key_event(alt_enter()), State::Canceled));
+    }
+
+    #[test]
+    fn test_edit_long_value_keeps_full_content() {
+        let value = "C".repeat(150);
+        let elem = DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, PrimitiveValue::from(value.as_str()));
+        let mut edit = TagEdit::new(&elem);
+        edit.handle_key_event(key(KeyCode::Char('Z')));
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), format!("{value}Z"));
+    }
+
+    #[test]
+    fn test_edit_long_multiline_keeps_full_content() {
+        let line1 = "x".repeat(100);
+        let line2 = "y".repeat(100);
+        let elem = DataElement::new(tags::IMAGE_COMMENTS, VR::LT, PrimitiveValue::from(format!("{line1}\r\n{line2}")));
+        let mut edit = TagEdit::new(&elem);
+        edit.handle_key_event(key(KeyCode::Char('Z')));
+        assert_eq!(updated_value(edit.handle_key_event(alt_enter())), format!("{line1}Z\r\n{line2}"));
     }
 }
