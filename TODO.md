@@ -5,7 +5,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Open
 
-- [ ] Additional sort order by study/series, not only file-based (in progress: dcmtagger-study-series-sort)
 - [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
@@ -30,6 +29,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Additional sort order by study/series, not only file-based
 - [x] VOI LUT: some writers declare 16-bit entries but use only 12 bits (too dark per standard); optional max-entry heuristic like other viewers (approved 2026-12-20)
 - [x] Image: with a per-frame group without a valid window, changing frames keeps the previous window while opening the frame directly uses min/max
 - [x] Image: `FrameVOILUTSequence` holding a LUT and LUT-sequence notes inside functional groups are not supported

@@ -24,7 +24,8 @@ dcmtagger [OPTIONS] <INPUT_PATH>
   1                    - Sort tree by filename
   2                    - Sort tree by tags
   3                    - Sort tree by tags, only showing tags with different values
-  i                    - Edit selected tag (filename sort order only, no binary VRs, sequences or their items)
+  4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
+  i                    - Edit selected tag (sort orders 1 and 4 only, no binary VRs, sequences or their items)
   w                    - Save modified files
   u                    - Undo last edit
   r                    - Redo last edit

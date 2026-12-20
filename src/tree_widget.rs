@@ -98,6 +98,38 @@ impl TreeWidget {
         None
     }
 
+    /// The node followed by its ancestors up to the root.
+    pub fn ancestors_and_self(&self, node_id: Id) -> Vec<Id> {
+        let mut ids = Vec::new();
+        let mut id = Some(node_id);
+        while let Some(current) = id
+            && let Some(node) = self.nodes.get(current)
+        {
+            ids.push(current);
+            id = node.parent_id;
+        }
+        ids
+    }
+
+    /// Child indices leading from `ancestor` down to `node_id`; `None` if `ancestor` is not an ancestor of (or equal to) it.
+    pub fn index_path(&self, ancestor: Id, node_id: Id) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        let mut id = node_id;
+        while id != ancestor {
+            let parent_id = self.nodes.get(id)?.parent_id?;
+            path.push(self.nodes.get(parent_id)?.children.iter().position(|&child| child == id)?);
+            id = parent_id;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    pub fn node_at_path(&self, start: Id, path: &[usize]) -> Option<Id> {
+        path.iter()
+            .try_fold(start, |id, &index| self.nodes.get(id)?.children.get(index).copied())
+            .filter(|&id| self.nodes.contains_key(id))
+    }
+
     pub fn is_open(&self, node_id: &Id) -> bool {
         self.open_nodes.contains(node_id)
     }
@@ -762,6 +794,22 @@ mod tests {
         assert_eq!(filename(file_id), Some("a.dcm"));
         assert_eq!(filename(empty_group_id), None);
         assert_eq!(filename(tree.root_id), Some("a.dcm"));
+    }
+
+    #[test]
+    fn index_path_and_node_at_path_round_trip() {
+        let (mut tree, child_id, grandchild_id, leaf_id) = sample_tree();
+        let sibling_id = tree.add_child("sibling", child_id, None);
+
+        assert_eq!(tree.index_path(tree.root_id, leaf_id), Some(vec![0, 0, 0]));
+        assert_eq!(tree.index_path(child_id, sibling_id), Some(vec![1]));
+        assert_eq!(tree.index_path(child_id, child_id), Some(vec![]));
+        assert_eq!(tree.index_path(grandchild_id, sibling_id), None);
+        assert_eq!(tree.node_at_path(tree.root_id, &[0, 0, 0]), Some(leaf_id));
+        assert_eq!(tree.node_at_path(child_id, &[1]), Some(sibling_id));
+        assert_eq!(tree.node_at_path(child_id, &[]), Some(child_id));
+        assert_eq!(tree.node_at_path(child_id, &[2]), None);
+        assert_eq!(tree.ancestors_and_self(leaf_id), [leaf_id, grandchild_id, child_id, tree.root_id]);
     }
 
     fn sample_tree() -> (TreeWidget, Id, Id, Id) {

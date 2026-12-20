@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use ratatui::{
 use tui_textarea::{Input, TextArea};
 
 use crate::app_cmd::{AppCmd, TagEditCmd};
-use crate::dicom::{DicomData, TagSource};
+use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Placement, Window};
@@ -59,12 +59,36 @@ const WINDOW_STEP_FRACTION: f64 = 0.04;
 const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 enum SortOrder {
     #[default]
     Filename,
     Tag,
     TagWithDiffs,
+    Study {
+        all_levels: bool,
+    },
+}
+
+impl SortOrder {
+    fn has_file_subtrees(self) -> bool {
+        matches!(self, SortOrder::Filename | SortOrder::Study { .. })
+    }
+}
+
+/// Position of a node below the node of its file, valid across trees that contain the same file subtree.
+#[derive(Debug, Clone, PartialEq)]
+struct FileAnchor {
+    filename: String,
+    path: Vec<usize>,
+}
+
+/// Selection and open nodes of a tree, restorable in a rebuilt tree.
+#[derive(Debug, Default)]
+struct TreeState {
+    selected: Option<FileAnchor>,
+    selected_path: Option<Vec<usize>>,
+    open: Vec<FileAnchor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,14 +117,8 @@ enum WindowScope {
     File(String),
 }
 
-fn series_instance_uid(dataset: &InMemDicomObject) -> Option<String> {
-    let uid = dataset.element(tags::SERIES_INSTANCE_UID).ok()?.to_str().ok()?;
-    let uid = uid.trim_end_matches(['\0', ' ']);
-    (!uid.is_empty()).then(|| uid.to_string())
-}
-
 fn window_scope(dataset: &InMemDicomObject, file: &str) -> WindowScope {
-    series_instance_uid(dataset).map_or_else(|| WindowScope::File(file.to_string()), WindowScope::Series)
+    dicom::trimmed_string(dataset, tags::SERIES_INSTANCE_UID).map_or_else(|| WindowScope::File(file.to_string()), WindowScope::Series)
 }
 
 fn format_window_value(value: f64) -> String {
@@ -267,6 +285,8 @@ impl<'a> App<'a> {
             SortOrder::Filename => "by file",
             SortOrder::Tag => "by tag",
             SortOrder::TagWithDiffs => "by tag · diffs only",
+            SortOrder::Study { all_levels: false } => "by patient/study/series",
+            SortOrder::Study { all_levels: true } => "by patient/study/series · all levels",
         }
     }
 
@@ -293,7 +313,7 @@ impl<'a> App<'a> {
                 ("/", "search"),
                 ("n/N", "next/prev"),
                 ("i", "edit"),
-                ("1/2/3", "sort"),
+                ("1-4", "sort"),
                 ("u/r", "undo/redo"),
                 ("w", "save"),
                 ("I", "image"),
@@ -388,6 +408,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('1') => self.sort_by_filename(),
                 KeyCode::Char('2') => self.sort_by_tag(0),
                 KeyCode::Char('3') => self.sort_by_tag(1),
+                KeyCode::Char('4') => self.sort_by_study(),
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('w') => self.save_modified_files(),
                 KeyCode::Char('?') => self.show_help(),
@@ -544,8 +565,8 @@ impl<'a> App<'a> {
     }
 
     fn switch_to_edit_mode(&mut self) {
-        if self.sort_order != SortOrder::Filename {
-            self.warn("editing currently only possible in filename sort order '1'");
+        if !self.sort_order.has_file_subtrees() {
+            self.warn("editing currently only possible in sort orders '1' and '4'");
             return;
         }
         if self.tree_widget.has_ancestor_with_source(self.tree_widget.selected_id) {
@@ -571,8 +592,100 @@ impl<'a> App<'a> {
     }
 
     pub fn refresh_nodes_for(&mut self, source: &TagSource) {
-        let tag_sorted = self.sort_order != SortOrder::Filename;
+        if let SortOrder::Study { all_levels } = self.sort_order
+            && dicom::STUDY_LAYOUT_TAGS.contains(&source.tag)
+        {
+            let state = self.tree_state();
+            self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
+            self.restore_tree_state(&state, true);
+            return;
+        }
+        let tag_sorted = matches!(self.sort_order, SortOrder::Tag | SortOrder::TagWithDiffs);
         self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
+    }
+
+    /// The topmost ancestor-or-self of `node_id` that is the node of file `filename` (the root for a single file).
+    fn file_node_of(&self, tree: &tree_widget::TreeWidget, node_id: tree_widget::Id, filename: &str) -> Option<tree_widget::Id> {
+        if !self.dicom_data.root_is_dir() {
+            return Some(tree.root_id);
+        }
+        tree.ancestors_and_self(node_id).into_iter().rev().find(|&id| {
+            let node = &tree.nodes[id];
+            node.source.is_none() && node.text == filename && id != tree.root_id
+        })
+    }
+
+    fn file_anchor(&self, node_id: tree_widget::Id) -> Option<FileAnchor> {
+        let tree = &self.tree_widget;
+        let filename = tree.nearest_source(node_id)?.filename.clone();
+        let file_node = self.file_node_of(tree, node_id, &filename)?;
+        let path = tree.index_path(file_node, node_id)?;
+        Some(FileAnchor { filename, path })
+    }
+
+    /// File node by filename: the topmost node without source whose text is the filename of its first element.
+    fn file_nodes(&self) -> HashMap<String, tree_widget::Id> {
+        let tree = &self.tree_widget;
+        let mut file_nodes: HashMap<String, (usize, tree_widget::Id)> = HashMap::new();
+        for (id, node) in &tree.nodes {
+            if node.source.is_some() || id == tree.root_id || !tree.nearest_source(id).is_some_and(|source| source.filename == node.text) {
+                continue;
+            }
+            let depth = tree.ancestors_and_self(id).len();
+            let entry = file_nodes.entry(node.text.clone()).or_insert((depth, id));
+            if depth < entry.0 {
+                *entry = (depth, id);
+            }
+        }
+        file_nodes.into_iter().map(|(filename, (_, id))| (filename, id)).collect()
+    }
+
+    fn node_for_anchor(&self, file_nodes: &HashMap<String, tree_widget::Id>, anchor: &FileAnchor) -> Option<tree_widget::Id> {
+        let file_node = if self.dicom_data.root_is_dir() {
+            *file_nodes.get(&anchor.filename)?
+        } else {
+            self.tree_widget.root_id
+        };
+        self.tree_widget.node_at_path(file_node, &anchor.path)
+    }
+
+    fn tree_state(&self) -> TreeState {
+        let tree = &self.tree_widget;
+        let selected = self.file_anchor(tree.selected_id);
+        TreeState {
+            selected_path: selected
+                .is_none()
+                .then(|| tree.index_path(tree.root_id, tree.selected_id))
+                .flatten(),
+            selected,
+            open: tree.open_nodes.iter().filter_map(|&id| self.file_anchor(id)).collect(),
+        }
+    }
+
+    /// Restores open nodes and selection inside file subtrees; any other selection is restored by its index path only
+    /// with `keep_other_selection`, else the root is selected.
+    fn restore_tree_state(&mut self, state: &TreeState, keep_other_selection: bool) {
+        let file_nodes = self.file_nodes();
+        for anchor in &state.open {
+            if let Some(id) = self.node_for_anchor(&file_nodes, anchor) {
+                self.tree_widget.open_nodes.insert(id);
+            }
+        }
+        let root_id = self.tree_widget.root_id;
+        let selected = match (&state.selected, &state.selected_path) {
+            (Some(anchor), _) => self.node_for_anchor(&file_nodes, anchor),
+            (None, Some(path)) if keep_other_selection => self.tree_widget.node_at_path(root_id, path),
+            _ => None,
+        };
+        self.tree_widget.selected_id = selected.unwrap_or(root_id);
+        if let Some(parent_id) = self
+            .tree_widget
+            .nodes
+            .get(self.tree_widget.selected_id)
+            .and_then(|node| node.parent_id)
+        {
+            self.tree_widget.open(parent_id);
+        }
     }
 
     fn execute_cmd(&mut self, cmd: Box<dyn AppCmd + Send + Sync>) {
@@ -950,11 +1063,32 @@ impl<'a> App<'a> {
     }
 
     fn sort_by_filename(&mut self) {
+        let state = self.sort_order.has_file_subtrees().then(|| self.tree_state());
         self.sort_order = SortOrder::Filename;
         self.tree_widget = self.dicom_data.tree_sorted_by_filename();
         self.invalidate_image();
         self.tree_widget.open(self.tree_widget.root_id);
+        if let Some(state) = state {
+            self.restore_tree_state(&state, false);
+        }
         self.debug("sorted by filename");
+    }
+
+    /// Sorts by patient/study/series in the compact layout; if already sorted so, toggles between compact and all levels.
+    fn sort_by_study(&mut self) {
+        let state = self.sort_order.has_file_subtrees().then(|| self.tree_state());
+        let all_levels = matches!(self.sort_order, SortOrder::Study { all_levels: false });
+        self.sort_order = SortOrder::Study { all_levels };
+        self.tree_widget = self.dicom_data.tree_sorted_by_study(!all_levels);
+        self.invalidate_image();
+        self.tree_widget.open(self.tree_widget.root_id);
+        if let Some(state) = state {
+            self.restore_tree_state(&state, false);
+        }
+        self.debug(format!(
+            "sorted by patient/study/series{}",
+            if all_levels { ", all levels" } else { "" }
+        ));
     }
 
     fn sort_by_tag(&mut self, min_diff: usize) {
@@ -2845,6 +2979,256 @@ mod tests {
         assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
         let node_id = patient_name_node(&app, "test.dcm");
         assert!(!app.tree_widget.nodes[node_id].text.contains("Edited^Name"));
+    }
+
+    fn set_element(app: &mut App, filename: &str, tag: dicom_core::Tag, vr: VR, value: &str) {
+        let source = TagSource {
+            tag,
+            filename: filename.to_string(),
+        };
+        let dataset = app.dicom_data.dicom_obj_for_source_mut(&source).unwrap();
+        dataset.put(dicom_core::DataElement::new(tag, vr, dicom_core::PrimitiveValue::from(value)));
+    }
+
+    fn element_node(app: &App, filename: &str, tag: dicom_core::Tag) -> tree_widget::Id {
+        app.tree_widget
+            .nodes
+            .iter()
+            .find(|(id, node)| {
+                node.source.as_ref().is_some_and(|s| s.tag == tag && s.filename == filename)
+                    && !app.tree_widget.has_ancestor_with_source(*id)
+            })
+            .map(|(id, _)| id)
+            .unwrap()
+    }
+
+    fn edit_element(app: &mut App, filename: &str, tag: dicom_core::Tag, vr: VR, value: &str) {
+        let source = TagSource {
+            tag,
+            filename: filename.to_string(),
+        };
+        let old_element = app.dicom_data.dicom_obj_for_source(&source).unwrap().element(tag).unwrap().clone();
+        let new_element = crate::dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::from(value));
+        app.execute_cmd(Box::new(TagEditCmd::new(filename.to_string(), old_element, new_element)));
+    }
+
+    fn selected_source(app: &App) -> Option<(dicom_core::Tag, String)> {
+        let node = app.tree_widget.nodes.get(app.tree_widget.selected_id)?;
+        node.source.as_ref().map(|s| (s.tag, s.filename.clone()))
+    }
+
+    /// Both test files in one patient, study and series.
+    fn single_series_app() -> App<'static> {
+        let mut app = search_app();
+        let patient_id = app
+            .dicom_data
+            .dicom_obj_and_path_for_filename("test.dcm")
+            .0
+            .unwrap()
+            .element(tags::PATIENT_ID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        set_element(&mut app, "test2.dcm", tags::PATIENT_ID, VR::LO, &patient_id);
+        press(&mut app, KeyCode::Char('4'));
+        app
+    }
+
+    #[test]
+    fn key_4_sorts_by_study_and_toggles_all_levels() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.sort_order, SortOrder::Study { all_levels: false });
+        assert_eq!(app.sort_label(), "by patient/study/series");
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.sort_order, SortOrder::Study { all_levels: true });
+        assert_eq!(app.sort_label(), "by patient/study/series · all levels");
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(false)));
+
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.sort_order, SortOrder::Study { all_levels: false });
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.sort_order, SortOrder::Study { all_levels: false });
+    }
+
+    #[test]
+    fn footer_shows_sort_hint_for_all_orders() {
+        let mut app = App::default();
+        let footer = render_footer_text(&mut app, 200);
+        assert!(footer.contains("1-4 sort"), "{footer}");
+    }
+
+    #[test]
+    fn refresh_in_study_order_uses_filename_texts() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        edit_element(&mut app, "test.dcm", tags::MANUFACTURER, VR::LO, "Edited");
+
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+        let node_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
+        assert!(
+            app.tree_widget.nodes[node_id].text.ends_with(": Edited"),
+            "{}",
+            app.tree_widget.nodes[node_id].text
+        );
+    }
+
+    #[test]
+    fn editing_is_allowed_in_study_order_but_not_in_tag_order() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        app.tree_widget.selected_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
+        app.switch_to_edit_mode();
+        assert!(matches!(app.mode, Mode::Edit(_)));
+
+        app.mode = Mode::Browse;
+        app.sort_by_tag(0);
+        app.tree_widget.selected_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
+        app.switch_to_edit_mode();
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(status_text(&app), "editing currently only possible in sort orders '1' and '4'");
+    }
+
+    #[test]
+    fn editing_series_uid_in_study_order_regroups_and_keeps_selection_and_open_nodes() {
+        let mut app = single_series_app();
+        let root_id = app.tree_widget.root_id;
+        assert_eq!(app.tree_widget.nodes[root_id].children.len(), 1);
+        let series_node = element_node(&app, "test.dcm", tags::SERIES_INSTANCE_UID);
+        app.tree_widget.open(series_node);
+        app.tree_widget.selected_id = series_node;
+
+        edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
+
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+        let top_level = &app.tree_widget.nodes[root_id].children;
+        assert_eq!(top_level.len(), 1);
+        assert!(
+            app.tree_widget.nodes[top_level[0]].text.ends_with("(2 series)"),
+            "{}",
+            app.tree_widget.nodes[top_level[0]].text
+        );
+        assert_eq!(selected_source(&app), Some((tags::SERIES_INSTANCE_UID, "test.dcm".to_string())));
+        let selected = app.tree_widget.selected_id;
+        assert!(app.tree_widget.nodes[selected].text.contains("1.2.3.999"));
+        let new_group = app.tree_widget.nodes[selected].parent_id.unwrap();
+        assert!(app.tree_widget.is_open(&new_group));
+        let file_node = app.tree_widget.nodes[new_group].parent_id.unwrap();
+        assert_eq!(app.tree_widget.nodes[file_node].text, "test.dcm");
+        assert!(app.tree_widget.is_open(&file_node));
+    }
+
+    #[test]
+    fn rebuild_in_study_order_keeps_selected_header_by_index_path() {
+        let mut app = single_series_app();
+        let root_id = app.tree_widget.root_id;
+        app.tree_widget.selected_id = app.tree_widget.nodes[root_id].children[0];
+
+        edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
+
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.nodes[root_id].children[0]);
+    }
+
+    #[test]
+    fn undo_and_redo_of_layout_tags_across_sort_changes_match_a_fresh_build() {
+        let mut app = single_series_app();
+        app.sort_by_filename();
+        edit_element(&mut app, "test.dcm", tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.999");
+
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+        app.undo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+        assert_eq!(app.tree_widget.nodes[app.tree_widget.root_id].children.len(), 1);
+        app.redo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(true)));
+
+        press(&mut app, KeyCode::Char('4'));
+        app.undo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_study(false)));
+
+        app.sort_by_filename();
+        app.redo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
+    }
+
+    #[test]
+    fn study_header_nodes_show_the_image_of_their_first_instance() {
+        let mut app = image_app();
+        app.sort_by_study();
+        app.sort_by_study();
+        let root_id = app.tree_widget.root_id;
+        let patient = app.tree_widget.nodes[root_id].children[0];
+        let study = app.tree_widget.nodes[patient].children[0];
+        let series = app.tree_widget.nodes[study].children[0];
+        let first_file = app.tree_widget.nodes[series].children[0];
+        let first_file = app.tree_widget.nodes[first_file].text.clone();
+
+        for header in [patient, study, series] {
+            app.invalidate_image();
+            select_and_update(&mut app, header);
+            assert_eq!(app.shown_image_file(), Some(first_file.as_str()));
+        }
+        select_and_update(&mut app, root_id);
+        assert_eq!(app.shown_image_file(), None);
+    }
+
+    #[test]
+    fn selection_inside_file_subtree_is_kept_switching_between_filename_and_study_order() {
+        let mut app = search_app();
+        let node_id = element_node(&app, "test2.dcm", tags::MANUFACTURER);
+        let group_id = app.tree_widget.nodes[node_id].parent_id.unwrap();
+        app.tree_widget.open(group_id);
+        app.tree_widget.selected_id = node_id;
+        let expected = Some((tags::MANUFACTURER, "test2.dcm".to_string()));
+
+        for key in ['4', '4', '1', '4', '1'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(selected_source(&app), expected, "after {key}");
+            let selected = app.tree_widget.selected_id;
+            let group = app.tree_widget.nodes[selected].parent_id.unwrap();
+            assert!(app.tree_widget.is_open(&group), "after {key}");
+            assert_eq!(app.tree_widget.nearest_visible(selected), selected, "after {key}");
+        }
+
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.tree_widget.selected_id, app.tree_widget.root_id);
+    }
+
+    #[test]
+    fn header_selection_is_not_kept_when_switching_orders() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        let root_id = app.tree_widget.root_id;
+        app.tree_widget.selected_id = app.tree_widget.nodes[root_id].children[0];
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.tree_widget.selected_id, root_id);
+    }
+
+    #[test]
+    fn study_order_shows_each_test_file_in_its_own_patient() {
+        let mut app = search_app();
+        press(&mut app, KeyCode::Char('4'));
+        let tree = &app.tree_widget;
+        let top_level: Vec<_> = tree.nodes[tree.root_id]
+            .children
+            .iter()
+            .map(|&id| tree.nodes[id].text.as_str())
+            .collect();
+        assert_eq!(top_level.len(), 2);
+        assert!(
+            top_level
+                .iter()
+                .all(|text| text.contains(" · Series 81 CT · Atlas (ID ") && text.ends_with("(1 file)")),
+            "{top_level:?}"
+        );
     }
 
     fn render_app(app: &mut App) -> Buffer {

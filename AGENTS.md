@@ -68,7 +68,8 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
 - `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image`.
-- `SortOrder`: `Filename` (key `1`) | `Tag` (`2`) | `TagWithDiffs` (`3`, only tags with differing values).
+- `SortOrder`: `Filename` (key `1`) | `Tag` (`2`) | `TagWithDiffs` (`3`, only tags with differing values) |
+  `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`).
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, FileDicomObject<InMemDicomObject>>`,
   `num_values_and_max_length_by_tag` (distinct values / max length per tag), `skipped_files` (with reason).
 - `TagElement` = `DataElement<InMemDicomObject, Vec<u8>>`.
@@ -83,14 +84,20 @@ src/
 
 1. `DicomData::new(path, skip_pixel_data)` reads a single file or all files of a directory (non-recursive, sorted); unreadable/non-DICOM
    files are skipped and reported as a warning.
-2. `tree_sorted_by_filename()` / `tree_sorted_by_tag(min_diff)` each build a **new** `TreeWidget` (node texts are preformatted strings).
-   Filename order: file → group (`{:04x}`) → elements, sequences recursively as child nodes. Tag order: group → tag header → one element node per file
-   (falls back to filename order for a single single-frame file). At startup the first file node is selected.
-3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
+2. `tree_sorted_by_filename()` / `tree_sorted_by_tag(min_diff)` / `tree_sorted_by_study(compact)` each build a **new** `TreeWidget` (node texts
+   are preformatted strings). Filename order: file → group (`{:04x}`) → elements, sequences recursively as child nodes. Tag order: group → tag
+   header → one element node per file (falls back to filename order for a single single-frame file). Study order: patient (PatientID, else
+   PatientName) → study (StudyInstanceUID) → series (SeriesInstanceUID) → file subtree exactly as in filename order; missing values go to
+   "Unknown …" buckets sorted last; files by InstanceNumber. Compact layout merges a patient with one study into the study node and a study with
+   one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
+   At startup the first file node is selected. Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
+   inside file subtrees (`FileAnchor`: filename + child index path below the file node); other switches select the root.
+3. Edit: `i` → `switch_to_edit_mode`. Editable only in `SortOrder::Filename` and `SortOrder::Study`, not inside sequences, not `SQ` and no binary VRs (`OB`, `OW`, `UN`, …).
    `TagEdit` parses numeric VRs and `AT` into native values (`\`-separated multi-values), text VRs as strings.
 4. `State::Updated(elem)` → `TagEditCmd { filename, old_element, new_element }` (no node id) via `execute_cmd` (undo stack, redo stack cleared).
    `TagEditCmd::apply` writes the element (`put_element`), calls `DicomData::recompute_stats_for(tag)` and `App::refresh_nodes_for(source)`
-   (updates node texts in place, also in tag order), marks the file as modified; the image is reloaded.
+   (updates node texts in place, also in tag order; in study order a change of a `dicom::STUDY_LAYOUT_TAGS` tag rebuilds the tree, keeping
+   selection and open nodes), marks the file as modified; the image is reloaded.
 5. `w` saves all modified files to their original path; files that fail stay marked as modified.
 6. Quit only with `Q`; with unsaved changes the first `Q` warns, a second `Q` in a row discards and quits.
 7. Status: `App::debug`/`info`/`warn`/`error` set `StatusLine`; the footer shows the latest non-debug message, debug messages
@@ -99,7 +106,7 @@ src/
 
 ### Image Display (`kitty_image.rs`, `App::update_image` / `place_image`)
 
-- Every node that belongs to a file shows that file's image (tag header → first file); the root shows none. `I` toggles the panel.
+- Every node that belongs to a file shows that file's image (tag header and patient/study/series nodes → first file); the root shows none. `I` toggles the panel.
 - Pipeline: `decode_frame` (uncompressed native pixel data only; BitsStored/HighBit, signed pixels, frame offset) → modality transform
   (rescale slope/intercept, modality LUT) → VOI (window/level from the dataset with VOI LUT function, VOI LUT; min/max fallback) → 8-bit RGB.
   MONOCHROME1 is inverted. Unsupported features are reported as a `note` under the image instead of failing.

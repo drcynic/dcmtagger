@@ -7,6 +7,7 @@ use std::{fmt, fs, io};
 use anyhow::{Context, Result, bail};
 use dicom_core::header::Header;
 use dicom_core::{Length, Tag};
+use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
 
 use crate::tree_widget;
@@ -268,6 +269,295 @@ impl DicomData {
         }
 
         tree_widget
+    }
+
+    pub fn root_is_dir(&self) -> bool {
+        self.root_is_dir
+    }
+
+    /// Patient → study → series → file. `compact` merges a patient with a single study into the study and a study with a
+    /// single series into the series. File subtrees are the same as in `tree_sorted_by_filename`. Hierarchy nodes are open.
+    pub fn tree_sorted_by_study(&self, compact: bool) -> tree_widget::TreeWidget {
+        if !self.root_is_dir {
+            return self.tree_sorted_by_filename();
+        }
+
+        let mut tree_widget = tree_widget::TreeWidget::new(self.root_path.display().to_string());
+        let root_id = tree_widget.root_id;
+        tree_widget.open_nodes.insert(root_id);
+        for patient in group_by_patient(&self.datasets_by_filename) {
+            add_patient_nodes(&mut tree_widget, root_id, &patient, compact);
+        }
+        tree_widget
+    }
+}
+
+/// Tags that determine grouping, order or labels of `tree_sorted_by_study`.
+pub const STUDY_LAYOUT_TAGS: [Tag; 11] = [
+    tags::PATIENT_ID,
+    tags::PATIENT_NAME,
+    tags::STUDY_INSTANCE_UID,
+    tags::STUDY_DATE,
+    tags::STUDY_TIME,
+    tags::STUDY_DESCRIPTION,
+    tags::SERIES_INSTANCE_UID,
+    tags::SERIES_NUMBER,
+    tags::MODALITY,
+    tags::SERIES_DESCRIPTION,
+    tags::INSTANCE_NUMBER,
+];
+
+/// String value without surrounding whitespace and `\0` padding; `None` if missing or empty.
+pub fn trimmed_string(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
+    let value = dataset.element(tag).ok()?.to_str().ok()?;
+    let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn label_value(dataset: &InMemDicomObject, tag: Tag) -> Option<String> {
+    trimmed_string(dataset, tag).map(|value| truncate_with_ellipsis(to_single_line(&value), MAX_VALUE_CHARS))
+}
+
+fn int_value(dataset: &InMemDicomObject, tag: Tag) -> Option<i64> {
+    dataset.element(tag).ok()?.to_int::<i64>().ok()
+}
+
+fn format_date(date: &str) -> String {
+    match (date.len(), date.bytes().all(|b| b.is_ascii_digit())) {
+        (8, true) => format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..]),
+        _ => date.to_string(),
+    }
+}
+
+fn join_present(parts: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn count_text(count: usize, singular: &str, plural: &str) -> String {
+    format!("({count} {})", if count == 1 { singular } else { plural })
+}
+
+type Dataset = FileDicomObject<InMemDicomObject>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PatientKey {
+    Id(String),
+    Name(String),
+}
+
+struct PatientGroup<'a> {
+    name: Option<String>,
+    id: Option<String>,
+    known: bool,
+    studies: Vec<StudyGroup<'a>>,
+}
+
+struct StudyGroup<'a> {
+    uid: Option<String>,
+    date: Option<String>,
+    time: Option<String>,
+    description: Option<String>,
+    series: Vec<SeriesGroup<'a>>,
+}
+
+struct SeriesGroup<'a> {
+    uid: Option<String>,
+    number: Option<i64>,
+    modality: Option<String>,
+    description: Option<String>,
+    files: Vec<(&'a str, &'a Dataset)>,
+}
+
+impl PatientGroup<'_> {
+    fn text(&self) -> String {
+        match (&self.name, &self.id) {
+            _ if !self.known => "Unknown patient".to_string(),
+            (Some(name), Some(id)) => format!("{name} (ID {id})"),
+            (Some(name), None) => name.clone(),
+            (None, Some(id)) => format!("ID {id}"),
+            (None, None) => "Unknown patient".to_string(),
+        }
+    }
+}
+
+impl StudyGroup<'_> {
+    fn text(&self) -> String {
+        let Some(uid) = &self.uid else {
+            return "Unknown study".to_string();
+        };
+        let details = join_present([self.date.as_deref().map(format_date), self.description.clone()]);
+        format!("Study {}", details.as_ref().unwrap_or(uid))
+    }
+}
+
+impl SeriesGroup<'_> {
+    fn text(&self) -> String {
+        let Some(uid) = &self.uid else {
+            return "Unknown series".to_string();
+        };
+        let details = join_present([
+            self.number.map(|number| number.to_string()),
+            self.modality.clone(),
+            self.description.clone(),
+        ]);
+        format!("Series {}", details.as_ref().unwrap_or(uid))
+    }
+}
+
+fn group_by_patient(datasets_by_filename: &BTreeMap<String, Dataset>) -> Vec<PatientGroup<'_>> {
+    type SeriesMap<'a> = BTreeMap<Option<String>, SeriesGroup<'a>>;
+    type StudyMap<'a> = BTreeMap<Option<String>, (StudyGroup<'a>, SeriesMap<'a>)>;
+    let mut patients: BTreeMap<Option<PatientKey>, (PatientGroup, StudyMap)> = BTreeMap::new();
+
+    for (filename, dataset) in datasets_by_filename {
+        let patient_id = trimmed_string(dataset, tags::PATIENT_ID);
+        let patient_name = trimmed_string(dataset, tags::PATIENT_NAME);
+        let patient_key = patient_id
+            .clone()
+            .map(PatientKey::Id)
+            .or_else(|| patient_name.clone().map(PatientKey::Name));
+        let (_, studies) = patients.entry(patient_key.clone()).or_insert_with(|| {
+            let patient = PatientGroup {
+                name: label_value(dataset, tags::PATIENT_NAME),
+                id: label_value(dataset, tags::PATIENT_ID),
+                known: patient_key.is_some(),
+                studies: Vec::new(),
+            };
+            (patient, BTreeMap::new())
+        });
+
+        let study_uid = trimmed_string(dataset, tags::STUDY_INSTANCE_UID);
+        let (_, series) = studies.entry(study_uid.clone()).or_insert_with(|| {
+            let study = StudyGroup {
+                uid: study_uid.map(|uid| truncate_with_ellipsis(to_single_line(&uid), MAX_VALUE_CHARS)),
+                date: trimmed_string(dataset, tags::STUDY_DATE),
+                time: trimmed_string(dataset, tags::STUDY_TIME),
+                description: label_value(dataset, tags::STUDY_DESCRIPTION),
+                series: Vec::new(),
+            };
+            (study, BTreeMap::new())
+        });
+
+        let series_uid = trimmed_string(dataset, tags::SERIES_INSTANCE_UID);
+        series
+            .entry(series_uid.clone())
+            .or_insert_with(|| SeriesGroup {
+                uid: series_uid.map(|uid| truncate_with_ellipsis(to_single_line(&uid), MAX_VALUE_CHARS)),
+                number: int_value(dataset, tags::SERIES_NUMBER),
+                modality: label_value(dataset, tags::MODALITY),
+                description: label_value(dataset, tags::SERIES_DESCRIPTION),
+                files: Vec::new(),
+            })
+            .files
+            .push((filename.as_str(), dataset));
+    }
+
+    let mut patients: Vec<PatientGroup> = patients
+        .into_values()
+        .map(|(mut patient, studies)| {
+            patient.studies = studies
+                .into_values()
+                .map(|(mut study, series)| {
+                    study.series = series.into_values().collect();
+                    study.series.sort_by(|a, b| {
+                        (a.uid.is_none(), a.number.is_none(), a.number, &a.uid).cmp(&(
+                            b.uid.is_none(),
+                            b.number.is_none(),
+                            b.number,
+                            &b.uid,
+                        ))
+                    });
+                    for series in &mut study.series {
+                        series.files.sort_by_cached_key(|&(filename, dataset)| {
+                            let instance_number = int_value(dataset, tags::INSTANCE_NUMBER);
+                            (instance_number.is_none(), instance_number, filename)
+                        });
+                    }
+                    study
+                })
+                .collect();
+            patient.studies.sort_by(|a, b| {
+                (a.uid.is_none(), a.date.is_none(), &a.date, &a.time, &a.uid).cmp(&(
+                    b.uid.is_none(),
+                    b.date.is_none(),
+                    &b.date,
+                    &b.time,
+                    &b.uid,
+                ))
+            });
+            patient
+        })
+        .collect();
+    patients.sort_by(|a, b| {
+        (!a.known, a.name.is_none(), &a.name, a.id.is_none(), &a.id).cmp(&(!b.known, b.name.is_none(), &b.name, b.id.is_none(), &b.id))
+    });
+    patients
+}
+
+fn add_hierarchy_node(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, text: &str) -> slotmap::DefaultKey {
+    let id = tree_widget.add_child(text, parent_id, None);
+    tree_widget.open_nodes.insert(id);
+    id
+}
+
+fn add_patient_nodes(tree_widget: &mut tree_widget::TreeWidget, parent_id: slotmap::DefaultKey, patient: &PatientGroup, compact: bool) {
+    if compact && let [study] = patient.studies.as_slice() {
+        add_study_nodes(tree_widget, parent_id, study, Some(patient.text()), compact);
+        return;
+    }
+    let patient_text = if patient.known {
+        format!("Patient {}", patient.text())
+    } else {
+        patient.text()
+    };
+    let text = format!("{patient_text} {}", count_text(patient.studies.len(), "study", "studies"));
+    let patient_id = add_hierarchy_node(tree_widget, parent_id, &text);
+    for study in &patient.studies {
+        add_study_nodes(tree_widget, patient_id, study, None, compact);
+    }
+}
+
+fn add_study_nodes(
+    tree_widget: &mut tree_widget::TreeWidget,
+    parent_id: slotmap::DefaultKey,
+    study: &StudyGroup,
+    patient_text: Option<String>,
+    compact: bool,
+) {
+    if compact && let [series] = study.series.as_slice() {
+        add_series_nodes(
+            tree_widget,
+            parent_id,
+            series,
+            [Some(study.text()), Some(series.text()), patient_text],
+        );
+        return;
+    }
+    let text = [Some(study.text()), patient_text]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let text = format!("{text} {}", count_text(study.series.len(), "series", "series"));
+    let study_id = add_hierarchy_node(tree_widget, parent_id, &text);
+    for series in &study.series {
+        add_series_nodes(tree_widget, study_id, series, [None, Some(series.text()), None]);
+    }
+}
+
+fn add_series_nodes(
+    tree_widget: &mut tree_widget::TreeWidget,
+    parent_id: slotmap::DefaultKey,
+    series: &SeriesGroup,
+    text_parts: [Option<String>; 3],
+) {
+    let text = text_parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let text = format!("{text} {}", count_text(series.files.len(), "file", "files"));
+    let series_id = add_hierarchy_node(tree_widget, parent_id, &text);
+    for &(filename, dataset) in &series.files {
+        let file_id = tree_widget.add_child(filename, series_id, None);
+        read_data_into_tree(tree_widget, filename, dataset, file_id);
     }
 }
 
@@ -1067,6 +1357,354 @@ mod tests {
             datasets_by_filename,
             skipped_files: Vec::new(),
         }
+    }
+
+    fn study_element(tag: Tag, value: &str) -> TagElement {
+        let vr = match tag {
+            tags::PATIENT_NAME => VR::PN,
+            tags::STUDY_INSTANCE_UID | tags::SERIES_INSTANCE_UID => VR::UI,
+            tags::STUDY_DATE => VR::DA,
+            tags::STUDY_TIME => VR::TM,
+            tags::SERIES_NUMBER | tags::INSTANCE_NUMBER => VR::IS,
+            tags::MODALITY => VR::CS,
+            _ => VR::LO,
+        };
+        DataElement::new(tag, vr, PrimitiveValue::from(value))
+    }
+
+    fn study_dataset(values: &[(Tag, &str)]) -> FileDicomObject<InMemDicomObject> {
+        in_mem_dataset(values.iter().map(|&(tag, value)| study_element(tag, value)).collect())
+    }
+
+    fn dir_data_from(datasets: Vec<(&str, FileDicomObject<InMemDicomObject>)>) -> DicomData {
+        DicomData {
+            root_is_dir: true,
+            ..dicom_data_from("dir", datasets)
+        }
+    }
+
+    /// Hierarchy node texts indented by depth, down to the file nodes.
+    fn outline(dicom_data: &DicomData, tree: &tree_widget::TreeWidget) -> Vec<String> {
+        fn walk(dicom_data: &DicomData, tree: &tree_widget::TreeWidget, id: tree_widget::Id, depth: usize, out: &mut Vec<String>) {
+            for &child in &tree.nodes[id].children {
+                let text = &tree.nodes[child].text;
+                out.push(format!("{}{text}", "  ".repeat(depth)));
+                if !dicom_data.datasets_by_filename.contains_key(text) {
+                    walk(dicom_data, tree, child, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dicom_data, tree, tree.root_id, 0, &mut out);
+        out
+    }
+
+    fn subtree_texts(tree: &tree_widget::TreeWidget, id: tree_widget::Id) -> Vec<String> {
+        let mut texts = vec![tree.nodes[id].text.clone()];
+        for &child in &tree.nodes[id].children {
+            texts.extend(subtree_texts(tree, child).into_iter().map(|text| format!("  {text}")));
+        }
+        texts
+    }
+
+    fn sample_study_data() -> DicomData {
+        use tags::*;
+        let doe = [(PATIENT_ID, "1"), (PATIENT_NAME, "Doe^John")];
+        let thorax = [
+            (STUDY_INSTANCE_UID, "1.1"),
+            (STUDY_DATE, "20240115"),
+            (STUDY_DESCRIPTION, "CT Thorax"),
+        ];
+        let axial = [
+            (SERIES_INSTANCE_UID, "1.1.1"),
+            (SERIES_NUMBER, "3"),
+            (MODALITY, "CT"),
+            (SERIES_DESCRIPTION, "Axial"),
+        ];
+        let mr = [(SERIES_INSTANCE_UID, "1.1.2"), (SERIES_NUMBER, "1"), (MODALITY, "MR")];
+        let older = [(STUDY_INSTANCE_UID, "1.2"), (STUDY_DATE, "20230101")];
+        let older_series = [(SERIES_INSTANCE_UID, "1.2.1"), (SERIES_NUMBER, "1"), (MODALITY, "CT")];
+        let adams = [(PATIENT_ID, "2"), (PATIENT_NAME, "Adams^Ann")];
+        let head = [(STUDY_INSTANCE_UID, "2.1"), (STUDY_DESCRIPTION, "Head")];
+        let brain = [
+            (SERIES_INSTANCE_UID, "2.1.1"),
+            (SERIES_NUMBER, "5"),
+            (MODALITY, "CT"),
+            (SERIES_DESCRIPTION, "Brain"),
+        ];
+        let file = |parts: &[&[(Tag, &str)]]| study_dataset(&parts.concat());
+        dir_data_from(vec![
+            ("a.dcm", file(&[&doe, &thorax, &axial, &[(INSTANCE_NUMBER, "2")]])),
+            ("b.dcm", file(&[&doe, &thorax, &axial, &[(INSTANCE_NUMBER, "1")]])),
+            ("c.dcm", file(&[&doe, &thorax, &mr])),
+            ("d.dcm", file(&[&doe, &older, &older_series])),
+            ("e.dcm", file(&[&adams, &head, &brain])),
+        ])
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_with_all_levels() {
+        let dicom_data = sample_study_data();
+        let tree = dicom_data.tree_sorted_by_study(false);
+        assert_eq!(
+            outline(&dicom_data, &tree),
+            [
+                "Patient Adams^Ann (ID 2) (1 study)",
+                "  Study Head (1 series)",
+                "    Series 5 CT Brain (1 file)",
+                "      e.dcm",
+                "Patient Doe^John (ID 1) (2 studies)",
+                "  Study 2023-01-01 (1 series)",
+                "    Series 1 CT (1 file)",
+                "      d.dcm",
+                "  Study 2024-01-15 CT Thorax (2 series)",
+                "    Series 1 MR (1 file)",
+                "      c.dcm",
+                "    Series 3 CT Axial (2 files)",
+                "      b.dcm",
+                "      a.dcm",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_compact_merges_single_entries_per_patient_and_study() {
+        let dicom_data = sample_study_data();
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&dicom_data, &tree),
+            [
+                "Study Head · Series 5 CT Brain · Adams^Ann (ID 2) (1 file)",
+                "  e.dcm",
+                "Patient Doe^John (ID 1) (2 studies)",
+                "  Study 2023-01-01 · Series 1 CT (1 file)",
+                "    d.dcm",
+                "  Study 2024-01-15 CT Thorax (2 series)",
+                "    Series 1 MR (1 file)",
+                "      c.dcm",
+                "    Series 3 CT Axial (2 files)",
+                "      b.dcm",
+                "      a.dcm",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_compact_patient_with_one_study_of_several_series() {
+        use tags::*;
+        let common = [
+            (PATIENT_NAME, "Doe^John"),
+            (STUDY_INSTANCE_UID, "1.1"),
+            (STUDY_DESCRIPTION, "CT Thorax"),
+        ];
+        let dicom_data = dir_data_from(vec![
+            (
+                "a.dcm",
+                study_dataset(&[&common[..], &[(SERIES_INSTANCE_UID, "1.1.1"), (SERIES_NUMBER, "1")]].concat()),
+            ),
+            (
+                "b.dcm",
+                study_dataset(&[&common[..], &[(SERIES_INSTANCE_UID, "1.1.2"), (SERIES_NUMBER, "2")]].concat()),
+            ),
+        ]);
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&dicom_data, &tree),
+            [
+                "Study CT Thorax · Doe^John (2 series)",
+                "  Series 1 (1 file)",
+                "    a.dcm",
+                "  Series 2 (1 file)",
+                "    b.dcm",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_single_series_is_top_level() {
+        use tags::*;
+        let common = [
+            (PATIENT_NAME, "Doe^John"),
+            (STUDY_INSTANCE_UID, "1.1"),
+            (SERIES_INSTANCE_UID, "1.1.1"),
+            (MODALITY, "CT"),
+        ];
+        let dicom_data = dir_data_from(vec![("a.dcm", study_dataset(&common)), ("b.dcm", study_dataset(&common))]);
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&dicom_data, &tree),
+            ["Study 1.1 · Series CT · Doe^John (2 files)", "  a.dcm", "  b.dcm"]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_opens_hierarchy_nodes_only() {
+        let dicom_data = sample_study_data();
+        let tree = dicom_data.tree_sorted_by_study(false);
+        for (id, node) in &tree.nodes {
+            let is_file_or_below = tree
+                .ancestors_and_self(id)
+                .iter()
+                .any(|&ancestor| dicom_data.datasets_by_filename.contains_key(&tree.nodes[ancestor].text));
+            assert_eq!(tree.is_open(&id), !is_file_or_below, "{}", node.text);
+        }
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_sorts_files_by_instance_number() {
+        use tags::*;
+        let file = |instance: Option<&str>| {
+            let mut values = vec![(STUDY_INSTANCE_UID, "1"), (SERIES_INSTANCE_UID, "1.1")];
+            values.extend(instance.map(|instance| (INSTANCE_NUMBER, instance)));
+            study_dataset(&values)
+        };
+        let dicom_data = dir_data_from(vec![
+            ("a.dcm", file(None)),
+            ("b.dcm", file(Some("10"))),
+            ("c.dcm", file(Some("9"))),
+            ("d.dcm", file(Some("x"))),
+            ("e.dcm", file(Some("9"))),
+            ("f.dcm", file(Some("-1"))),
+        ]);
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&dicom_data, &tree)[1..],
+            ["  f.dcm", "  c.dcm", "  e.dcm", "  b.dcm", "  a.dcm", "  d.dcm"]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_puts_unknown_buckets_last() {
+        use tags::*;
+        let dicom_data = dir_data_from(vec![
+            ("a.dcm", study_dataset(&[(PATIENT_ID, " \0")])),
+            ("b.dcm", study_dataset(&[(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "1.1")])),
+            (
+                "c.dcm",
+                study_dataset(&[(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "1.2"), (SERIES_INSTANCE_UID, "1.2.1")]),
+            ),
+            ("d.dcm", study_dataset(&[(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "")])),
+            ("e.dcm", study_dataset(&[(PATIENT_ID, "1"), (STUDY_INSTANCE_UID, "1.2")])),
+            ("f.dcm", study_dataset(&[(PATIENT_NAME, "Zed")])),
+        ]);
+        let tree = dicom_data.tree_sorted_by_study(false);
+        assert_eq!(
+            outline(&dicom_data, &tree),
+            [
+                "Patient Zed (1 study)",
+                "  Unknown study (1 series)",
+                "    Unknown series (1 file)",
+                "      f.dcm",
+                "Patient ID 1 (3 studies)",
+                "  Study 1.1 (1 series)",
+                "    Unknown series (1 file)",
+                "      b.dcm",
+                "  Study 1.2 (2 series)",
+                "    Series 1.2.1 (1 file)",
+                "      c.dcm",
+                "    Unknown series (1 file)",
+                "      e.dcm",
+                "  Unknown study (1 series)",
+                "    Unknown series (1 file)",
+                "      d.dcm",
+                "Unknown patient (1 study)",
+                "  Unknown study (1 series)",
+                "    Unknown series (1 file)",
+                "      a.dcm",
+            ]
+        );
+        let tree = dicom_data.tree_sorted_by_study(true);
+        assert_eq!(
+            outline(&dicom_data, &tree).last().map(String::as_str),
+            Some("  a.dcm"),
+            "{:?}",
+            outline(&dicom_data, &tree)
+        );
+        assert!(outline(&dicom_data, &tree).contains(&"Unknown study · Unknown series · Unknown patient (1 file)".to_string()));
+    }
+
+    #[test]
+    fn test_study_labels_format_date_and_omit_missing_parts() {
+        use tags::*;
+        let dicom_data = dir_data_from(vec![
+            (
+                "a.dcm",
+                study_dataset(&[
+                    (PATIENT_ID, "1"),
+                    (STUDY_INSTANCE_UID, "1"),
+                    (STUDY_DATE, "2024-1-5"),
+                    (SERIES_INSTANCE_UID, "1.1"),
+                ]),
+            ),
+            (
+                "b.dcm",
+                study_dataset(&[
+                    (PATIENT_ID, "2"),
+                    (STUDY_INSTANCE_UID, "2"),
+                    (STUDY_DATE, "20240105 "),
+                    (SERIES_INSTANCE_UID, "2.1"),
+                    (SERIES_DESCRIPTION, "Line1\nLine2"),
+                ]),
+            ),
+        ]);
+        let tree = dicom_data.tree_sorted_by_study(true);
+        let top_level = root_child_texts(&tree);
+        assert_eq!(
+            top_level,
+            [
+                "Study 2024-1-5 · Series 1.1 · ID 1 (1 file)",
+                "Study 2024-01-05 · Series Line1↵Line2 · ID 2 (1 file)"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_file_subtrees_equal_filename_order() {
+        let dicom_data = sample_study_data();
+        let by_filename = dicom_data.tree_sorted_by_filename();
+        let file_subtrees = |tree: &tree_widget::TreeWidget| {
+            let mut subtrees: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| dicom_data.datasets_by_filename.contains_key(&node.text))
+                .map(|(id, _)| subtree_texts(tree, id))
+                .collect();
+            subtrees.sort();
+            subtrees
+        };
+        assert_eq!(file_subtrees(&by_filename).len(), 5);
+        for compact in [false, true] {
+            assert_eq!(file_subtrees(&dicom_data.tree_sorted_by_study(compact)), file_subtrees(&by_filename));
+        }
+    }
+
+    #[test]
+    fn test_tree_sorted_by_study_single_file_falls_back_and_empty_does_not_panic() {
+        let dicom_data = dicom_data_from(
+            "does-not-exist.dcm",
+            vec![("does-not-exist.dcm", in_mem_dataset(vec![text_element("Doe^John")]))],
+        );
+        assert!(is_filename_tree(&dicom_data.tree_sorted_by_study(true)));
+
+        for dicom_data in [dicom_data_from("does-not-exist.dcm", vec![]), dir_data_from(vec![])] {
+            for compact in [false, true] {
+                let tree = dicom_data.tree_sorted_by_study(compact);
+                assert!(tree.nodes[tree.root_id].children.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn test_trimmed_string() {
+        let dataset = study_dataset(&[
+            (tags::PATIENT_ID, "  ABC \0"),
+            (tags::PATIENT_NAME, " \0"),
+            (tags::STUDY_DESCRIPTION, ""),
+        ]);
+        assert_eq!(trimmed_string(&dataset, tags::PATIENT_ID), Some("ABC".to_string()));
+        assert_eq!(trimmed_string(&dataset, tags::PATIENT_NAME), None);
+        assert_eq!(trimmed_string(&dataset, tags::STUDY_DESCRIPTION), None);
+        assert_eq!(trimmed_string(&dataset, tags::SERIES_DESCRIPTION), None);
     }
 
     fn root_child_texts(tree: &tree_widget::TreeWidget) -> Vec<String> {
