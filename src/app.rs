@@ -20,7 +20,7 @@ use crate::app_cmd::{AppCmd, TagEditCmd};
 use crate::dicom::{DicomData, TagSource};
 use crate::help::HelpOverlay;
 
-use crate::kitty_image::{self, KittyImage};
+use crate::kitty_image::{DecodedImage, KittyImage, Window};
 use crate::tag_edit::{self, TagEdit};
 use crate::theme;
 use crate::tree_widget;
@@ -99,6 +99,8 @@ pub struct App<'a> {
     /// File whose image was last loaded (uploaded or failed with `image_status`); `None` forces a reload.
     shown_image_file: Option<String>,
     image: KittyImage,
+    /// Decoded frame of `shown_image_file`, kept so a window change only re-windows and re-uploads.
+    decoded_image: Option<DecodedImage>,
     image_status: Option<String>,
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
@@ -421,6 +423,7 @@ impl<'a> App<'a> {
 
     fn invalidate_image(&mut self) {
         self.shown_image_file = None;
+        self.decoded_image = None;
         self.image_status = None;
     }
 
@@ -434,24 +437,43 @@ impl<'a> App<'a> {
             ImageAction::Keep => {}
             ImageAction::Clear => {
                 let _ = self.image.delete(out);
-                self.shown_image_file = None;
-                self.image_status = None;
+                self.invalidate_image();
             }
             ImageAction::Load(filename) => {
-                match self.dicom_data.dicom_obj_and_path_for_filename(&filename).0 {
-                    Some(dataset) => match kitty_image::rgb_image_from_dataset(dataset) {
-                        Ok(rgb_image) => {
-                            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
-                            let _ = image.upload(out);
-                            self.image = image;
-                            self.image_status = None;
-                        }
-                        Err(message) => self.image_status = Some(message),
-                    },
-                    None => self.image_status = Some("File not loaded".to_string()),
+                let decoded = match self.dicom_data.dicom_obj_and_path_for_filename(&filename).0 {
+                    Some(dataset) => DecodedImage::from_dataset(dataset),
+                    None => Err("File not loaded".to_string()),
+                };
+                match decoded {
+                    Ok(decoded) => {
+                        self.decoded_image = Some(decoded);
+                        self.image_status = None;
+                        self.upload_decoded_image(out);
+                    }
+                    Err(message) => {
+                        self.decoded_image = None;
+                        self.image_status = Some(message);
+                    }
                 }
                 self.shown_image_file = Some(filename);
             }
+        }
+    }
+
+    #[allow(dead_code)] // called by the image mode W/L keys (TODO step 1b)
+    fn set_window(&mut self, window: Window, out: &mut impl io::Write) {
+        if let Some(decoded) = &mut self.decoded_image {
+            decoded.window = window;
+            self.upload_decoded_image(out);
+        }
+    }
+
+    fn upload_decoded_image(&mut self, out: &mut impl io::Write) {
+        if let Some(decoded) = &self.decoded_image {
+            let rgb_image = decoded.to_rgb();
+            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
+            let _ = image.upload(out);
+            self.image = image;
         }
     }
 
@@ -1219,6 +1241,51 @@ mod tests {
         assert_eq!(app.handler_text, "Images toggled to: false");
         assert!(!out.is_empty());
         assert_eq!(app.shown_image_file, None);
+    }
+
+    #[test]
+    fn decoded_image_is_cached_for_the_shown_file() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        assert!(!select_and_update(&mut app, node_id).is_empty());
+
+        let decoded = app.decoded_image.as_ref().expect("test.dcm should decode");
+        let dataset = app.dicom_data.dicom_obj_and_path_for_filename("test.dcm").0.unwrap();
+        assert_eq!(decoded, &DecodedImage::from_dataset(dataset).unwrap());
+
+        app.invalidate_image();
+        assert_eq!(app.decoded_image, None);
+    }
+
+    #[test]
+    fn set_window_rewindows_and_uploads_cached_frame() {
+        let mut app = image_app();
+        let node_id = tag_nodes_of(&app, "test.dcm")[0];
+        let initial_upload = select_and_update(&mut app, node_id);
+        let frame = app.decoded_image.as_ref().unwrap().frame.clone();
+
+        let window = Window {
+            center: 100.0,
+            width: 50.0,
+        };
+        let mut out = Vec::new();
+        app.set_window(window, &mut out);
+
+        let decoded = app.decoded_image.as_ref().unwrap();
+        assert_eq!(decoded.window, window);
+        assert_eq!(decoded.frame, frame);
+        assert!(!out.is_empty());
+        assert_ne!(out, initial_upload);
+        assert_eq!(app.shown_image_file.as_deref(), Some("test.dcm"));
+    }
+
+    #[test]
+    fn set_window_without_image_does_nothing() {
+        let mut app = image_app();
+        let mut out = Vec::new();
+        app.set_window(Window { center: 0.0, width: 1.0 }, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(app.decoded_image, None);
     }
 
     #[test]
