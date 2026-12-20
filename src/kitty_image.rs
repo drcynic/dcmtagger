@@ -243,6 +243,18 @@ impl LutTable {
         self.entries[lut_index(value, self.first_mapped, self.entries.len())]
     }
 
+    /// Some writers declare more VOI LUT output bits than they use (typically 16 declared, 12 used), which would
+    /// show the image far too dark. Like common viewers, a VOI LUT whose top bit is never set is scaled by the
+    /// smallest bit depth (at least 8) that holds its maximum entry. Not applied to Modality LUTs, whose output is
+    /// a modality value, nor to palettes.
+    fn with_effective_voi_bits(mut self) -> Self {
+        let max_entry = u32::from(self.entries.iter().copied().max().unwrap_or(0));
+        if self.bits > 8 && max_entry < 1 << (self.bits - 1) {
+            self.bits = (u32::BITS - max_entry.leading_zeros()).max(8);
+        }
+        self
+    }
+
     /// Scales the output range 0..2^bits-1 to 8-bit gray.
     fn lookup_gray(&self, value: f64) -> u8 {
         let max = (1u32 << self.bits) - 1;
@@ -597,6 +609,7 @@ fn voi_lut_from(voi: &InMemDicomObject, signed: bool, notes: &mut Vec<String>) -
     let items = voi.element(tags::VOILUT_SEQUENCE).ok()?.items()?;
     match lut_from_item(items.first()?, signed) {
         Ok(lut) => {
+            let lut = lut.with_effective_voi_bits();
             if items.len() > 1 {
                 notes.push(format!("{} VOI LUTs, using the first", items.len()));
             }
@@ -1902,6 +1915,34 @@ mod tests {
         put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME1");
         let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
         assert_eq!(image.to_rgb().rgb, [255, 255, 127, 0].into_iter().flat_map(gray).collect::<Vec<_>>());
+    }
+
+    fn voi_lut_gray(descriptor: [u16; 3], entries: &[u16]) -> Vec<u8> {
+        let pixels: Vec<u16> = (0..entries.len() as u16).collect();
+        let mut obj = dataset(Some(1), Some(pixels.len() as u16), 16, u16_pixels(&pixels));
+        put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item(descriptor, words(entries))]);
+        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        assert!(image.uses_voi_lut());
+        image.to_rgb().rgb.into_iter().step_by(3).collect()
+    }
+
+    #[test]
+    fn voi_lut_with_unused_high_bits_uses_effective_bit_depth() {
+        assert_eq!(voi_lut_gray([3, 0, 16], &[0, 2048, 4095]), vec![0, 128, 255]);
+        assert_eq!(voi_lut_gray([3, 0, 16], &[0, 100, 200]), vec![0, 100, 200]);
+        assert_eq!(voi_lut_gray([2, 0, 16], &[0, 0]), vec![0, 0]);
+    }
+
+    #[test]
+    fn voi_lut_using_all_bits_is_unchanged() {
+        assert_eq!(voi_lut_gray([3, 0, 16], &[0, 32768, 65535]), vec![0, 128, 255]);
+        assert_eq!(voi_lut_gray([3, 0, 8], &[0, 64, 127]), vec![0, 64, 127]);
+    }
+
+    #[test]
+    fn modality_lut_keeps_declared_bit_depth() {
+        let lut = lut_item([2, 0, 16], words(&[0, 4095]));
+        assert_eq!(lut_from_item(&lut, false).unwrap().bits, 16);
     }
 
     #[test]
