@@ -2,6 +2,18 @@
 
 Goal: show images stored with encapsulated (compressed) pixel data in the image panel. Today the panel stops with "Image not supported: compressed transfer syntax". The decompressor should only turn each frame's fragments into native samples. The existing pipeline in `kitty_image.rs` (BitsStored/HighBit, signed pixels, modality, VOI, palette, color models, enhanced multi-frame lookups) then handles those samples unchanged. Files are never re-encoded: saving still writes the original fragments byte for byte and only the header changes. Phase 1 adds only pure-Rust code (no C toolchain). JPEG 2000, HTJ2K, JPEG-LS and JPEG XL come later, behind Cargo features.
 
+## Approved amendment (user decision, 2026-12-20)
+
+Only codecs that can be done in Rust: no C/C++ dependencies (`openjpeg-sys`, `charls`, `jpegxl` are out). The goal is the
+transfer syntaxes that matter in practice, not every theoretically possible variant.
+
+- Phase 2: JPEG 2000 (and HTJ2K if supported) with a pure-Rust decoder. Candidates: `hayro-jpeg2000` (memory-safe, MIT/Apache-2.0)
+  and `openjp2` (machine-translated OpenJPEG port, unsafe-heavy, BSD-2-Clause). Evaluate correctness on DICOM samples
+  (lossless 16-bit, signed, multi-component with YBR_ICT/YBR_RCT), speed and HTJ2K support; no Cargo feature needed.
+- Phase 3 (optional): JPEG-LS only if a pure-Rust decoder proves mature (`pure_jpegls`, `j2k-jpegls`). JPEG XL is dropped (rare
+  in DICOM). 12-bit JPEG Extended stays "not supported" unless a pure-Rust decoder handles it.
+- This replaces open questions 3 and the phase 2/3 lines under "Design" where they name C codecs.
+
 ## Current state
 
 - `kitty_image::decode_stored_frame` (src/kitty_image.rs ~829) accepts only `Value::Primitive`. `Value::PixelSequence` returns `Err("Image not supported: compressed transfer syntax")`, and the test `compressed_pixel_data` checks for that error. The same function does native-only work: it computes frame offsets by `frame_index * frame_len`, expands YBR_FULL_422 pixel pairs (`Y1 Y2 Cb Cr`), and de-planarizes `PlanarConfiguration == 1`.

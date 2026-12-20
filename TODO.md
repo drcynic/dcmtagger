@@ -11,8 +11,8 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check with real PALETTE COLOR, RGB, YBR_FULL(_422), LINEAR_EXACT and SIGMOID files (no such test data in the repo)
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
-- [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
-- [ ] Compressed decode phase 3 (optional): JPEG-LS (CharLS) and JPEG XL (`jxl-oxide`); 12-bit JPEG Extended needs another decoder
+- [ ] Compressed decode phase 2: JPEG 2000 (lossless/lossy, HTJ2K if the decoder has it) with a pure-Rust decoder, no C/C++ dependency; evaluate `hayro-jpeg2000` vs. `openjp2` (Rust port, unsafe-heavy); YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
+- [ ] Compressed decode phase 3 (optional): JPEG-LS only if a mature pure-Rust decoder exists (candidates `pure_jpegls`, `j2k-jpegls`); no JPEG XL, no C/C++ codecs, 12-bit JPEG Extended only with a pure-Rust decoder
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
