@@ -21,7 +21,7 @@ pub const PATIENT_MODULE_TAGS: [Tag; 28] = [
     tags::QUALITY_CONTROL_SUBJECT,
     tags::REFERENCED_PATIENT_SEQUENCE,
     tags::REFERENCED_PATIENT_PHOTO_SEQUENCE,
-    tags::ETHNIC_GROUP,
+    Tag(0x0010, 0x2160), // EthnicGroup, retired (deprecated constant)
     tags::ETHNIC_GROUP_CODE_SEQUENCE,
     tags::PATIENT_COMMENTS,
     tags::PATIENT_SPECIES_DESCRIPTION,
@@ -587,7 +587,7 @@ pub mod tests {
         let changes = plan(&data, &["m"], MoveKind::IntoStudy, "t").unwrap();
         apply(&mut data, &changes);
         let saved = data.save_file("m");
-        let reloaded = dicom_object::open_file(dir.join("m"));
+        let reloaded = crate::file_open::open_file(dir.join("m"));
         let raw = std::fs::read(dir.join("m")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 

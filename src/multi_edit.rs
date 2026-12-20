@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Widget},
 };
-use tui_textarea::{Input, TextArea};
+use ratatui_textarea::{Input, TextArea};
 
 use crate::app_cmd::{BatchEditCmd, ElementChange};
 use crate::dicom::{self, DicomData, TagElement};
@@ -486,7 +486,7 @@ pub struct MultiEdit {
 
 fn text_area(text: &str) -> TextArea<'static> {
     let mut text_area = TextArea::new(vec![text.to_string()]);
-    text_area.move_cursor(tui_textarea::CursorMove::End);
+    text_area.move_cursor(ratatui_textarea::CursorMove::End);
     text_area.set_cursor_line_style(Style::default());
     text_area
 }

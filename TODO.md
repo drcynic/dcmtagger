@@ -18,11 +18,11 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
-- [ ] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating
-- [ ] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …) (in progress: dcmtagger-crate-upgrade)
 
 ## Done
 
+- [x] rustls is pinned to 0.23.46 in Cargo.lock: 0.23.49 deprecates `rustls::crypto::ring::default_provider` (no post-quantum support), which fails clippy `-D warnings`; pick a non-deprecated provider setup before updating (resolved by the crate upgrade: aws-lc-rs provider)
+- [x] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …)
 - [x] Multi-edit popup: vim keys and Ctrl+n/Ctrl+p, PN component fields
       vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
       scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`

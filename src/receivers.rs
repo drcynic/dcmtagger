@@ -179,7 +179,7 @@ impl Receiver {
         }
     }
 
-    /// Client config trusting only the `ca` file, with the client certificate for mTLS; built with the `ring`
+    /// Client config trusting only the `ca` file, with the client certificate for mTLS; built with the `aws-lc-rs`
     /// provider so that no process-wide default provider is needed.
     pub fn tls_client_config(&self) -> Result<Arc<rustls::ClientConfig>> {
         let ca_path = self.required_path("ca", &self.ca)?;
@@ -188,7 +188,7 @@ impl Receiver {
         for cert in ca_certs {
             roots.add(cert).with_context(|| format!("CA file {}", ca_path.display()))?;
         }
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots);
         let config = match self.tls {

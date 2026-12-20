@@ -10,7 +10,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Widget},
 };
-use tui_textarea::{Input, TextArea};
+use ratatui_textarea::{DataCursor, Input, TextArea};
 
 use crate::dicom::{self, TagElement};
 use crate::person_name::{self, PersonNameFields};
@@ -120,8 +120,8 @@ impl TagEdit {
         };
 
         let mut text_area = TextArea::new(lines.clone());
-        text_area.move_cursor(tui_textarea::CursorMove::Bottom);
-        text_area.move_cursor(tui_textarea::CursorMove::End);
+        text_area.move_cursor(ratatui_textarea::CursorMove::Bottom);
+        text_area.move_cursor(ratatui_textarea::CursorMove::End);
         text_area.set_cursor_line_style(Style::default());
         text_area.set_style(Style::default().fg(theme::FG).bg(theme::SURFACE));
 
@@ -1090,7 +1090,7 @@ fn component_at(line: &str, cursor_col: usize) -> (String, usize) {
 
 /// Is `c` admissible at the cursor position of `text_area` in `edit_mode`?
 fn accepts_char(edit_mode: &EditMode, rule: Option<&StringRule>, text_area: &TextArea, c: char) -> bool {
-    let (row, col) = text_area.cursor();
+    let DataCursor(row, col) = text_area.cursor();
     let (component, col_in_component) = component_at(&text_area.lines()[row], col);
     let is_numeric = matches!(
         edit_mode,
@@ -1547,10 +1547,10 @@ mod tests {
     }
 
     fn select_last_chars(edit: &mut TagEdit, count: usize) {
-        edit.text_area.move_cursor(tui_textarea::CursorMove::End);
+        edit.text_area.move_cursor(ratatui_textarea::CursorMove::End);
         edit.text_area.start_selection();
         for _ in 0..count {
-            edit.text_area.move_cursor(tui_textarea::CursorMove::Back);
+            edit.text_area.move_cursor(ratatui_textarea::CursorMove::Back);
         }
     }
 
@@ -1737,20 +1737,20 @@ mod tests {
     }
 
     fn write_and_read_back(test_name: &str, elements: Vec<TagElement>) -> dicom_object::DefaultDicomObject {
-        let mut obj = dicom_object::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
+        let mut obj = crate::file_open::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
         for elem in elements {
             obj.put_element(elem);
         }
         let path = std::env::temp_dir().join(format!("dcmtagger_{test_name}_{}.dcm", std::process::id()));
         obj.write_to_file(&path).unwrap();
-        let read_back = dicom_object::open_file(&path).unwrap();
+        let read_back = crate::file_open::open_file(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         read_back
     }
 
     #[test]
     fn test_edited_us_write_read_round_trip() {
-        let obj = dicom_object::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
+        let obj = crate::file_open::open_file("testdata/test.dcm").expect("testdata/test.dcm must be a real DICOM file (git lfs pull)");
         let mut edit = TagEdit::new(obj.element(tags::ROWS).unwrap());
         clear(&mut edit);
         type_text(&mut edit, "1481");

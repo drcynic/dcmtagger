@@ -9,7 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Widget},
 };
-use tui_textarea::{Input, TextArea};
+use ratatui_textarea::{Input, TextArea};
 
 use crate::deid::{DateMode, DeidOptions};
 use crate::dicom::{self, DicomData};
@@ -128,7 +128,7 @@ pub struct AnonymizeDialog {
 
 fn text_area(text: &str) -> TextArea<'static> {
     let mut text_area = TextArea::new(vec![text.to_string()]);
-    text_area.move_cursor(tui_textarea::CursorMove::End);
+    text_area.move_cursor(ratatui_textarea::CursorMove::End);
     text_area
 }
 

@@ -51,11 +51,13 @@ cargo test
 
 ## Dependencies (Cargo.toml)
 
-`ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
-`jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` with `sync-tls` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
-boundary), `rustls 0.23` (TLS/mTLS, `ring` provider passed explicitly via `builder_with_provider`), `serde` + `toml` (receiver config and state file),
-`toml_edit` (in-place receiver edits that keep comments), `uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`), `flate2` (zlib for image uploads,
-miniz_oxide backend); dev: `jpeg-encoder 0.6` (JPEG test data), `rcgen 0.14` (TLS test certificates generated at test time).
+`ratatui 0.30`, `crossterm 0.29`, `ratatui-textarea 0.9` (maintained successor of `tui-textarea`, which stopped at ratatui 0.29), `dicom-* 0.10` (core, object,
+encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
+`jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` with `sync-tls` (sync association API for C-STORE/C-ECHO, same dicom stack as above),
+`rustls 0.23` (TLS/mTLS, `aws-lc-rs` provider passed explicitly via `builder_with_provider`; the `ring` provider is deprecated since 0.23.48 for
+lacking post-quantum key exchange), `serde` + `toml` (receiver config and state file), `toml_edit` (in-place receiver edits that keep comments),
+`uuid` (v4, UIDs `2.25.<uuid>` in `uid.rs`), `flate2` (zlib for image uploads, miniz_oxide backend); dev: `jpeg-encoder 0.7` (JPEG test data),
+`rcgen 0.14` with `aws_lc_rs` (TLS test certificates generated at test time).
 
 ## Architecture
 
@@ -69,6 +71,7 @@ src/
 ├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
 ├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
 ├── deid_table.rs    Generated from the PS3.15 DocBook XML by tools/gen_deid_table.py (Table E.1-1 rules, E.3.10-1 safe private); do not edit
+├── file_open.rs     Opening DICOM files (header only or whole); tolerates file meta UIDs with invalid characters, which dicom-object 0.10 rejects
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
@@ -81,7 +84,7 @@ src/
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
 ├── receivers.rs     Receiver config (TOML, validation, in-place save via toml_edit), TLS client config, config/state paths, state.toml
-├── receiver_form.rs Add/edit receiver form (tui-textarea fields, TLS mode, validation) inside the send popup
+├── receiver_form.rs Add/edit receiver form (ratatui-textarea fields, TLS mode, validation) inside the send popup
 ├── dimse.rs         C-STORE/C-ECHO over dicom-ul, plain or TLS (no UI); in-process test SCP and rcgen test certs under #[cfg(test)]
 ├── send_popup.rs    Send popup (receiver, scope, progress/results), SendJob/EchoJob background threads, SendState
 ├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache and Kitty graphics protocol output

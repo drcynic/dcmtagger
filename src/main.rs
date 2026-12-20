@@ -6,6 +6,7 @@ mod deid;
 mod deid_table;
 mod dicom;
 mod dimse;
+mod file_open;
 mod help;
 mod kitty_image;
 mod move_files;

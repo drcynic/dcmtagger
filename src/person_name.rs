@@ -5,7 +5,7 @@ use ratatui::{
     style::Style,
     widgets::Widget,
 };
-use tui_textarea::{CursorMove, Input, TextArea};
+use ratatui_textarea::{CursorMove, Input, TextArea};
 
 use crate::theme;
 

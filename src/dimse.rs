@@ -277,7 +277,7 @@ impl<P: Fn(&mut Dataset) -> Result<()>> Job<'_, P> {
     }
 }
 
-/// Works around `PDataWriter::write` (dicom-ul 0.10) returning `Ok(0)` after sending a PDU when its buffer was exactly
+/// Works around `PDataWriter::write` (dicom-ul 0.10.1, upstream issue #858) returning `Ok(0)` after sending a PDU when its buffer was exactly
 /// full, which `write_all` treats as an error; the retry writes into the emptied buffer.
 struct RetryZeroWrites<W>(W);
 
@@ -810,7 +810,7 @@ pub(crate) mod test_certs {
     /// Server side of the test SCP; `client_auth` requires a client certificate signed by the test CA (mTLS).
     pub fn server_config(client_auth: bool) -> Arc<rustls::ServerConfig> {
         let dir = dir();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap();
@@ -936,7 +936,7 @@ mod tests {
             for elem in data.dataset(key).unwrap().iter() {
                 assert_eq!(received.element(elem.tag()).unwrap().value(), elem.value(), "{key} {}", elem.tag());
             }
-            let on_disk = dicom_object::open_file(Path::new("testdata").join(key)).unwrap();
+            let on_disk = crate::file_open::open_file(Path::new("testdata").join(key)).unwrap();
             assert_eq!(pixel_data_len(&received), pixel_data_len(&on_disk));
         }
         assert_eq!(scp.wait_for_releases(1), 1);
@@ -984,7 +984,7 @@ mod tests {
                 data.dataset("test.dcm").unwrap().element(tag).unwrap().to_str().unwrap()
             );
         }
-        let on_disk = dicom_object::open_file("testdata/test.dcm").unwrap();
+        let on_disk = crate::file_open::open_file("testdata/test.dcm").unwrap();
         assert_eq!(pixel_data_len(&received), pixel_data_len(&on_disk));
     }
 

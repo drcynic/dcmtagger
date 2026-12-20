@@ -18,7 +18,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Padding, Paragraph, StatefulWidget, Widget, Wrap},
 };
-use tui_textarea::{Input, TextArea};
+use ratatui_textarea::{Input, TextArea};
 
 use crate::anonymize_dialog::{self, AnonymizeDialog};
 use crate::app_cmd::{AppCmd, BatchEditCmd, ElementChange};
@@ -2001,7 +2001,7 @@ impl<'a> App<'a> {
             start_text.to_string()
         }];
         self.text_area = TextArea::new(start_text);
-        self.text_area.move_cursor(tui_textarea::CursorMove::End);
+        self.text_area.move_cursor(ratatui_textarea::CursorMove::End);
         self.text_area.set_cursor_line_style(Style::default());
     }
 
@@ -2196,7 +2196,7 @@ impl<'a> App<'a> {
     fn cancel_search(&mut self) {
         self.mode = Mode::Browse;
         self.search_opened_nodes.clear();
-        self.text_area.move_cursor(tui_textarea::CursorMove::Head);
+        self.text_area.move_cursor(ratatui_textarea::CursorMove::Head);
         self.text_area.delete_line_by_end();
         self.text_area.set_cursor_style(Style::default());
         self.input_text = None;
@@ -5812,7 +5812,7 @@ mod tests {
         press(&mut app, KeyCode::Char('w'));
         assert_eq!(status_text(&app), "Saved 1 file(s)");
         assert!(app.modified_files.is_empty());
-        let saved = dicom_object::open_file(dir.0.join("a/sub/test2.dcm")).unwrap();
+        let saved = crate::file_open::open_file(dir.0.join("a/sub/test2.dcm")).unwrap();
         assert_eq!(dicom::trimmed_string(&saved, tags::PATIENT_NAME).as_deref(), Some("Saved^Name"));
         assert!(saved.element(tags::PIXEL_DATA).is_ok());
 

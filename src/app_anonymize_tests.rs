@@ -168,7 +168,7 @@ fn a_toggles_the_target_to_all_files() {
 fn saved_files_have_new_uids_no_patient_name_and_identical_pixel_data() {
     let dir = temp_copy_of_testdata("save");
     let mut app = app(&dir);
-    let original = dicom_object::open_file(dir.join("test.dcm")).unwrap();
+    let original = crate::file_open::open_file(dir.join("test.dcm")).unwrap();
     select_root(&mut app);
     press(&mut app, KeyCode::Char('A'));
     press(&mut app, KeyCode::Enter);
@@ -176,7 +176,7 @@ fn saved_files_have_new_uids_no_patient_name_and_identical_pixel_data() {
     press(&mut app, KeyCode::Char('w'));
     assert!(app.modified_files.is_empty(), "{:?}", app.status.visible(true));
 
-    let saved = dicom_object::open_file(dir.join("test.dcm")).unwrap();
+    let saved = crate::file_open::open_file(dir.join("test.dcm")).unwrap();
     let saved_uid = saved
         .element(tags::SOP_INSTANCE_UID)
         .unwrap()

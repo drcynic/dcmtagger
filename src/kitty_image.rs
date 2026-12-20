@@ -3499,7 +3499,7 @@ mod tests {
 
     fn compressed_test_file(name: &str) -> FileDicomObject<InMemDicomObject> {
         let path = std::path::Path::new("testdata-compressed").join(name);
-        dicom_object::open_file(&path).unwrap_or_else(|err| panic!("{} (Git LFS pointer not fetched?): {err}", path.display()))
+        crate::file_open::open_file(&path).unwrap_or_else(|err| panic!("{} (Git LFS pointer not fetched?): {err}", path.display()))
     }
 
     /// Pixel (x, y) of frame f is (y * 64 + x) * scale + offset + f * step, see testdata-compressed/generate.sh.
@@ -3549,7 +3549,7 @@ mod frame_timing {
             return;
         };
         let start = Instant::now();
-        let file = dicom_object::open_file(&path).unwrap();
+        let file = crate::file_open::open_file(&path).unwrap();
         println!("load {}: {:?}", path.display(), start.elapsed());
 
         let frames = number_of_frames(&file);

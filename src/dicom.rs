@@ -15,6 +15,7 @@ use dicom_dictionary_std::tags;
 use dicom_object::{FileDicomObject, InMemDicomObject};
 
 use crate::deid::TailFilter;
+use crate::file_open;
 use crate::tree_widget;
 
 pub type TagElement = dicom_core::DataElement<InMemDicomObject, Vec<u8>>;
@@ -319,7 +320,7 @@ fn read_header_and_stamp(path: &Path) -> Result<(Dataset, FileStamp)> {
 }
 
 fn read_header(path: &Path) -> Result<Dataset> {
-    Ok(dicom_object::OpenFileOptions::new().read_until(tags::PIXEL_DATA).open_file(path)?)
+    file_open::open_header(path)
 }
 
 /// `header` with PixelData and all following elements of `full`, the whole file it was read from; the elements after
@@ -448,7 +449,7 @@ impl DicomData {
     pub fn full_dataset(&self, key: &str) -> Result<FileDicomObject<InMemDicomObject>> {
         let header = self.dataset(key).context("file not loaded")?;
         let path = fs::canonicalize(self.file_path(key))?;
-        let full = dicom_object::open_file(&path)?;
+        let full = file_open::open_file(&path)?;
         Ok(with_pixel_data_of(header, &full, self.tail_filter(key).map(|filter| &**filter)))
     }
 
@@ -3219,7 +3220,7 @@ mod tests {
     }
 
     fn patient_name_on_disk(path: &Path) -> String {
-        trimmed_string(&dicom_object::open_file(path).unwrap(), tags::PATIENT_NAME).unwrap_or_default()
+        trimmed_string(&file_open::open_file(path).unwrap(), tags::PATIENT_NAME).unwrap_or_default()
     }
 
     fn set_patient_name(dicom_data: &mut DicomData, key: &str, name: &str) {
@@ -3247,7 +3248,7 @@ mod tests {
 
         assert!(!header_has_pixel_data);
         let full = full.unwrap();
-        let original = dicom_object::open_file(TEST_DCM).unwrap();
+        let original = file_open::open_file(TEST_DCM).unwrap();
         assert_eq!(
             full.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap(),
             original.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap()
@@ -3268,7 +3269,7 @@ mod tests {
         let dir = temp_test_dir("save-full");
         let path = dir.join("sub/a.dcm");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut original = dicom_object::open_file(TEST_DCM).unwrap();
+        let mut original = file_open::open_file(TEST_DCM).unwrap();
         original.put(dicom_core::DataElement::new(
             tags::DATA_SET_TRAILING_PADDING,
             VR::OB,
@@ -3284,7 +3285,7 @@ mod tests {
         set_patient_name(&mut dicom_data, "sub/a.dcm", "Saved^Name");
 
         let result = dicom_data.save_file("sub/a.dcm");
-        let saved = dicom_object::open_file(&path).unwrap();
+        let saved = file_open::open_file(&path).unwrap();
         let dir_entries: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -3342,14 +3343,14 @@ mod tests {
         let dir = temp_test_dir("save-encapsulated");
         let rle = rle_file(&dir.join("rle.dcm"));
         fs::copy("testdata-compressed/jpeg-lossless-sv1-signed16.dcm", dir.join("jpeg.dcm")).unwrap();
-        let jpeg = dicom_object::open_file(dir.join("jpeg.dcm")).unwrap();
+        let jpeg = file_open::open_file(dir.join("jpeg.dcm")).unwrap();
         let mut dicom_data = DicomData::load(&dir, None).unwrap();
 
         let mut results = Vec::new();
         for (key, original) in [("rle.dcm", &rle), ("jpeg.dcm", &jpeg)] {
             set_patient_name(&mut dicom_data, key, "Saved^Name");
             let result = dicom_data.save_file(key).map_err(|err| err.to_string());
-            let saved = dicom_object::open_file(dir.join(key)).unwrap();
+            let saved = file_open::open_file(dir.join(key)).unwrap();
             let decoded = crate::kitty_image::decode_frame(crate::kitty_image::PixelSource::file(&saved, None), 1);
             results.push((key, result, original.clone(), saved, decoded));
         }
