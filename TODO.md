@@ -16,6 +16,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Manual check cine upload in WezTerm/kitty: image shows with default zlib (else try `--image-transport direct`), `-d` title
       shows achieved fps/KB/ms at 30/60 fps, downscaled size while playing in small panels without jumps (also zoomed/panned),
       sharp full-resolution image after stop, no downscaling/errors inside tmux
+- [ ] Sort order 4: after a move (or any rebuild) keep collapsed/expanded patient/study/series nodes and the screen row of the selection (in progress: dcmtagger-keep-view)
 
 ## Done
 
