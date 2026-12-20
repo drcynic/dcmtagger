@@ -180,7 +180,7 @@ const fn raw_help_text() -> &'static str {
   1                    - Sort tree by filename
   2                    - Sort tree by tags
   3                    - Sort tree by tags, only showing tags with different values
-  i                    - Edit selected tag (filename sort order only, no binary VRs or sequences)
+  i                    - Edit selected tag (filename sort order only, no binary VRs, sequences or their items)
   w                    - Save modified files
   u                    - Undo last edit
   r                    - Redo last edit

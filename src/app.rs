@@ -359,6 +359,10 @@ impl<'a> App<'a> {
             self.handler_text = "editing currently only possible in filename sort order '1'".to_string();
             return;
         }
+        if self.is_inside_sequence(self.tree_widget.selected_id) {
+            self.handler_text = "i -> editing elements inside sequences is not supported yet".to_string();
+            return;
+        }
         if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
             && let Some(source) = &node.source
             && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
@@ -369,6 +373,20 @@ impl<'a> App<'a> {
         } else {
             self.handler_text = "i -> no editable tag selected".to_string();
         }
+    }
+
+    // Only element nodes carry a source, so an ancestor with a source is the enclosing sequence element.
+    // TagSource has no path into the sequence; editing would hit the top-level element with the same tag.
+    fn is_inside_sequence(&self, node_id: tree_widget::Id) -> bool {
+        let mut parent_id = self.tree_widget.nodes.get(node_id).and_then(|node| node.parent_id);
+        while let Some(id) = parent_id {
+            let parent = &self.tree_widget.nodes[id];
+            if parent.source.is_some() {
+                return true;
+            }
+            parent_id = parent.parent_id;
+        }
+        false
     }
 
     fn is_editable_vr(&self, vr: VR) -> bool {
@@ -1270,5 +1288,75 @@ mod tests {
         press(&mut app, KeyCode::Char('N'));
         assert_eq!(app.tree_widget.selected_id, start_id);
         assert_eq!(app.handler_text, "nothing to search for");
+    }
+
+    fn app_with_nested_study_instance_uid() -> App<'static> {
+        use dicom_core::{DataElement, PrimitiveValue, value::DataSetSequence};
+        use dicom_dictionary_std::tags;
+        use dicom_object::InMemDicomObject;
+
+        let item = InMemDicomObject::from_element_iter([DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("9.9.9"))]);
+        let dataset = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.7")),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.3.4")),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.1.1")),
+            DataElement::new(tags::REQUEST_ATTRIBUTES_SEQUENCE, VR::SQ, DataSetSequence::from(vec![item])),
+        ]);
+        let file = dataset
+            .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("dcmtagger-nested-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested.dcm");
+        file.write_to_file(&path).unwrap();
+
+        let dicom_data = DicomData::new(&path, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let tree_widget = dicom_data.tree_sorted_by_filename();
+        App {
+            dicom_data,
+            tree_widget,
+            ..Default::default()
+        }
+    }
+
+    fn study_instance_uid_nodes(app: &App) -> Vec<tree_widget::Id> {
+        let mut ids: Vec<_> = app
+            .tree_widget
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|s| s.tag == dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort_by_key(|&id| app.tree_widget.nodes[id].text.contains("9.9.9"));
+        ids
+    }
+
+    #[test]
+    fn elements_inside_sequences_are_not_editable() {
+        let mut app = app_with_nested_study_instance_uid();
+        let ids = study_instance_uid_nodes(&app);
+        assert_eq!(ids.len(), 2);
+        assert!(app.tree_widget.nodes[ids[1]].text.contains("9.9.9"));
+
+        app.tree_widget.selected_id = ids[1];
+        app.switch_to_edit_mode();
+
+        assert!(matches!(app.mode, Mode::Browse), "nested element must not open the editor");
+        assert_eq!(app.handler_text, "i -> editing elements inside sequences is not supported yet");
+    }
+
+    #[test]
+    fn top_level_element_with_tag_also_nested_in_sequence_is_editable() {
+        let mut app = app_with_nested_study_instance_uid();
+        app.tree_widget.selected_id = study_instance_uid_nodes(&app)[0];
+
+        app.switch_to_edit_mode();
+
+        assert!(matches!(app.mode, Mode::Edit(_)));
     }
 }
