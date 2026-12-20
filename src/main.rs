@@ -4,6 +4,7 @@ mod dicom;
 mod help;
 mod kitty_image;
 mod tag_edit;
+mod theme;
 mod tree_widget;
 
 use app::{App, AppParameter};

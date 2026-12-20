@@ -56,6 +56,10 @@ impl DicomData {
         })
     }
 
+    pub fn num_files(&self) -> usize {
+        self.datasets_by_filename.len()
+    }
+
     pub fn dicom_obj_and_path_for_filename(&self, filename: &str) -> (Option<&FileDicomObject<InMemDicomObject>>, PathBuf) {
         let mut path = self.root_path.clone();
         if path.is_dir() {

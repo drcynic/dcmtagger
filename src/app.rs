@@ -10,10 +10,9 @@ use ratatui::{
     DefaultTerminal, Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize},
-    symbols::{self, border},
-    text::{Line, Text},
-    widgets::{Block, Borders, Padding, Paragraph, StatefulWidget, Widget},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Padding, Paragraph, StatefulWidget, Widget},
 };
 use tui_textarea::{Input, TextArea};
 
@@ -23,6 +22,7 @@ use crate::help::HelpOverlay;
 
 use crate::kitty_image::KittyImage;
 use crate::tag_edit::{self, TagEdit};
+use crate::theme;
 use crate::tree_widget;
 
 #[derive(Clone, Debug, Parser)]
@@ -118,15 +118,73 @@ impl<'a> App<'a> {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let [list_area, _, _] = self.layouted_areas(frame.area());
+        let [list_area, _] = self.layouted_areas(frame.area());
         self.page_size = list_area.height.saturating_sub(2) as usize;
 
         frame.render_widget(self, frame.area());
     }
 
-    fn layouted_areas(&self, area: Rect) -> [Rect; 3] {
-        let debug_size = if self.show_debug_info { 2 } else { 0 };
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(debug_size), Constraint::Length(2)]).areas(area)
+    fn layouted_areas(&self, area: Rect) -> [Rect; 2] {
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area)
+    }
+
+    fn sort_label(&self) -> &'static str {
+        match self.sort_order {
+            SortOrder::Filename => "by file",
+            SortOrder::Tag => "by tag",
+            SortOrder::TagWithDiffs => "by tag · diffs only",
+        }
+    }
+
+    fn app_title(&self) -> Line<'static> {
+        let mut spans = vec![];
+        if !self.modified_files.is_empty() {
+            spans.push(Span::styled(
+                format!(" ● {} modified ", self.modified_files.len()),
+                Style::default().fg(theme::ORANGE),
+            ));
+            spans.push(Span::styled("─", theme::accent()));
+        }
+        spans.push(Span::styled(" dcmtagger", theme::accent().add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(concat!(" ", env!("CARGO_PKG_VERSION"), " "), theme::muted()));
+        Line::from(spans).right_aligned()
+    }
+
+    fn render_footer(&mut self, area: Rect, buf: &mut Buffer) {
+        let hints: &[(&str, &str)] = match self.mode {
+            Mode::Browse => &[
+                ("j/k", "move"),
+                ("h/l", "fold"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("i", "edit"),
+                ("1/2/3", "sort"),
+                ("u/r", "undo/redo"),
+                ("w", "save"),
+                ("I", "image"),
+                ("?", "help"),
+            ],
+            Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
+            Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
+            Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
+        };
+        let hints = Line::from(theme::key_hints(hints));
+
+        if matches!(self.mode, Mode::Search) {
+            let [input_area, hints_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(hints.width() as u16)]).areas(area);
+            self.text_area.set_block(Block::default().padding(Padding::left(1)));
+            self.text_area.set_style(Style::default().fg(theme::FG));
+            self.text_area.render(input_area, buf);
+            hints.render(hints_area, buf);
+            return;
+        }
+
+        Line::from([vec![Span::raw(" ")], hints.spans].concat()).render(area, buf);
+        if self.show_debug_info {
+            Line::from(Span::styled(format!("{} ", self.handler_text), Style::default().fg(theme::YELLOW)))
+                .right_aligned()
+                .render(area, buf);
+        }
     }
 
     fn handle_events(&mut self) -> io::Result<()> {
@@ -555,9 +613,6 @@ impl<'a> App<'a> {
 
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let modified = format!("{} ", if self.modified_files.is_empty() { "" } else { " (*)" });
-        let title = Line::from(vec![" DICOM Tagger - ".bold(), self.input_path.clone().into(), modified.into()]);
-
         if self.show_image {
             let selected_id = self.tree_widget.selected_id;
             if (self.shown_image_id.is_none() || (self.shown_image_id.is_some() && self.shown_image_id.unwrap() != selected_id))
@@ -593,31 +648,13 @@ impl<'a> Widget for &mut App<'a> {
             let _ = self.image.delete(&mut std::io::stdout());
         }
 
-        let [main_area, state_area, input_area] = self.layouted_areas(area);
+        buf.set_style(area, theme::base());
+        let [main_area, footer_area] = self.layouted_areas(area);
+
         let [mut list_area, image_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(main_area);
         if !self.show_image {
             list_area = main_area;
         }
-
-        let bottom_vert_border_set = symbols::border::Set {
-            bottom_left: symbols::line::NORMAL.vertical_right,
-            bottom_right: symbols::line::NORMAL.vertical_left,
-            ..symbols::border::PLAIN
-        };
-
-        let tree_block = Block::bordered()
-            .title(title.centered())
-            .border_set(if self.show_image {
-                symbols::border::Set {
-                    top_right: symbols::line::NORMAL.horizontal_down,
-                    bottom_left: symbols::line::NORMAL.vertical_right,
-                    bottom_right: symbols::line::NORMAL.horizontal_up,
-                    ..symbols::border::PLAIN
-                }
-            } else {
-                bottom_vert_border_set
-            })
-            .padding(Padding::horizontal(0));
 
         // !todo: check if this is fast enough for very large tree with > 150k nodes all opened
         let visible = self.tree_widget.visible_nodes();
@@ -630,35 +667,44 @@ impl<'a> Widget for &mut App<'a> {
             self.tree_widget.visible_start_id = visible[sel_idx.saturating_sub(self.page_size - 1)];
         }
 
+        let num_files = self.dicom_data.num_files();
+        let files_label = format!(" {num_files} file{} ", if num_files == 1 { "" } else { "s" });
+        let mut status = vec![];
+        if let Some(search) = &self.input_text {
+            status.push(Span::styled(search.clone(), theme::accent()));
+            status.push(Span::styled(" · ", theme::muted()));
+        }
+        status.push(Span::styled(
+            format!("{} · {}/{} ", self.sort_label(), sel_idx + 1, visible.len()),
+            theme::muted(),
+        ));
+
+        let tree_block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::accent())
+            .padding(Padding::horizontal(1))
+            .title(Line::from(theme::chip(self.input_path.clone())).centered())
+            .title(self.app_title())
+            .title_bottom(Line::from(Span::styled(files_label, theme::muted())))
+            .title_bottom(Line::from(status).right_aligned());
+
         let tree_renderer = tree_widget::TreeWidgetRenderer::new()
             .block(tree_block)
-            .selection_style(Style::default().bg(Color::DarkGray));
+            .selection_style(theme::selection())
+            .guide_style(theme::border())
+            .highlighter(theme::node_spans);
         StatefulWidget::render(tree_renderer, list_area, buf, &mut self.tree_widget);
 
         if self.show_image {
             let image_block = Block::bordered()
-                .borders(Borders::RIGHT | Borders::TOP | Borders::BOTTOM)
-                .border_set(symbols::border::Set {
-                    top_left: symbols::line::NORMAL.horizontal_down,
-                    bottom_left: symbols::line::NORMAL.horizontal_up,
-                    bottom_right: symbols::line::NORMAL.vertical_left,
-                    ..symbols::border::PLAIN
-                });
-            let handler_text = Text::from(vec![Line::from(vec![self.handler_text.clone().yellow()])]);
+                .border_type(BorderType::Rounded)
+                .border_style(theme::border())
+                .title(Span::styled(" Image ", theme::muted()));
+            let handler_text = Line::from(Span::styled(self.handler_text.clone(), Style::default().fg(theme::YELLOW)));
             Paragraph::new(handler_text).centered().block(image_block).render(image_area, buf);
         }
 
-        let state_block = Block::bordered()
-            .borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM)
-            .border_set(bottom_vert_border_set);
-        let handler_text = Text::from(vec![Line::from(vec![self.handler_text.clone().yellow()])]);
-        Paragraph::new(handler_text).centered().block(state_block).render(state_area, buf);
-
-        let input_block = Block::bordered()
-            .borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM)
-            .border_set(border::PLAIN);
-        self.text_area.set_block(input_block);
-        self.text_area.render(input_area, buf);
+        self.render_footer(footer_area, buf);
 
         // Render overlay if shown
         match self.mode {

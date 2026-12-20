@@ -4,7 +4,8 @@ use crate::dicom::TagSource;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    text::Text,
+    style::{Modifier, Style},
+    text::{Line, Span},
     widgets::{StatefulWidget, Widget},
 };
 use slotmap::SlotMap;
@@ -61,7 +62,6 @@ impl TreeWidget {
         child_id
     }
 
-    #[allow(dead_code)]
     pub fn is_open(&self, node_id: &Id) -> bool {
         self.open_nodes.contains(node_id)
     }
@@ -269,16 +269,22 @@ impl TreeWidget {
     }
 }
 
+pub type NodeHighlighter = fn(&str, usize) -> Vec<Span<'static>>;
+
 pub struct TreeWidgetRenderer<'a> {
     block: ratatui::widgets::Block<'a>,
-    highlight_style: ratatui::style::Style,
+    highlight_style: Style,
+    guide_style: Style,
+    highlighter: NodeHighlighter,
 }
 
 impl<'a> TreeWidgetRenderer<'a> {
     pub fn new() -> Self {
         Self {
             block: ratatui::widgets::Block::default(),
-            highlight_style: ratatui::style::Style::default(),
+            highlight_style: Style::default(),
+            guide_style: Style::default(),
+            highlighter: |text, _| vec![Span::raw(text.to_string())],
         }
     }
 
@@ -287,35 +293,57 @@ impl<'a> TreeWidgetRenderer<'a> {
         self
     }
 
-    pub const fn selection_style(mut self, style: ratatui::style::Style) -> Self {
+    pub const fn selection_style(mut self, style: Style) -> Self {
         self.highlight_style = style;
         self
     }
 
+    pub const fn guide_style(mut self, style: Style) -> Self {
+        self.guide_style = style;
+        self
+    }
+
+    pub const fn highlighter(mut self, highlighter: NodeHighlighter) -> Self {
+        self.highlighter = highlighter;
+        self
+    }
+
     fn render_node(&self, area: Rect, buf: &mut Buffer, node_id: Id, state: &TreeWidget, lvl: &mut VecDeque<bool>) {
-        let style = if node_id == state.selected_id {
-            self.highlight_style
-        } else {
-            ratatui::style::Style::default()
-        };
         let node = state.nodes.get(node_id).unwrap();
         let lvl = lvl.make_contiguous();
+        let depth = lvl.len() - 1;
         let tree = lvl[0..lvl.len() - 1]
             .iter()
             .skip(1)
             .map(|b| if *b { "   " } else { "│  " })
             .collect::<String>();
         let is_root = node.parent_id.is_none();
-        let is_last = *lvl.last().unwrap();
         let branch = if is_root {
             ""
-        } else if is_last {
-            "└──"
+        } else if *lvl.last().unwrap() {
+            "└─"
         } else {
-            "├──"
+            "├─"
         };
-        let node_text = format!("{}{}{}{}", tree, branch, node.text, if !node.children.is_empty() { "/" } else { "" });
-        Text::raw(node_text).style(style).render(area, buf);
+        let fold = if node.children.is_empty() {
+            if is_root { "" } else { "─ " }
+        } else if state.is_open(&node_id) {
+            "▾ "
+        } else {
+            "▸ "
+        };
+
+        let is_selected = node_id == state.selected_id;
+        if is_selected {
+            buf.set_style(area, self.highlight_style);
+        }
+        let mut spans = vec![Span::styled(format!("{tree}{branch}{fold}"), self.guide_style)];
+        spans.extend((self.highlighter)(&node.text, depth));
+        let mut line = Line::from(spans);
+        if is_selected {
+            line = line.patch_style(Style::default().add_modifier(Modifier::BOLD));
+        }
+        line.render(area, buf);
     }
 }
 

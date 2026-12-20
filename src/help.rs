@@ -1,11 +1,12 @@
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::Stylize,
-    symbols::border,
-    text::Line,
-    widgets::{Block, Clear, Padding, Paragraph, Widget},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget},
 };
+
+use crate::theme;
 
 use std::sync::LazyLock;
 
@@ -55,21 +56,38 @@ fn render_help_overlay(area: Rect, buf: &mut Buffer, scroll_offset: usize) {
 
     Clear.render(popup_area, buf);
 
-    // Get help text lines and handle scrolling
-    let help_text = {
-        let help_text = &*HELP_TEXT;
-        let visible_height = popup_height.saturating_sub(2) as usize; // Account for borders
-        let start_line = scroll_offset;
-        let end_line = (start_line + visible_height).min(help_text.len());
-        help_text[start_line..end_line].join("\n")
-    };
+    let visible_height = popup_height.saturating_sub(2) as usize;
+    let help_text = HELP_TEXT
+        .iter()
+        .skip(scroll_offset)
+        .take(visible_height)
+        .map(|line| styled_help_line(line))
+        .collect::<Vec<_>>();
 
     let help_block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .style(theme::base())
         .padding(Padding::horizontal(1))
-        .title(Line::from(" DICOM Tagger Help".bold()).centered())
-        .border_set(border::ROUNDED);
+        .title(Line::from(theme::chip("Help")))
+        .title_bottom(Line::from(theme::key_hints(&[("j/k", "scroll"), ("?/esc", "close")])).right_aligned());
 
     Paragraph::new(help_text).block(help_block).render(popup_area, buf);
+}
+
+fn styled_help_line(line: &str) -> Line<'_> {
+    if let Some((keys, desc)) = line.split_once(" - ") {
+        Line::from(vec![
+            Span::styled(keys, theme::accent().add_modifier(Modifier::BOLD)),
+            Span::styled("  ", theme::muted()),
+            Span::styled(desc, Style::default().fg(theme::FG)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            line,
+            theme::accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        ))
+    }
 }
 
 fn num_help_text_lines() -> usize {

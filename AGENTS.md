@@ -52,6 +52,7 @@ src/
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer; most unit tests live here
 ├── tag_edit.rs      Edit popup: VR-dependent input/validation, produces a new DataElement
 ├── help.rs          Scrollable help overlay (text duplicates the README key bindings)
+├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
 └── kitty_image.rs   Image display via Kitty graphics protocol (escape sequences on stdout)
 ```
 

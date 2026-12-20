@@ -3,14 +3,14 @@ use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize},
-    symbols::border,
-    text::Line,
-    widgets::{Block, Clear, Padding, Paragraph, Widget},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Padding, Widget},
 };
 use tui_textarea::{Input, TextArea};
 
 use crate::dicom::{self, TagElement};
+use crate::theme;
 
 /// How the editor behaves for a given VR.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +51,7 @@ impl TagEdit {
         let mut text_area = TextArea::new(lines);
         text_area.move_cursor(tui_textarea::CursorMove::End);
         text_area.set_cursor_line_style(Style::default());
+        text_area.set_style(Style::default().fg(theme::FG).bg(theme::SURFACE));
 
         Self {
             element,
@@ -132,12 +133,14 @@ impl TagEdit {
 
         Clear.render(popup_area, buf);
 
-        let hint = format!(" {}Enter: confirm  Esc: cancel ", if is_multiline { "Alt+" } else { "" });
+        let confirm_key = if is_multiline { "alt+enter" } else { "enter" };
         let outer_block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::accent())
+            .style(theme::base())
             .padding(Padding::horizontal(1))
-            .title(Line::from(" Edit Tag ".bold()).centered())
-            .title_bottom(Line::from(hint.dark_gray()).right_aligned())
-            .border_set(border::ROUNDED);
+            .title(Line::from(theme::chip("Edit Tag")))
+            .title_bottom(Line::from(theme::key_hints(&[(confirm_key, "confirm"), ("esc", "cancel")])).right_aligned());
 
         let inner_area = outer_block.inner(popup_area);
         outer_block.render(popup_area, buf);
@@ -156,25 +159,30 @@ impl TagEdit {
 
         let rows = Layout::vertical(constraints).split(inner_area);
 
+        let label = |text: &'static str| Span::styled(text, theme::muted());
+        let value = |text: String| Span::styled(text, Style::default().fg(theme::FG));
         let tag = self.element.header().tag();
-        Paragraph::new(Line::from(vec!["Group:   ".bold(), format!("0x{:04X}", tag.group()).into()])).render(rows[0], buf);
-        Paragraph::new(Line::from(vec!["Element: ".bold(), format!("0x{:04X}", tag.element()).into()])).render(rows[1], buf);
-        Paragraph::new(Line::from(vec!["Name:    ".bold(), dicom::get_tag_name(&self.element).into()])).render(rows[2], buf);
-
-        let vr_hint = self.vr_hint();
-        Paragraph::new(Line::from(vec![
-            "VR:      ".bold(),
-            self.element.vr().to_string().into(),
-            "  ".into(),
-            vr_hint.dark_gray(),
-        ]))
+        Line::from(vec![label("Group    "), value(format!("0x{:04X}", tag.group()))]).render(rows[0], buf);
+        Line::from(vec![label("Element  "), value(format!("0x{:04X}", tag.element()))]).render(rows[1], buf);
+        Line::from(vec![
+            label("Name     "),
+            Span::styled(
+                dicom::get_tag_name(&self.element),
+                Style::default().fg(theme::FG).add_modifier(Modifier::BOLD),
+            ),
+        ])
+        .render(rows[2], buf);
+        Line::from(vec![
+            label("VR       "),
+            Span::styled(self.element.vr().to_string(), theme::accent()),
+            Span::raw("  "),
+            Span::styled(self.vr_hint(), theme::muted()),
+        ])
         .render(rows[3], buf);
 
         // Optional error msg row
         let input_row_idx = if let Some(err) = &self.error_msg {
-            Paragraph::new(Line::from(vec![err.clone().into()]))
-                .style(Style::default().fg(Color::Red))
-                .render(rows[4], buf);
+            Line::from(Span::styled(format!("✗ {err}"), Style::default().fg(theme::RED))).render(rows[4], buf);
             5
         } else {
             4
@@ -182,8 +190,7 @@ impl TagEdit {
 
         // Value label + textarea
         let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[input_row_idx]);
-        let label_text = if is_multiline { "Value:\n      \n      " } else { "Value:   " };
-        Paragraph::new(label_text.bold()).render(label_col, buf);
+        label("Value    ").render(label_col, buf);
         self.text_area.render(input_col, buf);
     }
 
