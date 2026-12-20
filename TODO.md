@@ -23,6 +23,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
       scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`
       multi-valued numeric elements (e.g. ImagePositionPatient) get component-wise Sequence mode (start/step `\`-separated)
+- [ ] Upgrade all crates to current versions (dicom-rs to one version for all crates, rustls incl. non-deprecated provider setup, ratatui/crossterm/tui-textarea, …); starts after the multi-edit/PN task is merged
 
 ## Done
 
