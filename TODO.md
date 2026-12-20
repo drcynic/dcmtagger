@@ -5,27 +5,37 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Open
 
-- [ ] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`)
+- [ ] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`) (in progress: dcmtagger-multiline-format)
 - [ ] Additional sort order by study/series, not only file-based
 - [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
   - [ ] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
   - [ ] Sequences (`SQ`), currently blocked
-  - [ ] Multi-valued elements (VM > 1, backslash-separated)
+  - [ ] Multi-valued elements (VM > 1, backslash-separated); an edit currently turns `["A","B"]` into the single string `"A\B"`
   - [ ] Validation for `IS` (currently plain single-line text)
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
 - [ ] Improved image preview with zoom, pan and window/level support
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
-  - [ ] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`)
+  - [ ] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`) (in progress: dcmtagger-shown-image-id)
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded
+- [ ] `dicom_obj_and_path_for_filename` and `tree_sorted_by_filename` decide folder vs. single file via `path.is_dir()` at save time; if the loaded (in progress: dcmtagger-is-dir-at-load)
       folder was removed/renamed, saving writes to the folder path instead of failing. Remember the input type at load time
-- [ ] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving
+- [ ] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving (in progress: dcmtagger-non-utf8-names)
       writes to `<dir>/unknown`
+- [ ] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`; (in progress: dcmtagger-numeric-edit)
+      it must be parsed into the matching numeric type (risk of corrupt files)
+- [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text
+- [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
+- [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
+- [ ] Image panel keeps the previous image/message when the selected node has no file (e.g. group node in tag sort order)
+- [ ] Help overlay scrolls only to `len - 3`, independent of the popup height (in progress: dcmtagger-help-scroll)
+- [ ] Browse footer hints do not mention how to quit (`q`/`Esc`)
+- [ ] Search mode is left silently when the search text is deleted completely
+- [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 
 ## Done
 
