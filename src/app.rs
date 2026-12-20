@@ -822,7 +822,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('I') => self.toggle_images(),
-                KeyCode::Char('O') => self.toggle_overlays(),
+                KeyCode::Char('o') | KeyCode::Char('O') => self.toggle_overlays(),
                 KeyCode::Left | KeyCode::Char('h') => self.pan_image(-1.0, 0.0),
                 KeyCode::Right | KeyCode::Char('l') => self.pan_image(1.0, 0.0),
                 KeyCode::Up | KeyCode::Char('k') => self.pan_image(0.0, -1.0),
@@ -3940,6 +3940,17 @@ mod tests {
         assert_ne!(app.decoded_image.as_ref().unwrap().to_rgb_with(!app.hide_overlays), visible);
         let rows = render_image_panel_rows(&app, Rect::new(0, 0, 80, 10));
         assert!(rows[0].contains("overlay off"), "{rows:#?}");
+    }
+
+    #[test]
+    fn lowercase_o_toggles_overlays_in_image_mode() {
+        let mut app = shown_image_app();
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(app.mode, Mode::Image));
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.hide_overlays && matches!(app.mode, Mode::Image));
+        press(&mut app, KeyCode::Char('o'));
+        assert!(!app.hide_overlays);
     }
 
     #[test]

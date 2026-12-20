@@ -271,7 +271,7 @@ Image:
   H/L                  - Decrease/increase window width
   J/K                  - Decrease/increase window level (center)
   a                    - Reset window to the dataset window (or min/max)
-  O                    - Toggle DICOM overlays (60xx)
+  o/O                  - Toggle DICOM overlays (60xx)
   Space                - Play/stop a multi-frame image (loops)
   ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame
