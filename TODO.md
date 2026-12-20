@@ -25,10 +25,10 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Remove `handler_text` (status/debug text) from the image panel; it only shows image-related status (in progress: dcmtagger-image-panel-text)
 
 ## Done
 
+- [x] Remove `handler_text` (status/debug text) from the image panel; it only shows image-related status
 - [x] Only `Q` quits (decided 2026-12-20): `q`/`Esc` no longer quit in browse mode; with unsaved changes the first `Q` warns, a second `Q`
       discards and quits; update footer hint, help and README
 - [x] Render path: `visible.iter().position(...).unwrap()` for `visible_start_id`/`selected_id` panics if the node is not visible or gone

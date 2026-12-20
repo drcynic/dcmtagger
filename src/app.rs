@@ -9,10 +9,10 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::{
     DefaultTerminal, Frame,
     buffer::Buffer,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Flex, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Padding, Paragraph, StatefulWidget, Widget},
+    widgets::{Block, BorderType, Padding, Paragraph, StatefulWidget, Widget, Wrap},
 };
 use tui_textarea::{Input, TextArea};
 
@@ -774,6 +774,26 @@ impl<'a> App<'a> {
 
         self.handler_text = "No matching node found".to_string();
     }
+
+    fn render_image_panel(&self, area: Rect, buf: &mut Buffer) {
+        let image_block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border())
+            .title(Span::styled(" Image ", theme::muted()));
+        let inner = image_block.inner(area);
+        image_block.render(area, buf);
+
+        if let Some(status) = &self.image_status
+            && !inner.is_empty()
+        {
+            let height = (status.chars().count().div_ceil(usize::from(inner.width)) as u16).clamp(1, inner.height);
+            let [status_area] = Layout::vertical([Constraint::Length(height)]).flex(Flex::Center).areas(inner);
+            Paragraph::new(Span::styled(status.clone(), theme::muted()))
+                .centered()
+                .wrap(Wrap { trim: true })
+                .render(status_area, buf);
+        }
+    }
 }
 
 impl<'a> Widget for &mut App<'a> {
@@ -822,18 +842,7 @@ impl<'a> Widget for &mut App<'a> {
         StatefulWidget::render(tree_renderer, list_area, buf, &mut self.tree_widget);
 
         if self.show_image {
-            let image_block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(theme::border())
-                .title(Span::styled(" Image ", theme::muted()));
-            let mut lines = vec![Line::from(Span::styled(
-                self.handler_text.clone(),
-                Style::default().fg(theme::YELLOW),
-            ))];
-            if let Some(status) = &self.image_status {
-                lines.push(Line::from(Span::styled(status.clone(), theme::muted())));
-            }
-            Paragraph::new(lines).centered().block(image_block).render(image_area, buf);
+            self.render_image_panel(image_area, buf);
         }
 
         self.render_footer(footer_area, buf);
@@ -1058,6 +1067,53 @@ mod tests {
         assert_eq!(image_action(true, Some("a.dcm"), None), ImageAction::Clear);
         assert_eq!(image_action(false, None, Some("a.dcm")), ImageAction::Keep);
         assert_eq!(image_action(true, None, None), ImageAction::Keep);
+    }
+
+    fn render_image_panel_rows(app: &App, area: Rect) -> Vec<String> {
+        let mut buf = Buffer::empty(area);
+        app.render_image_panel(area, &mut buf);
+        (area.top()..area.bottom())
+            .map(|y| (area.left()..area.right()).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn image_panel_shows_image_status_but_not_handler_text() {
+        let app = App {
+            show_image: true,
+            handler_text: "Saved 2 file(s)".to_string(),
+            image_status: Some("No pixel data".to_string()),
+            ..Default::default()
+        };
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11));
+        let text = rows.concat();
+        assert!(!text.contains("Saved 2 file(s)"), "{text}");
+        assert!(rows[5].contains("No pixel data"), "{rows:#?}");
+    }
+
+    #[test]
+    fn image_panel_is_empty_without_image_status() {
+        let app = App {
+            show_image: true,
+            handler_text: "Saved 2 file(s)".to_string(),
+            ..Default::default()
+        };
+        let rows = render_image_panel_rows(&app, Rect::new(0, 0, 40, 11));
+        let inner: String = rows[1..rows.len() - 1].iter().map(|row| row.trim_matches('│')).collect();
+        assert!(inner.trim().is_empty(), "{rows:#?}");
+    }
+
+    #[test]
+    fn image_panel_wraps_long_image_status() {
+        let app = App {
+            show_image: true,
+            image_status: Some("Image not supported: compressed transfer syntax".to_string()),
+            ..Default::default()
+        };
+        let text = render_image_panel_rows(&app, Rect::new(0, 0, 22, 8)).concat();
+        for word in ["Image", "supported:", "compressed", "transfer", "syntax"] {
+            assert!(text.contains(word), "{word} missing in {text}");
+        }
     }
 
     fn image_app() -> App<'static> {
