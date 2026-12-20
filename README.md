@@ -30,8 +30,7 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   2                    - Sort tree by tags per series
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
-  i                    - Edit selected tag, also inside sequences (no pixel data; binary max 4096 bytes)
-  m                    - Set a tag in many files at once (series of the selected file, or files below the node)
+  i                    - Edit selected tag; on a tag header or a node with several files: set a tag in many files
   a                    - Add an element next to the selection (on a sequence: add an empty item)
   d                    - Delete the selected element or sequence item
   A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
@@ -91,11 +90,17 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
 ### Edit
 
 Values are checked against their VR (DICOM PS3.5 6.2): format (DA, TM, DT, AS, CS, UI, PN, ...), length per value and the characters the file's Specific Character Set (0008,0005) can represent.
-OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL/OV values as numbers. Confirming an unchanged value changes nothing.
+OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL/OV values as numbers (binary values up to
+4096 bytes; pixel data cannot be edited). Confirming an unchanged value changes nothing.
 Person names (PN) get one field per component (family, given, middle name, prefix, suffix); the value is joined with `^`
 without trailing empty components. A name with several values or ideographic/phonetic groups (`=`) is edited as raw text.
-In the tag orders (`2`/`3`) select the element node of a file below the tag header. Elements inside sequence items are
-edited in place; undo restores the whole sequence.
+In the tag orders (`2`/`3`) select the element node of a file below the tag header (`i` on the header opens the
+multi-edit). Elements inside sequence items are edited in place; undo restores the whole sequence.
+
+For a top-level element (not SQ or binary) the popup has a Scope row: `This file`, its series, its study and the
+directory/hierarchy node above the file (scopes with the same files are offered once). `Tab` focuses it; choosing a wider
+scope continues in the multi-edit for that element and scope with the value typed so far (a multi-line value stays in
+this file), and choosing `This file` there returns to the editor.
 
 `a` asks for the tag (`(gggg,eeee)` or a keyword, followed by the VR if the dictionary does not know the tag) and then
 opens the editor with an empty value; a sequence (SQ) is added empty. The element goes into the dataset or sequence item
@@ -107,15 +112,18 @@ Instance UID cannot be deleted.
   Esc                  - Leave and discard changes
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
-  Tab/shift+Tab/↑/↓    - Next/previous person name (PN) component field
+  Tab/shift+Tab        - Next/previous field: scope (if offered) and value (person names: each component)
+  ↑/↓                  - Next/previous person name (PN) component field
+  ←/→/h/l/Space        - On the scope: series, study or subtree continue in the multi-edit with the value
   \                    - Separates values of multi-valued elements
 ```
 
 ### Multi-edit
 
-`m` sets one top-level tag in many files at once. On an element the tag comes from that element and the scope is the series
-of its file (switchable to its study or the directory/hierarchy node above the file); on a tag header (sort orders 2 and 3)
-it is the whole series; on any other node the tag is typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
+The multi-edit sets one top-level tag in many files at once. From the Scope row of the editor the tag comes from that
+element and the scope is the chosen one (still switchable); `i` on a tag header (sort orders 2 and 3) opens it for the
+whole series; `i` on any other node without an element (file, group, directory, patient, study, series, root) opens it
+with the tag typed in (`gggg,eeee` or a keyword such as `SliceLocation`) and the
 scope is the files below the node. Keywords are found case-insensitively and fuzzy (`pat id` finds PatientID); the popup
 shows the chosen match and others to choose from with `↑`/`↓` or `ctrl+n`/`ctrl+p`; the same applies to `a`. Modes: the same value for all files, a sequence (start + step, ordered by
 InstanceNumber, tree order or slice position; text VRs put `{n}` where the counter goes) or the slice position
@@ -127,7 +135,7 @@ change are skipped.
 
 ```
   Tab/shift+Tab        - Next/previous field (a person name has one per component)
-  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing)
+  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing); scope This file: back to edit
   ↑/↓/page-up/down     - Scroll the preview
   j/k                  - Scroll the preview (outside text fields)
   ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)

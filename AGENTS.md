@@ -87,7 +87,7 @@ src/
 ├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
 ├── tag_add.rs       Add popup: tag (hex or keyword) and VR of a new element, then the edit popup takes the value
-├── tag_search.rs    Fuzzy, case-insensitive keyword search for `m` and `a` (`lookup`: exact keyword, else best usable match + alternatives)
+├── tag_search.rs    Fuzzy, case-insensitive keyword search for the multi-edit and `a` (`lookup`: exact keyword, else best usable match + alternatives)
 ├── tag_keywords.rs  Generated keyword list of dicom-dictionary-std by tools/gen_tag_keywords.py (the crate cannot iterate its entries); do not edit
 ├── tag_edit.rs      Edit popup: VR-dependent input filter/validation, produces a new DataElement (native numeric/AT values)
 ├── person_name.rs   PN component fields (Family/Given/Middle/Prefix/Suffix): split/join, filtered typing and paste; used by both edit popups
@@ -169,8 +169,14 @@ src/
    thread from a `DicomData` clone; `run` polls the channel each loop (`receive_prebuilt_trees`). Every data change increments the shared
    `generation`; results of an older generation, of the active order or of an already cached order are dropped, an outdated build stops
    before its next tree. Missing orders are requested again after invalidations. Large trees are freed in a background thread.
-3. Edit: `i` → `switch_to_edit_mode` (all sort orders; on a tag header it warns). Elements inside sequence items are editable; not `SQ`, no pixel data (group 7FE0) and binary values only up to 4096 bytes (`tag_edit::editability`); string VRs are validated per PS3.5 6.2.
-   The target is kept in `App::edit_target`. Every element change goes through `App::apply_element_op(filename, parents, ElementOp, label)`:
+3. Edit: `i` → `App::edit_selection` (all sort orders): an element node → `switch_to_edit_mode`, a node without an element outside
+   sequences (tag header, file, group, directory, hierarchy node, root) → `open_multi_edit` (item 10), an "Item n" node warns. Elements inside sequence items are editable; not `SQ`, no pixel data (group 7FE0) and binary values only up to 4096 bytes (`tag_edit::editability`); string VRs are validated per PS3.5 6.2.
+   The target is kept in `App::edit_target` (`EditTarget { path, adding, scopes }`). For a top-level element with a VR the multi-edit
+   accepts, `scopes` holds `Scope::ThisFile` + `App::element_scopes` (Series / Study / Subtree) after `multi_edit::unique_scopes`; with more
+   than one, `TagEdit::with_scopes` shows a Scope row (Tab/BackTab cycle Scope ↔ value, PN: Scope → components → Scope; on the row
+   ←/→/h/l/Space return `State::ChangeScope(index, typed value)`, multi-line values refused). `App::widen_edit` opens the multi-edit
+   (`MultiEdit::continuing_edit`: that scope, typed value, focus on the value) and keeps `edit_target`; choosing `This file` there returns
+   `multi_edit::State::ThisFile(value)` and `App::narrow_edit` reopens the editor with it (`TagEdit::with_value`). Every element change goes through `App::apply_element_op(filename, parents, ElementOp, label)`:
    `dicom::changed_top_level` applies `Put`/`Remove`/`PushItem`/`RemoveItem` inside the item on a copy of the top-level element, the result
    is one `BatchEditCmd` replacing (or inserting/removing) the whole top-level element. `a` (`add_at_selection`): on a sequence appends an
    empty item, else opens `Mode::AddElement` for the dataset or item containing the selection (SQ added empty, other VRs open the editor
@@ -219,8 +225,8 @@ src/
    `receivers::save_receiver` edits only that `[[receiver]]` table with `toml_edit` and writes atomically; if saving fails the popup's
    list is kept in `SendState` for the session. TLS/mTLS: `Receiver::tls_client_config` (CA file required, `~` and config-relative
    paths) is built at the start of each job/echo; `dimse` branches between `establish` and `establish_tls`.
-10. Multi-edit: `m` → `App::open_multi_edit` (all sort orders). On a top-level element: its tag/VR, scopes Series / Study / Subtree (files
-    below the parent of the file node), identical file sets offered once. On a tag header (orders 2/3): its series (`DicomData::series_files`,
+10. Multi-edit: from the editor's Scope row (item 3) for a top-level element: its tag/VR, scopes This file / Series / Study / Subtree (files
+    below the parent of the file node), identical file sets offered once. `i` on a node without an element → `App::open_multi_edit`: on a tag header (orders 2/3): its series (`DicomData::series_files`,
     so files without the tag are included). On any other node: the files below it (`multi_edit::file_keys_under`, in tag order expanded to
     whole series via `series_files_of`) and the tag is typed in (`resolve_tag`: hex or keyword, VR from the dictionary or an existing element).
     Elements inside sequences, `SQ` and binary VRs are refused. `multi_edit::compute_preview` (pure) builds one row per file from the values

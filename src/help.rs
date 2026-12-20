@@ -180,8 +180,7 @@ const fn raw_help_text() -> &'static str {
   2                    - Sort tree by tags per series
   3                    - Sort tree by tags per series, only showing tags with different values
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
-  i                    - Edit selected tag, also inside sequences (no pixel data; binary max 4096 bytes)
-  m                    - Set a tag in many files at once (series of the selected file, or files below the node)
+  i                    - Edit selected tag; on a tag header or a node with several files: set a tag in many files
   a                    - Add an element next to the selection (on a sequence: add an empty item)
   d                    - Delete the selected element or sequence item
   A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
@@ -235,12 +234,14 @@ Edit:
   Esc                  - Leave and discard changes
   Enter                - Leave and apply changes (inserts a newline for LT/ST/UT; confirms hex values)
   alt+Enter            - Leave and apply changes for LT/ST/UT
-  Tab/shift+Tab/↑/↓    - Next/previous person name (PN) component field
+  Tab/shift+Tab        - Next/previous field: scope (if offered) and value (person names: each component)
+  ↑/↓                  - Next/previous person name (PN) component field
+  ←/→/h/l/Space        - On the scope: series, study or subtree continue in the multi-edit with the value
   \                    - Separates values of multi-valued elements
 
 Multi-edit:
   Tab/shift+Tab        - Next/previous field (a person name has one per component)
-  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing)
+  ←/→/h/l/Space        - Change the focused choice (scope, mode, order, add missing); scope This file: back to edit
   ↑/↓/page-up/down     - Scroll the preview
   j/k                  - Scroll the preview (outside text fields)
   ctrl+n/ctrl+p        - Scroll the preview down/up (also in text fields)

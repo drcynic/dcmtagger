@@ -78,6 +78,8 @@ enum Mode {
 struct EditTarget {
     path: ElementPath,
     adding: bool,
+    /// Scopes of the edit popup's Scope row ("This file" first), empty without wider scopes.
+    scopes: Vec<multi_edit::ScopeOption>,
 }
 
 /// The dataset or sequence item the open add popup adds an element to.
@@ -236,7 +238,7 @@ const BROWSE_HINTS: [(&str, &str); 13] = [
     ("h/l", "fold"),
     ("/", "search"),
     ("n/N", "next/prev"),
-    ("i/m", "edit/multi"),
+    ("i", "edit"),
     ("x", "cut"),
     ("1-4", "sort"),
     ("u/r", "undo/redo"),
@@ -860,10 +862,7 @@ impl<'a> App<'a> {
                     self.search_opened_nodes.clear();
                     self.setup_input_edit("/");
                 }
-                KeyCode::Char('i') => {
-                    self.switch_to_edit_mode();
-                }
-                KeyCode::Char('m') => self.open_multi_edit(),
+                KeyCode::Char('i') => self.edit_selection(),
                 KeyCode::Char('a') => self.add_at_selection(),
                 KeyCode::Char('A') => self.open_anonymize_dialog(),
                 KeyCode::Char('D') => self.open_modifications(),
@@ -990,6 +989,7 @@ impl<'a> App<'a> {
                     self.mode = Mode::Browse;
                     self.edit_target = None;
                 }
+                tag_edit::State::ChangeScope(index, value) => self.widen_edit(index, &value),
                 tag_edit::State::Editing => {}
             },
             Mode::AddElement(ref mut popup) => match popup.handle_key_event(key_event) {
@@ -1022,9 +1022,14 @@ impl<'a> App<'a> {
             Mode::MultiEdit(ref mut multi_edit) => match multi_edit.handle_key_event(key_event, &self.dicom_data) {
                 multi_edit::State::Apply(cmd) => {
                     self.mode = Mode::Browse;
+                    self.edit_target = None;
                     self.execute_cmd(Box::new(cmd));
                 }
-                multi_edit::State::Canceled => self.mode = Mode::Browse,
+                multi_edit::State::Canceled => {
+                    self.mode = Mode::Browse;
+                    self.edit_target = None;
+                }
+                multi_edit::State::ThisFile(value) => self.narrow_edit(&value),
                 multi_edit::State::Editing => {}
             },
             Mode::Help(ref mut help_overlay) => match key_event.code {
@@ -1315,45 +1320,99 @@ impl<'a> App<'a> {
         self.select_node(target);
     }
 
-    fn switch_to_edit_mode(&mut self) {
+    /// `i`: the edit popup for an element node, the multi-edit for a tag header or a node representing several files.
+    fn edit_selection(&mut self) {
         let id = self.tree_widget.selected_id;
         let Some(node) = self.tree_widget.nodes.get(id) else { return };
-        if node.source.is_none() {
-            if self.is_tag_header(id) {
-                self.warn("select a file below the tag header to edit it");
-            } else {
-                self.warn("no editable tag selected");
-            }
-            return;
+        match (&node.source, self.tree_widget.has_ancestor_with_source(id)) {
+            (Some(_), _) => self.switch_to_edit_mode(),
+            (None, true) => self.warn("no editable tag selected"),
+            (None, false) => self.open_multi_edit(),
         }
+    }
+
+    fn switch_to_edit_mode(&mut self) {
+        let id = self.tree_widget.selected_id;
         let Some(path) = self.element_path(id) else {
             self.warn(OUTDATED_TREE);
             return;
         };
-        let (Some(dataset), Some(element)) = (self.dicom_data.dataset(&path.filename), self.dicom_data.element_at(&path)) else {
-            return;
-        };
+        let Some(element) = self.dicom_data.element_at(&path) else { return };
         if let Err(msg) = tag_edit::editability(element) {
             self.warn(msg);
             return;
         }
+        let scopes = if path.parents.is_empty() && multi_edit::is_editable_vr(element.vr()) {
+            let mut scopes = vec![multi_edit::ScopeOption::new(
+                multi_edit::Scope::ThisFile,
+                vec![path.filename.to_string()],
+            )];
+            scopes.extend(self.element_scopes(&path.filename));
+            multi_edit::unique_scopes(scopes)
+        } else {
+            Vec::new()
+        };
+        let target = EditTarget {
+            path,
+            adding: false,
+            scopes: if scopes.len() > 1 { scopes } else { Vec::new() },
+        };
+        self.open_tag_edit(target, None);
+    }
+
+    /// Opens the edit popup for `target`, with `value` instead of the element's value if given.
+    fn open_tag_edit(&mut self, target: EditTarget, value: Option<&str>) {
+        let path = &target.path;
+        let (Some(dataset), Some(element)) = (self.dicom_data.dataset(&path.filename), self.dicom_data.element_at(path)) else {
+            return;
+        };
         let mut context = EditContext::for_dataset(dataset);
         if !path.parents.is_empty() {
             context = context.with_path_label(path.label());
         }
-        self.mode = Mode::Edit(Box::new(TagEdit::with_context(element, context)));
-        self.edit_target = Some(EditTarget { path, adding: false });
+        let labels = target.scopes.iter().map(multi_edit::ScopeOption::label).collect();
+        let mut edit = TagEdit::with_context(element, context).with_scopes(labels);
+        if let Some(value) = value {
+            edit = edit.with_value(value);
+        }
+        self.mode = Mode::Edit(Box::new(edit));
+        self.edit_target = Some(target);
     }
 
-    /// A tag header of the tag-sorted orders: no element itself, element nodes of several files below.
-    fn is_tag_header(&self, id: tree_widget::Id) -> bool {
+    /// The edit popup's scope was widened: continues in the multi-edit for the element with the typed value.
+    fn widen_edit(&mut self, scope_index: usize, value: &str) {
+        let Some(target) = &self.edit_target else { return };
+        let Some(element) = self.dicom_data.element_at(&target.path) else {
+            self.mode = Mode::Browse;
+            self.edit_target = None;
+            return;
+        };
+        let multi_edit =
+            MultiEdit::new(Some(element), target.scopes.clone(), &self.dicom_data).continuing_edit(scope_index, value, &self.dicom_data);
+        self.mode = Mode::MultiEdit(Box::new(multi_edit));
+    }
+
+    /// The multi-edit's scope was set back to this file: returns to the edit popup with the typed value.
+    fn narrow_edit(&mut self, value: &str) {
+        match self.edit_target.take() {
+            Some(target) => self.open_tag_edit(target, Some(value)),
+            None => self.mode = Mode::Browse,
+        }
+    }
+
+    /// Series, study and subtree (files below the parent of the file node) of an element's file, for the multi-edit.
+    fn element_scopes(&self, filename: &str) -> Vec<multi_edit::ScopeOption> {
+        let mut scopes = vec![
+            multi_edit::ScopeOption::new(multi_edit::Scope::Series, self.dicom_data.series_files(filename)),
+            multi_edit::ScopeOption::new(multi_edit::Scope::Study, self.dicom_data.study_files(filename)),
+        ];
         let tree = &self.tree_widget;
-        self.sort_order.is_tag_sorted()
-            && tree.file_node_of(id).is_none()
-            && tree.nodes[id]
-                .children
-                .first()
-                .is_some_and(|&child| tree.nodes[child].source.is_some())
+        if let Some(file_node) = tree.file_node(filename)
+            && let Some(parent_id) = tree.nodes[file_node].parent_id
+        {
+            scopes.push(multi_edit::ScopeOption::new(multi_edit::Scope::Subtree, self.files_under(parent_id)));
+        }
+        scopes
     }
 
     /// The path of an element node: each ancestor with a source is a sequence, an "Item n" node (no source, below a
@@ -1413,7 +1472,7 @@ impl<'a> App<'a> {
     }
 
     fn commit_edit(&mut self, target: EditTarget, element: dicom::TagElement) {
-        let EditTarget { path, adding } = target;
+        let EditTarget { path, adding, .. } = target;
         let label = if adding { format!("add {}", path.label()) } else { path.label() };
         if self.apply_element_op(&path.filename, &path.parents, ElementOp::Put(element), label) && adding {
             self.select_element(&path);
@@ -1508,7 +1567,11 @@ impl<'a> App<'a> {
         }
         let element = dicom::TagElement::new(tag, vr, dicom_core::PrimitiveValue::Empty);
         self.mode = Mode::Edit(Box::new(TagEdit::with_context(&element, context).adding()));
-        self.edit_target = Some(EditTarget { path, adding: true });
+        self.edit_target = Some(EditTarget {
+            path,
+            adding: true,
+            scopes: Vec::new(),
+        });
     }
 
     /// `d`: deletes the selected element or sequence item (undo restores it).
@@ -1684,20 +1747,18 @@ impl<'a> App<'a> {
         self.warn(format!("{} is not shown in this sort order, press 1 or 4", target.label));
     }
 
-    /// Opens the multi-edit popup for the selected element (scope: its series, study or subtree), tag header (its series)
-    /// or other node (the files below it, tag entered in the popup).
+    /// Opens the multi-edit popup for the selected tag header (its series) or other node without an element (the files
+    /// below it, tag entered in the popup).
     fn open_multi_edit(&mut self) {
         let tree = &self.tree_widget;
         let id = tree.selected_id;
-        if tree.has_ancestor_with_source(id) {
-            self.warn("multi-edit of elements inside sequences is not supported");
-            return;
-        }
         let Some(node) = tree.nodes.get(id) else { return };
-        let header_source = (node.source.is_none() && tree.file_node_of(id).is_none())
+        let header_source = tree
+            .file_node_of(id)
+            .is_none()
             .then(|| node.children.first().and_then(|&child| tree.nodes[child].source.as_ref()))
             .flatten();
-        let (element, scopes) = match node.source.as_ref().or(header_source) {
+        let (element, scopes) = match header_source {
             Some(source) => {
                 let Some(element) = self
                     .dicom_data
@@ -1712,19 +1773,7 @@ impl<'a> App<'a> {
                     return;
                 }
                 let series = multi_edit::ScopeOption::new(multi_edit::Scope::Series, self.dicom_data.series_files(&source.filename));
-                let mut scopes = vec![series];
-                if node.source.is_some() {
-                    scopes.push(multi_edit::ScopeOption::new(
-                        multi_edit::Scope::Study,
-                        self.dicom_data.study_files(&source.filename),
-                    ));
-                    if let Some(file_node) = tree.file_node(&source.filename)
-                        && let Some(parent_id) = tree.nodes[file_node].parent_id
-                    {
-                        scopes.push(multi_edit::ScopeOption::new(multi_edit::Scope::Subtree, self.files_under(parent_id)));
-                    }
-                }
-                (Some(element), scopes)
+                (Some(element), vec![series])
             }
             None => (
                 None,
@@ -3596,7 +3645,7 @@ mod tests {
         let mut app = App::default();
         let wide = render_footer_text(&mut app, 200);
         assert!(wide.contains("j/k move"), "{wide}");
-        assert!(wide.contains("i/m edit/multi"), "{wide}");
+        assert!(wide.contains("i edit  x cut"), "{wide}");
         assert!(wide.contains("? help  Q quit"), "{wide}");
 
         let narrow = render_footer_text(&mut app, 40);
@@ -5726,7 +5775,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_works_in_all_orders_but_not_on_tag_headers() {
+    fn editing_works_in_all_orders_and_tag_headers_open_the_multi_edit() {
         let mut app = single_series_search_app();
         press(&mut app, KeyCode::Char('4'));
         app.tree_widget.selected_id = element_node(&app, "test.dcm", tags::MANUFACTURER);
@@ -5751,8 +5800,8 @@ mod tests {
             let header_id = app.tree_widget.nodes[element_node(&app, "test.dcm", tag)].parent_id.unwrap();
             app.tree_widget.selected_id = header_id;
             press(&mut app, KeyCode::Char('i'));
-            assert!(matches!(app.mode, Mode::Browse));
-            assert_eq!(status_text(&app), "select a file below the tag header to edit it");
+            assert!(matches!(app.mode, Mode::MultiEdit(_)));
+            press(&mut app, KeyCode::Esc);
         }
     }
 
@@ -6987,6 +7036,28 @@ mod tests {
         type_text(app, text);
     }
 
+    /// `i` on the selected element, then the Scope row widened to its series.
+    fn open_series_multi_edit(app: &mut App) {
+        press(app, KeyCode::Char('i'));
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        press(app, KeyCode::Tab);
+        press(app, KeyCode::Right);
+        assert!(matches!(app.mode, Mode::MultiEdit(_)), "scope not widened");
+    }
+
+    fn edit_popup_text(app: &mut App) -> String {
+        let area = Rect::new(0, 0, 120, 30);
+        let mut buf = Buffer::empty(area);
+        match &mut app.mode {
+            Mode::Edit(edit) => edit.render(area, &mut buf),
+            Mode::MultiEdit(multi_edit) => multi_edit.render(area, &mut buf),
+            _ => panic!("no edit popup open"),
+        }
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .collect()
+    }
+
     fn some(values: &[&str]) -> Vec<Option<String>> {
         values.iter().map(|value| (!value.is_empty()).then(|| value.to_string())).collect()
     }
@@ -6996,8 +7067,8 @@ mod tests {
         let mut app = multi_edit_app();
         press(&mut app, KeyCode::Char('4'));
         select_element(&mut app, "b.dcm", tags::INSTANCE_NUMBER);
-        press(&mut app, KeyCode::Char('m'));
-        assert!(matches!(app.mode, Mode::MultiEdit(_)));
+        open_series_multi_edit(&mut app);
+        press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Tab);
         replace_field_text(&mut app, "10");
@@ -7033,9 +7104,11 @@ mod tests {
         let mut app = multi_edit_app();
         visit_all_orders(&mut app);
         select_element(&mut app, "a.dcm", tags::MANUFACTURER);
-        press(&mut app, KeyCode::Char('m'));
-        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('i'));
         replace_field_text(&mut app, "Other");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        assert!(matches!(app.mode, Mode::MultiEdit(_)));
         let builds = app.tree_builds;
         press(&mut app, KeyCode::Enter);
         assert_eq!(values_of(&app, tags::MANUFACTURER), some(&["Other"; 4]));
@@ -7052,8 +7125,7 @@ mod tests {
         let mut app = multi_edit_app();
         select_element(&mut app, "a.dcm", tags::SLICE_LOCATION);
         let open_before = app.tree_widget.open_ids().count();
-        press(&mut app, KeyCode::Char('m'));
-        press(&mut app, KeyCode::Tab);
+        open_series_multi_edit(&mut app);
         replace_field_text(&mut app, "7");
         let builds = app.tree_builds;
         press(&mut app, KeyCode::Enter);
@@ -7088,7 +7160,8 @@ mod tests {
             .map(|(id, _)| id)
             .unwrap();
         app.tree_widget.selected_id = header;
-        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(app.mode, Mode::MultiEdit(_)));
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::Char(' '));
@@ -7106,7 +7179,7 @@ mod tests {
         let mut app = multi_edit_app();
         press(&mut app, KeyCode::Char('2'));
         app.tree_widget.selected_id = app.tree_widget.root_id;
-        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('i'));
         let Mode::MultiEdit(multi_edit) = &mut app.mode else {
             panic!("multi-edit not opened");
         };
@@ -7146,12 +7219,11 @@ mod tests {
     }
 
     #[test]
-    fn multi_edit_is_refused_for_sequences_and_their_elements() {
+    fn sequences_and_their_elements_have_no_wider_scope() {
         let mut app = multi_edit_app();
         select_element(&mut app, "a.dcm", tags::REFERENCED_IMAGE_SEQUENCE);
-        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Char('i'));
         assert!(matches!(app.mode, Mode::Browse));
-        assert_eq!(status_text(&app), "no editable tag selected");
 
         let nested = app
             .tree_widget
@@ -7164,15 +7236,93 @@ mod tests {
             .map(|(id, _)| id)
             .unwrap();
         app.tree_widget.selected_id = nested;
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.edit_target.as_ref().is_some_and(|target| target.scopes.is_empty()));
+        assert!(!edit_popup_text(&mut app).contains("Scope"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Right);
+        assert!(matches!(app.mode, Mode::Edit(_)));
+    }
+
+    #[test]
+    fn edit_scope_row_widens_to_the_series_with_the_typed_value_and_applies_as_one_step() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "b.dcm", tags::MANUFACTURER);
+        press(&mut app, KeyCode::Char('i'));
+        let text = edit_popup_text(&mut app);
+        assert!(text.contains("Scope    This file   also: Series (4 files)"), "{text}");
+        replace_field_text(&mut app, "Typed");
+        press(&mut app, KeyCode::Tab);
+        assert!(edit_popup_text(&mut app).contains("‹ This file ›"));
+        press(&mut app, KeyCode::Char('l'));
+        let text = edit_popup_text(&mut app);
+        assert!(text.contains("Multi-Edit") && text.contains("Series (4 files)"), "{text}");
+        type_text(&mut app, "X");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert!(app.edit_target.is_none());
+        assert_eq!(values_of(&app, tags::MANUFACTURER), some(&["TypedX"; 4]));
+        assert_eq!(app.undo_stack.len(), 1);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(values_of(&app, tags::MANUFACTURER), some(&["Acme"; 4]));
+    }
+
+    #[test]
+    fn multi_edit_scope_back_to_this_file_returns_to_the_edit_popup() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "a.dcm", tags::PATIENT_NAME);
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Tab);
+        replace_field_text(&mut app, "Jane");
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Right);
+        assert!(matches!(app.mode, Mode::MultiEdit(_)));
+        assert!(edit_popup_text(&mut app).contains("Jane"));
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Left);
+        assert!(matches!(app.mode, Mode::Edit(_)));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(value_of(&app, "a.dcm", tags::PATIENT_NAME).as_deref(), Some("Doe^Jane"));
+        assert_eq!(value_of(&app, "b.dcm", tags::PATIENT_NAME).as_deref(), Some("Doe^John"));
+    }
+
+    #[test]
+    fn edit_on_a_series_node_opens_the_multi_edit_with_a_typed_tag() {
+        let mut app = multi_edit_app();
+        press(&mut app, KeyCode::Char('4'));
+        let series = app.tree_widget.nodes[app.tree_widget.root_id].children[0];
+        app.tree_widget.selected_id = series;
+        press(&mut app, KeyCode::Char('i'));
+        let text = edit_popup_text(&mut app);
+        assert!(text.contains("enter a tag as (gggg,eeee) or a keyword"), "{text}");
+        type_text(&mut app, "StationName");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "S1");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(values_of(&app, tags::STATION_NAME), some(&["S1"; 4]));
+    }
+
+    #[test]
+    fn m_no_longer_opens_the_multi_edit() {
+        let mut app = multi_edit_app();
+        select_element(&mut app, "a.dcm", tags::MANUFACTURER);
         press(&mut app, KeyCode::Char('m'));
         assert!(matches!(app.mode, Mode::Browse));
-        assert_eq!(status_text(&app), "multi-edit of elements inside sequences is not supported");
+        app.tree_widget.selected_id = app.tree_widget.root_id;
+        press(&mut app, KeyCode::Char('m'));
+        assert!(matches!(app.mode, Mode::Browse));
     }
 
     #[test]
     fn multi_edit_popup_hides_image_placement() {
         let mut app = shown_image_app();
-        press(&mut app, KeyCode::Char('m'));
+        app.tree_widget.selected_id = app.tree_widget.file_node("test.dcm").unwrap();
+        place(&mut app);
+        press(&mut app, KeyCode::Char('i'));
         assert!(matches!(app.mode, Mode::MultiEdit(_)));
         let hidden = place(&mut app);
         assert!(!hidden.contains("a=p") && hidden.contains("a=d,d=i,"), "{hidden:?}");

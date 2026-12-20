@@ -18,11 +18,11 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
       sharp full-resolution image after stop, no downscaling/errors inside tmux
 - [ ] Merge `i` and `m` into `i`: on an element the edit popup gets a scope choice (this file / series / study / subtree;
       wider scopes switch to the multi-edit form keeping the typed value); on nodes representing several files or tags `i`
-      opens the multi-edit; `m` removed (user tests before pushing) (in progress: dcmtagger-merge-edit-keys)
 - [ ] Modifications overview: revert a single change (`x`) or a whole file (`X`) from the popup as an undoable `BatchEditCmd` (see `docs/plans/modifications-overview.md`)
 
 ## Done
 
+opens the multi-edit; `m` removed (user tests before pushing)
 - [x] Image preview on a study or patient node: a grid of small thumbnails, one per contained series (middle slice each);
       needs thumbnail decoding/caching and multi-image Kitty placement; larger task, needs a plan
 - [x] Overview of all current modifications: a popup/mode listing per file the changed, added and removed elements

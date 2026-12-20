@@ -79,6 +79,8 @@ pub enum State {
     Editing,
     Canceled,
     Updated(TagElement),
+    /// A wider scope was chosen in the Scope row: its index in the scope labels and the value typed so far.
+    ChangeScope(usize, String),
 }
 
 #[derive(Debug)]
@@ -96,6 +98,9 @@ pub struct TagEdit {
     person_name: Option<PersonNameFields>,
     /// Why a PN value is edited as raw text.
     raw_person_name: Option<&'static str>,
+    /// Labels of the Scope row, "This file" first; empty without wider scopes.
+    scopes: Vec<String>,
+    scope_focused: bool,
 }
 
 impl TagEdit {
@@ -136,7 +141,81 @@ impl TagEdit {
             adding: false,
             person_name,
             raw_person_name,
+            scopes: Vec::new(),
+            scope_focused: false,
         }
+    }
+
+    /// Shows the Scope row if there is more than one label (the first is the current file).
+    pub fn with_scopes(mut self, labels: Vec<String>) -> Self {
+        if labels.len() > 1 {
+            self.scopes = labels;
+        }
+        self
+    }
+
+    /// Replaces the value with `text` (as typed, unvalidated), e.g. when returning from the multi-edit.
+    pub fn with_value(mut self, text: &str) -> Self {
+        if self.element.vr() == VR::PN {
+            match PersonNameFields::new(text) {
+                Ok(fields) => {
+                    self.person_name = Some(fields);
+                    self.raw_person_name = None;
+                }
+                Err(reason) => {
+                    self.person_name = None;
+                    self.raw_person_name = Some(reason);
+                }
+            }
+        }
+        let style = self.text_area.style();
+        self.text_area = TextArea::new(text.split('\n').map(str::to_string).collect());
+        self.text_area.move_cursor(ratatui_textarea::CursorMove::Bottom);
+        self.text_area.move_cursor(ratatui_textarea::CursorMove::End);
+        self.text_area.set_cursor_line_style(Style::default());
+        self.text_area.set_style(style);
+        self
+    }
+
+    fn typed_text(&self) -> String {
+        match &self.person_name {
+            Some(fields) => fields.value(),
+            None => self.text_area.lines().join("\n"),
+        }
+    }
+
+    /// Tab/BackTab cycle through the Scope row and the value field(s); returns `None` if the key is not handled here.
+    fn handle_scope_key(&mut self, key_event: KeyEvent) -> Option<State> {
+        let delta = match key_event.code {
+            KeyCode::Tab => 1,
+            KeyCode::BackTab => -1,
+            _ if !self.scope_focused => return None,
+            KeyCode::Esc => return Some(State::Canceled),
+            KeyCode::Enter | KeyCode::Char('\n' | '\r') => return Some(self.try_commit()),
+            KeyCode::Char('m') if is_ctrl_shortcut(key_event.modifiers) => return Some(self.try_commit()),
+            KeyCode::Right | KeyCode::Char('l' | ' ') => return Some(self.change_scope(1)),
+            KeyCode::Left | KeyCode::Char('h') => return Some(self.change_scope(self.scopes.len() - 1)),
+            _ => return Some(State::Editing),
+        };
+        let last = person_name::COMPONENTS - 1;
+        match (self.scope_focused, self.person_name.as_mut()) {
+            (true, Some(fields)) => {
+                fields.set_focus(if delta > 0 { 0 } else { last });
+                self.scope_focused = false;
+            }
+            (false, Some(fields)) if (delta > 0 && fields.focus() < last) || (delta < 0 && fields.focus() > 0) => fields.move_focus(delta),
+            _ => self.scope_focused = !self.scope_focused,
+        }
+        Some(State::Editing)
+    }
+
+    fn change_scope(&mut self, index: usize) -> State {
+        let value = self.typed_text();
+        if value.contains('\n') {
+            self.error_msg = Some("multi-line values can only be set in this file".to_string());
+            return State::Editing;
+        }
+        State::ChangeScope(index, value)
     }
 
     pub fn adding(mut self) -> Self {
@@ -149,6 +228,11 @@ impl TagEdit {
     /// - [`State::Updated`]  on (Alt+)Enter – carries the rebuilt [`TagElement`]
     /// - [`State::Editing`]  otherwise – key was forwarded to the text area
     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> State {
+        if !self.scopes.is_empty()
+            && let Some(state) = self.handle_scope_key(key_event)
+        {
+            return state;
+        }
         if let Some(fields) = self.person_name.as_mut() {
             return match key_event.code {
                 KeyCode::Esc => State::Canceled,
@@ -284,7 +368,8 @@ impl TagEdit {
 
         let error_rows = if self.error_msg.is_some() { 1u16 } else { 0 };
         let path_rows = if self.context.path_label.is_some() { 1u16 } else { 0 };
-        let popup_height = 2 + 4 + path_rows + error_rows + text_lines;
+        let scope_rows = if self.scopes.is_empty() { 0 } else { 1u16 };
+        let popup_height = 2 + 4 + path_rows + scope_rows + error_rows + text_lines;
         let popup_width = (area.width as f32 * 0.65) as u16;
         let popup_x = (area.width.saturating_sub(popup_width)) / 2;
         let popup_y = (area.height.saturating_sub(popup_height)) / 2;
@@ -300,8 +385,14 @@ impl TagEdit {
 
         let confirm_key = if is_multiline { "alt+enter" } else { "enter" };
         let mut hints = vec![(confirm_key, "confirm"), ("esc", "cancel")];
-        if self.person_name.is_some() {
-            hints.insert(1, ("tab/↑/↓", "component"));
+        match (self.person_name.is_some(), self.scopes.is_empty()) {
+            (true, true) => hints.insert(1, ("tab/↑/↓", "component")),
+            (true, false) => hints.splice(1..1, [("tab", "field"), ("↑/↓", "component")]).for_each(drop),
+            (false, false) => hints.insert(1, ("tab", "scope")),
+            (false, true) => {}
+        }
+        if self.scope_focused {
+            hints.insert(1, ("←/→ h/l", "widen"));
         }
         let outer_block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -321,6 +412,7 @@ impl TagEdit {
             Constraint::Length(1), // element
             Constraint::Length(1), // name
             Constraint::Length(1), // vr
+            Constraint::Length(scope_rows),
         ];
         if self.error_msg.is_some() {
             constraints.push(Constraint::Length(1)); // error
@@ -328,7 +420,7 @@ impl TagEdit {
         constraints.push(Constraint::Length(text_lines)); // input
 
         let rows = Layout::vertical(constraints).split(inner_area);
-        let (path_row, rows) = (rows[0], &rows[1..]);
+        let (path_row, scope_row, rows) = (rows[0], rows[5], [&rows[1..5], &rows[6..]].concat());
 
         let label = |text: &'static str| Span::styled(text, theme::muted());
         let value = |text: String| Span::styled(text, Style::default().fg(theme::FG));
@@ -353,6 +445,9 @@ impl TagEdit {
             Span::styled(self.vr_hint(), theme::muted()),
         ])
         .render(rows[3], buf);
+        if !self.scopes.is_empty() {
+            self.render_scope_row(scope_row, buf);
+        }
 
         // Optional error msg row
         let input_row_idx = if let Some(err) = &self.error_msg {
@@ -366,7 +461,7 @@ impl TagEdit {
             let field_rows = Layout::vertical([Constraint::Length(1); person_name::COMPONENTS]).split(rows[input_row_idx]);
             for (i, &row) in field_rows.iter().enumerate() {
                 let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(row);
-                let focused = fields.focus() == i;
+                let focused = !self.scope_focused && fields.focus() == i;
                 let style = if focused { theme::accent() } else { theme::muted() };
                 Span::styled(person_name::LABELS[i], style).render(label_col, buf);
                 fields.render_field(i, input_col, buf, focused);
@@ -375,7 +470,30 @@ impl TagEdit {
         }
         let [label_col, input_col] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(rows[input_row_idx]);
         label("Value    ").render(label_col, buf);
-        self.text_area.render(input_col, buf);
+        if self.scope_focused {
+            let mut text_area = self.text_area.clone();
+            text_area.set_cursor_style(text_area.style());
+            text_area.render(input_col, buf);
+        } else {
+            self.text_area.render(input_col, buf);
+        }
+    }
+
+    fn render_scope_row(&self, area: Rect, buf: &mut Buffer) {
+        let label_style = if self.scope_focused { theme::accent() } else { theme::muted() };
+        let value_style = Style::default().fg(theme::FG);
+        let mut spans = vec![Span::styled("Scope    ", label_style)];
+        if self.scope_focused {
+            spans.extend([
+                Span::styled("‹ ", theme::accent()),
+                Span::styled(self.scopes[0].clone(), value_style),
+                Span::styled(" ›", theme::accent()),
+            ]);
+        } else {
+            spans.push(Span::styled(self.scopes[0].clone(), value_style));
+        }
+        spans.push(Span::styled(format!("   also: {}", self.scopes[1..].join(" · ")), theme::muted()));
+        Line::from(spans).render(area, buf);
     }
 
     fn try_commit(&mut self) -> State {
@@ -2272,5 +2390,64 @@ mod tests {
         let value = read_back.element(tags::PATIENT_NAME).unwrap().to_str().unwrap().into_owned();
         assert_eq!(value.trim_end(), "Doe^John^Q^Dr");
         assert_eq!(components(&name_edit(&value)), ["Doe", "John", "Q", "Dr", ""]);
+    }
+
+    fn scoped(elem: &TagElement) -> TagEdit {
+        TagEdit::new(elem).with_scopes(vec![
+            "This file".to_string(),
+            "Series (3 files)".to_string(),
+            "Study (5 files)".to_string(),
+        ])
+    }
+
+    #[test]
+    fn test_scope_row_hands_the_typed_value_to_a_wider_scope() {
+        let elem = DataElement::new(tags::MANUFACTURER, VR::LO, PrimitiveValue::from("Acme"));
+        let mut edit = scoped(&elem);
+        type_text(&mut edit, "X");
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Right)), State::Editing));
+        edit.handle_key_event(key(KeyCode::Tab));
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Char('q'))), State::Editing));
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Left)), State::ChangeScope(2, value) if value == "AcmeX"));
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Char('l'))), State::ChangeScope(1, _)));
+        edit.handle_key_event(key(KeyCode::BackTab));
+        type_text(&mut edit, "Y");
+        assert_eq!(updated_value(edit.handle_key_event(key(KeyCode::Enter))), "AcmeXY");
+
+        assert!(TagEdit::new(&elem).with_scopes(vec!["This file".to_string()]).scopes.is_empty());
+    }
+
+    #[test]
+    fn test_scope_row_with_person_name_components() {
+        let elem = DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("Doe^John"));
+        let mut edit = scoped(&elem);
+        edit.handle_key_event(key(KeyCode::BackTab));
+        assert!(edit.scope_focused);
+        edit.handle_key_event(key(KeyCode::BackTab));
+        assert_eq!((edit.scope_focused, edit.person_name.as_ref().unwrap().focus()), (false, 4));
+        edit.handle_key_event(key(KeyCode::Tab));
+        assert!(edit.scope_focused);
+        edit.handle_key_event(key(KeyCode::Tab));
+        edit.handle_key_event(key(KeyCode::Down));
+        type_text(&mut edit, "ny");
+        edit.handle_key_event(key(KeyCode::BackTab));
+        edit.handle_key_event(key(KeyCode::BackTab));
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Right)), State::ChangeScope(1, value) if value == "Doe^Johnny"));
+
+        let edit = scoped(&elem).with_value("Roe^Jane^^Dr");
+        assert_eq!(edit.person_name.as_ref().unwrap().value(), "Roe^Jane^^Dr");
+    }
+
+    #[test]
+    fn test_multi_line_values_stay_in_this_file() {
+        let elem = DataElement::new(tags::IMAGE_COMMENTS, VR::LT, PrimitiveValue::from("one"));
+        let mut edit = scoped(&elem);
+        edit.handle_key_event(key(KeyCode::Enter));
+        type_text(&mut edit, "two");
+        edit.handle_key_event(key(KeyCode::Tab));
+        assert!(matches!(edit.handle_key_event(key(KeyCode::Right)), State::Editing));
+        assert_eq!(edit.error_msg.as_deref(), Some("multi-line values can only be set in this file"));
+        let edit = scoped(&elem).with_value("a\nb");
+        assert_eq!(edit.text_area.lines(), ["a", "b"]);
     }
 }

@@ -29,6 +29,8 @@ const LABEL_WIDTH: u16 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
+    /// The file of the element the single edit popup was opened for; choosing it returns to that popup.
+    ThisFile,
     Series,
     Study,
     Subtree,
@@ -39,6 +41,7 @@ pub enum Scope {
 impl Scope {
     fn label(self) -> &'static str {
         match self {
+            Scope::ThisFile => "This file",
             Scope::Series => "Series",
             Scope::Study => "Study",
             Scope::Subtree => "Subtree",
@@ -57,6 +60,28 @@ impl ScopeOption {
     pub fn new(scope: Scope, files: Vec<String>) -> Self {
         Self { scope, files }
     }
+
+    pub fn label(&self) -> String {
+        match self.scope {
+            Scope::ThisFile => self.scope.label().to_string(),
+            scope => format!("{} ({} file{})", scope.label(), self.files.len(), plural(self.files.len())),
+        }
+    }
+}
+
+/// Drops options whose file set equals that of an earlier option.
+pub fn unique_scopes(scopes: Vec<ScopeOption>) -> Vec<ScopeOption> {
+    let mut unique: Vec<ScopeOption> = Vec::new();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for option in scopes {
+        let mut files = option.files.clone();
+        files.sort_unstable();
+        if !seen.contains(&files) {
+            seen.push(files);
+            unique.push(option);
+        }
+    }
+    unique
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,6 +494,8 @@ pub enum State {
     Editing,
     Canceled,
     Apply(BatchEditCmd),
+    /// The scope was set to [`Scope::ThisFile`]; carries the value typed so far.
+    ThisFile(String),
 }
 
 #[derive(Debug)]
@@ -510,19 +537,6 @@ fn text_of(text_area: &TextArea) -> String {
 impl MultiEdit {
     /// `element`: the selected element (or the first of a tag header); `None` lets the user type the tag.
     pub fn new(element: Option<&TagElement>, scopes: Vec<ScopeOption>, data: &DicomData) -> Self {
-        let mut unique_scopes: Vec<ScopeOption> = Vec::new();
-        for option in scopes {
-            let mut files = option.files.clone();
-            files.sort_unstable();
-            let duplicate = unique_scopes.iter().any(|other| {
-                let mut other_files = other.files.clone();
-                other_files.sort_unstable();
-                other_files == files
-            });
-            if !duplicate {
-                unique_scopes.push(option);
-            }
-        }
         let initial_value = element.map(dicom::get_editable_value_string).unwrap_or_default();
         let initial_value = initial_value.lines().next().unwrap_or_default().trim();
         let target = match element {
@@ -545,7 +559,7 @@ impl MultiEdit {
             tag_choice: 0,
             focus: if element.is_none() { Field::Tag } else { Field::Mode },
             target,
-            scopes: unique_scopes,
+            scopes: unique_scopes(scopes),
             scope_index: 0,
             mode: ValueMode::Same,
             order: Order::InstanceNumber,
@@ -563,6 +577,22 @@ impl MultiEdit {
         multi_edit.sync_person_name();
         multi_edit.update_preview(data);
         multi_edit
+    }
+
+    /// Opened from the single edit popup: starts with `scope_index` and the value typed there, focus on the value.
+    pub fn continuing_edit(mut self, scope_index: usize, value: &str, data: &DicomData) -> Self {
+        self.scope_index = scope_index.min(self.scopes.len().saturating_sub(1));
+        self.value = text_area(value);
+        self.person_name = None;
+        self.raw_person_name = None;
+        self.sync_person_name();
+        self.focus = self.value_fields()[0];
+        if let (Field::NamePart(part), Some(fields)) = (self.focus, self.person_name.as_mut()) {
+            fields.set_focus(part);
+        }
+        self.prefill_multi_valued_sequence(data);
+        self.update_preview(data);
+        self
     }
 
     /// For a multi-valued numeric target: Start is the value of the first file in sequence order, Step zeros.
@@ -736,6 +766,13 @@ impl MultiEdit {
                     self.update_target(data);
                 }
             }
+        }
+        if self
+            .scopes
+            .get(self.scope_index)
+            .is_some_and(|option| option.scope == Scope::ThisFile)
+        {
+            return State::ThisFile(self.value_text());
         }
         self.update_preview(data);
         State::Editing
@@ -1021,16 +1058,7 @@ impl MultiEdit {
                 (None, Ok(target)) => target_line(target).render(value_area, buf),
                 (None, Err(_)) => {}
             },
-            Field::Scope => {
-                let option = &self.scopes[self.scope_index];
-                choice(format!(
-                    "{} ({} file{})",
-                    option.scope.label(),
-                    option.files.len(),
-                    plural(option.files.len())
-                ))
-                .render(value_area, buf)
-            }
+            Field::Scope => choice(self.scopes[self.scope_index].label()).render(value_area, buf),
             Field::Mode => choice(self.mode.label().to_string()).render(value_area, buf),
             Field::Order => choice(self.order.label().to_string()).render(value_area, buf),
             Field::AddMissing => choice(if self.add_missing { "[x]" } else { "[ ]" }.to_string()).render(value_area, buf),
