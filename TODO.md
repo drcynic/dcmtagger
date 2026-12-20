@@ -11,8 +11,8 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Support editing of all tag types (larger task, sub-items from code analysis of `tag_edit.rs`, to be refined):
   - [ ] Binary VRs (`OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `UN`), currently blocked
   - [ ] Sequences (`SQ`), currently blocked
-  - [ ] Multi-valued elements (VM > 1, backslash-separated); an edit currently turns `["A","B"]` into the single string `"A\B"`
-  - [ ] Validation for `IS` (currently plain single-line text)
+  - [ ] Multi-valued string elements (VM > 1, backslash-separated); an edit turns `["A","B"]` into the single string `"A\B"`
+        (numeric VRs and `IS`/`DS` already support `\`-separated values)
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
@@ -20,15 +20,15 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Replace the crude 8-bit reduction (`v / 16`) with proper window/level
 - [ ] Multi-frame support in image preview
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
-- [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text
-- [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups
-- [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX`
-- [ ] Browse footer hints do not mention how to quit (`q`/`Esc`)
-- [ ] Search mode is left silently when the search text is deleted completely
+- [ ] Multiline edit: cursor starts at the end of the first line instead of the end of the text (in progress: dcmtagger-cursor-multiline)
+- [ ] `tree_sorted_by_tag`: group nodes are created before the `min_diff` check, so sort order `3` can show empty groups (in progress: dcmtagger-tag-tree-groups)
+- [ ] `tree_sorted_by_tag`: `field_width` uses `max_length`, which can be the undefined length `u32::MAX` (in progress: dcmtagger-tag-tree-width)
+- [ ] Browse footer hints do not mention how to quit (`q`/`Esc`) (in progress: dcmtagger-footer-quit-hint)
+- [ ] Search mode is left silently when the search text is deleted completely (in progress: dcmtagger-search-exit)
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
-- [ ] `AT` (attribute tag) values are edited and saved as strings (same corruption risk as numeric VRs had); parse `(gggg,eeee)` or block editing
+- [ ] `AT` (attribute tag) values are edited and saved as strings (same corruption risk as numeric VRs had); parse `(gggg,eeee)` or block editing (in progress: dcmtagger-at-edit)
 - [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies)
-- [ ] Distinct-value counting (`num_distinct_values_and_max_length_by_tag`) uses the display string, so values differing only after
+- [ ] Distinct-value counting (`num_distinct_values_and_max_length_by_tag`) uses the display string, so values differing only after (in progress: dcmtagger-distinct-values)
       77 chars or in line-break style count as equal
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Help overlay lines do not wrap and are cut off in narrow terminals
@@ -36,6 +36,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Validation for `IS` (done with the numeric VR edit fix)
 - [x] Editing a numeric binary VR (`US`, `UL`, `SS`, `SL`, `FL`, `FD`, …) stores the new value as a string `PrimitiveValue`;
       it must be parsed into the matching numeric type (risk of corrupt files)
 - [x] Set `shown_image_id` so the image is not re-uploaded every frame (also fixes the message in `toggle_images`); also hide the
