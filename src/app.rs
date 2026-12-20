@@ -169,6 +169,9 @@ impl<'a> App<'a> {
 
         let mut tree_widget = dicom_data.tree_sorted_by_filename();
         tree_widget.open(tree_widget.root_id);
+        if let Some(&first_child) = tree_widget.nodes.get(tree_widget.root_id).and_then(|root| root.children.first()) {
+            tree_widget.selected_id = first_child;
+        }
         let mut status = StatusLine::default();
         if let Some(message) = dicom_data.skipped_files_message() {
             status.set(StatusLevel::Warning, message);
@@ -1822,6 +1825,27 @@ mod tests {
     }
 
     #[test]
+    fn new_app_selects_the_first_file_so_its_image_is_shown() {
+        let app = App::new(AppParameter {
+            input_path: "testdata".to_string(),
+            debug: false,
+            skip_pixel_data: false,
+        })
+        .unwrap();
+        assert_eq!(app.tree_widget.nodes[app.tree_widget.selected_id].text, "test.dcm");
+        assert_eq!(app.selected_file(), Some("test.dcm"));
+
+        let app = App::new(AppParameter {
+            input_path: "testdata/test2.dcm".to_string(),
+            debug: false,
+            skip_pixel_data: false,
+        })
+        .unwrap();
+        assert_ne!(app.tree_widget.selected_id, app.tree_widget.root_id);
+        assert_eq!(app.selected_file(), Some("test2.dcm"));
+    }
+
+    #[test]
     fn tab_enters_image_mode_only_when_an_image_is_shown() {
         let mut app = App::default();
         press(&mut app, KeyCode::Tab);
@@ -2157,6 +2181,7 @@ mod tests {
         })
         .unwrap();
         assert!(!app.has_uploaded_image());
+        app.tree_widget.selected_id = app.tree_widget.root_id;
 
         let mut out = Vec::new();
         app.update_image(&mut out);
