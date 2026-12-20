@@ -27,12 +27,12 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Move a series to another patient/study (rewrite patient/study attributes of all its files as one undoable command); needs a plan (concept: `docs/plans/move-series.md`)
 - [ ] Performance B (later, only if A is not enough): build file subtrees / tag header children lazily on first open
       (sort switch and layout rebuild < 20 ms independent of element count); affects expand, search, anchors, undo refresh
-- [ ] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`) (in progress: dcmtagger-send-p1)
 - [ ] Compressed decode phase 2: JPEG 2000 / HTJ2K via `openjpeg-sys` behind default-on feature `jpeg2000`, YBR_ICT/YBR_RCT (`docs/plans/compressed-decode.md`)
 - [ ] Compressed decode phase 3 (optional): JPEG-LS (CharLS) and JPEG XL (`jxl-oxide`); 12-bit JPEG Extended needs another decoder
 
 ## Done
 
+- [x] DICOM send phase 1: plain C-STORE/C-ECHO, receivers from config, send popup (`docs/plans/dicom-send.md`)
 - [x] Decode compressed transfer syntaxes, phase 1: RLE, JPEG Baseline/Extended 8-bit/Lossless via own `pixel_codec` layer (concept: `docs/plans/compressed-decode.md`)
 - [x] Edit all tag types, phases A + C: string VR validation and multi-values, binary VRs (`docs/plans/edit-all-tag-types.md`)
 - [x] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes) (concept: `docs/plans/visible-nodes-performance.md`)

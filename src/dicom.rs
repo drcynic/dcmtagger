@@ -297,7 +297,6 @@ impl DicomData {
         self.datasets_by_filename.len()
     }
 
-    #[cfg(test)]
     pub fn dataset_keys(&self) -> impl Iterator<Item = &str> {
         self.datasets_by_filename.keys().map(String::as_str)
     }
@@ -321,6 +320,15 @@ impl DicomData {
         let path = fs::canonicalize(self.file_path(key))?;
         let full = dicom_object::open_file(&path)?;
         Ok(with_pixel_data_of(header, &full))
+    }
+
+    /// `full_dataset`, refusing if the file changed on disk since it was loaded or last saved.
+    pub fn full_dataset_checked(&self, key: &str) -> Result<FileDicomObject<InMemDicomObject>> {
+        let path = fs::canonicalize(self.file_path(key))?;
+        if self.file_stamps.get(key) != Some(&file_stamp(&path)?) {
+            bail!("changed on disk since loading");
+        }
+        self.full_dataset(key)
     }
 
     /// Writes the file `key` (header from memory, the rest from disk) atomically over its original, refusing if the

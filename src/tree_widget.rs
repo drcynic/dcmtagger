@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::dicom::TagSource;
@@ -655,6 +655,21 @@ impl TreeWidget {
         } else {
             vec![]
         }
+    }
+
+    /// Keys of the files at or below `node_id`: file nodes (not descended into) and nodes with a source.
+    pub fn files_below(&self, node_id: Id) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            if let Some(file) = node.file.as_ref().or(node.source.as_ref().map(|source| &source.filename)) {
+                files.insert(file.to_string());
+            } else {
+                stack.extend(&node.children);
+            }
+        }
+        files
     }
 }
 

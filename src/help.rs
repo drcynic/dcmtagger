@@ -182,6 +182,7 @@ const fn raw_help_text() -> &'static str {
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
   i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
   w                    - Save modified files
+  s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
   r                    - Redo last edit
   I                    - Toggle image display (Kitty graphics protocol)
@@ -242,6 +243,15 @@ Image:
   ,/.                  - Previous/next frame; slower/faster while playing
   Home/End             - First/last frame
   Tab/Esc              - Leave image mode
+
+Send:
+  j/k/↑/↓              - Select the receiver (the last used one is preselected)
+  Tab/shift+Tab        - Next/previous scope: selected file, selected node, modified files, all files
+  Enter                - Send the scope to the selected receiver
+  t                    - Test the selected receiver (C-ECHO)
+  r                    - Show the results of the last send
+  x                    - Cancel the running send (progress view)
+  Esc/q                - Close (a running send continues, s shows its progress)
 
 Help:
   j/↓                  - Scroll down

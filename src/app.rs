@@ -25,6 +25,8 @@ use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, DecodedImage, FrameCache, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, Window};
+use crate::receivers::ConfigPaths;
+use crate::send_popup::{self, SendAction, SendPopup, SendState};
 use crate::status::{StatusLevel, StatusLine};
 use crate::tag_edit::{self, EditContext, TagEdit};
 use crate::theme;
@@ -49,6 +51,7 @@ enum Mode {
     Search,
     Edit(Box<TagEdit>),
     Image,
+    Send(Box<SendPopup>),
 }
 
 const ZOOM_STEP: f64 = 1.25;
@@ -334,6 +337,7 @@ pub struct App<'a> {
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
+    send: SendState,
 }
 
 impl<'a> App<'a> {
@@ -376,6 +380,7 @@ impl<'a> App<'a> {
             self.advance_playback(Instant::now());
             terminal.draw(|frame| self.draw(frame))?;
             self.receive_prebuilt_trees();
+            self.receive_send_events();
             self.handle_events()?;
         }
         if self.has_uploaded_image() {
@@ -405,6 +410,10 @@ impl<'a> App<'a> {
 
     fn app_title(&self) -> Line<'static> {
         let mut spans = vec![];
+        if let Some(chip) = self.send.title_chip() {
+            spans.push(Span::styled(chip, Style::default().fg(theme::VALUE)));
+            spans.push(Span::styled("─", theme::accent()));
+        }
         if !self.modified_files.is_empty() {
             spans.push(Span::styled(
                 format!(" ● {} modified ", self.modified_files.len()),
@@ -429,6 +438,7 @@ impl<'a> App<'a> {
                 ("1-4", "sort"),
                 ("u/r", "undo/redo"),
                 ("w", "save"),
+                ("s", "send"),
                 ("I", "image"),
                 ("?", "help"),
                 ("Q", "quit"),
@@ -436,6 +446,7 @@ impl<'a> App<'a> {
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
+            Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
             Mode::Image => {
                 image_hints = [
                     ("h/j/k/l", "pan"),
@@ -524,6 +535,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('4') => self.sort_by_study(),
                 KeyCode::Char('Q') => self.quit(quit_confirmed),
                 KeyCode::Char('w') => self.save_modified_files(),
+                KeyCode::Char('s') => self.open_send_popup(),
                 KeyCode::Char('?') => self.show_help(),
                 KeyCode::Char('/') => {
                     self.mode = Mode::Search;
@@ -636,6 +648,10 @@ impl<'a> App<'a> {
                 }
                 tag_edit::State::Editing => {}
             },
+            Mode::Send(ref mut popup) => {
+                let action = popup.handle_key_event(key_event, self.send.job.as_ref());
+                self.apply_send_action(action);
+            }
             Mode::Help(ref mut help_overlay) => match key_event.code {
                 KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Esc => self.hide_help(),
                 KeyCode::Up | KeyCode::Char('k') => help_overlay.scroll_up(),
@@ -653,7 +669,7 @@ impl<'a> App<'a> {
                 self.apply_search_text_edit(modified);
             }
             Mode::Edit(ref mut tag_edit) => tag_edit.handle_paste(text),
-            Mode::Browse | Mode::Help(_) | Mode::Image => {}
+            Mode::Browse | Mode::Help(_) | Mode::Image | Mode::Send(_) => {}
         }
     }
 
@@ -1246,6 +1262,11 @@ impl<'a> App<'a> {
     }
 
     fn quit(&mut self, confirmed: bool) {
+        if !confirmed && self.send.is_sending() {
+            self.warn("Sending in progress, press Q again to cancel and quit");
+            self.quit_confirmation_pending = true;
+            return;
+        }
         if !confirmed && !self.modified_files.is_empty() {
             self.warn(format!(
                 "{} modified file(s) not saved. Press Q again to discard changes and quit, w to save",
@@ -1258,6 +1279,10 @@ impl<'a> App<'a> {
     }
 
     fn save_modified_files(&mut self) {
+        if self.send.is_sending() {
+            self.info("Wait for the send to finish (s shows progress)");
+            return;
+        }
         if self.modified_files.is_empty() {
             self.info("No modified files to save");
             return;
@@ -1589,7 +1614,7 @@ impl<'a> App<'a> {
 
     /// Kitty images are drawn above the text, so they would cover the help overlay and the edit popup.
     fn image_covered_by_overlay(&self) -> bool {
-        matches!(self.mode, Mode::Help(_) | Mode::Edit(_))
+        matches!(self.mode, Mode::Help(_) | Mode::Edit(_) | Mode::Send(_))
     }
 
     fn place_image(&mut self, out: &mut impl io::Write, image_area: Rect) {
@@ -1645,6 +1670,66 @@ impl<'a> App<'a> {
     }
 }
 
+impl<'a> App<'a> {
+    pub fn with_config_paths(mut self, paths: Option<ConfigPaths>) -> Self {
+        self.send.paths = paths;
+        self
+    }
+
+    fn send_scopes(&self) -> Vec<send_popup::Scope> {
+        let tree = &self.tree_widget;
+        let below_selected = tree.files_below(tree.selected_id);
+        send_popup::scopes(
+            self.selected_file(),
+            below_selected,
+            &self.modified_files,
+            self.dicom_data.dataset_keys(),
+        )
+    }
+
+    fn open_send_popup(&mut self) {
+        let scopes = self.send_scopes();
+        self.mode = Mode::Send(Box::new(self.send.popup(scopes)));
+    }
+
+    fn apply_send_action(&mut self, action: SendAction) {
+        let warning = match action {
+            SendAction::None => None,
+            SendAction::Close => {
+                self.mode = Mode::Browse;
+                None
+            }
+            SendAction::Cancel => {
+                self.send.cancel();
+                None
+            }
+            SendAction::Echo(receiver) => {
+                self.info(format!("{}: echo…", receiver.name));
+                self.send.start_echo(receiver)
+            }
+            SendAction::Send(receiver, keys) => {
+                if let Mode::Send(popup) = &mut self.mode {
+                    popup.show_progress();
+                }
+                self.send.start(receiver, self.dicom_data.clone(), keys)
+            }
+        };
+        if let Some(warning) = warning {
+            self.warn(format!("Cannot remember the receiver: {warning}"));
+        }
+    }
+
+    fn receive_send_events(&mut self) {
+        for (level, text) in self.send.poll() {
+            self.set_status(level, text);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "app_send_tests.rs"]
+mod send_tests;
+
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.cell_ratio = Some(kitty_image::cell_ratio(crossterm::terminal::window_size().ok()));
@@ -1699,6 +1784,7 @@ impl<'a> Widget for &mut App<'a> {
         match self.mode {
             Mode::Help(ref mut help_overlay) => help_overlay.render(area, buf),
             Mode::Edit(ref mut tag_edit) => tag_edit.render(area, buf),
+            Mode::Send(ref mut popup) => popup.render(area, buf, &self.send),
             _ => {}
         }
 

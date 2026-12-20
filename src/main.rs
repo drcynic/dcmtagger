@@ -1,9 +1,12 @@
 mod app;
 mod app_cmd;
 mod dicom;
+mod dimse;
 mod help;
 mod kitty_image;
 mod pixel_codec;
+mod receivers;
+mod send_popup;
 mod status;
 mod tag_edit;
 mod theme;
@@ -16,6 +19,7 @@ use ratatui::crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
 };
+use receivers::ConfigPaths;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -28,7 +32,9 @@ fn main() -> anyhow::Result<()> {
     let dicom_data = load_with_progress(Path::new(&args.input_path))?;
     let mut terminal = ratatui::init();
     enable_bracketed_paste();
-    let app_result = App::new(args, dicom_data).run(&mut terminal);
+    let app_result = App::new(args, dicom_data)
+        .with_config_paths(ConfigPaths::from_env())
+        .run(&mut terminal);
     disable_bracketed_paste();
     ratatui::restore();
     app_result.map_err(|e| anyhow::Error::from(e).context("app error"))

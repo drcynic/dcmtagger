@@ -14,9 +14,12 @@ dicom-dictionary-std = "0.8.1"
 dicom-encoding = "0.8.2"
 dicom-object = "0.8.2"
 dicom-transfer-syntax-registry = "0.8.2"
+dicom-ul = "0.10"
 jpeg-decoder = "0.3"
 ratatui = "0.29.0"
+serde = { version = "1", features = ["derive"] }
 slotmap = "1.0.7"
+toml = "1"
 tui-textarea = "0.7.0"
 
 [dev-dependencies]

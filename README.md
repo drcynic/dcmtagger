@@ -28,6 +28,7 @@ and reported. Only the headers are kept in memory; the pixel data of a file is r
   4                    - Sort tree by patient/study/series (compact); press again to toggle all levels
   i                    - Edit selected tag (orders 1 and 4; no pixel data or sequences; binary max 4096 bytes)
   w                    - Save modified files
+  s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
   r                    - Redo last edit
   I                    - Toggle image display (Kitty graphics protocol)
@@ -111,6 +112,21 @@ and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "I
   Tab/Esc              - Leave image mode
 ```
 
+### Send
+
+`s` opens the send popup (see [Sending to DICOM receivers](#sending-to-dicom-receivers)). The last used receiver and the
+selected node (or else the selected file) are preselected, so a single `Enter` starts sending.
+
+```
+  j/k/↑/↓              - Select the receiver (the last used one is preselected)
+  Tab/shift+Tab        - Next/previous scope: selected file, selected node, modified files, all files
+  Enter                - Send the scope to the selected receiver
+  t                    - Test the selected receiver (C-ECHO)
+  r                    - Show the results of the last send
+  x                    - Cancel the running send (progress view)
+  Esc/q                - Close (a running send continues, s shows its progress)
+```
+
 ### Help
 
 ```
@@ -118,3 +134,40 @@ and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "I
   k/↑                  - Scroll up
   ?/q/Esc              - Close help
 ```
+
+## Sending to DICOM receivers
+
+dcmtagger sends files to DICOM storage SCPs (storescp, Orthanc, a PACS, …) with C-STORE and tests them with C-ECHO.
+It sends what you see: the header in memory, edited or not, plus the pixel data from disk; saving first is not needed.
+A file that changed on disk since it was loaded is not sent. Files are sent one after the other in the background; the
+title shows the progress (`⇡ 12/200 → Orthanc local`), and the result goes to the status line. While a send runs, `w`
+is blocked and `Q` asks for confirmation.
+
+The stored transfer syntax is proposed first; uncompressed data can also be re-encoded to Explicit or Implicit VR Little
+Endian if the receiver does not accept it. Compressed data is only sent as it is.
+
+Receivers are read from a TOML file: `$DCMTAGGER_CONFIG`, else `$XDG_CONFIG_HOME/dcmtagger/config.toml`, else
+`~/.config/dcmtagger/config.toml` (also on macOS). The file is only read; edit it by hand. The last used receiver is
+remembered in `state.toml` next to it. Invalid receivers are listed with the reason in the send popup, the others can
+still be used.
+
+```toml
+calling_ae_title = "DCMTAGGER"         # default for all receivers (default DCMTAGGER)
+
+[[receiver]]
+name = "Orthanc local"                 # unique, shown in the popup
+ae_title = "ORTHANC"                   # called AE title
+host = "127.0.0.1"
+port = 4242
+# calling_ae_title = "OTHER"           # optional per-receiver override
+# timeout_secs = 30                    # connect/read/write timeout, default 30
+# max_pdu = 16384                      # optional maximum PDU length we accept
+
+[[receiver]]
+name = "PACS"
+ae_title = "PACS"
+host = "pacs.example.org"
+port = 104
+```
+
+TLS (`tls = "tls"` or `"mtls"`) is not supported yet; such receivers are rejected with "TLS not supported yet".

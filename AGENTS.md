@@ -52,7 +52,8 @@ cargo test
 ## Dependencies (Cargo.toml)
 
 `ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
-`jpeg-decoder 0.3` (JPEG decoding); dev: `jpeg-encoder 0.6` (JPEG test data).
+`jpeg-decoder 0.3` (JPEG decoding), `dicom-ul 0.10` (sync association API for C-STORE/C-ECHO; pulls in a second dicom 0.10 core/encoding/registry, only UID strings and bytes cross the
+boundary), `serde` + `toml` (receiver config and state file); dev: `jpeg-encoder 0.6` (JPEG test data).
 
 ## Architecture
 
@@ -60,6 +61,7 @@ cargo test
 src/
 ├── main.rs          Entry point: parse CLI, load data (progress on stderr), ratatui::init, bracketed paste (also disabled from the panic hook), App::run, restore
 ├── app.rs           App state, modes, key handling, rendering (tree, image panel, footer), undo/redo, image/cine state
+├── app_send_tests.rs Tests of the send integration (child module of app, kept out of app.rs to limit merge conflicts)
 ├── app_cmd.rs       Command pattern: trait AppCmd, TagEditCmd, MacroCmd (prepared, unused)
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
@@ -67,6 +69,9 @@ src/
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
+├── receivers.rs     Receiver config (TOML, read-only, validation), config/state paths, last used receiver in state.toml
+├── dimse.rs         C-STORE/C-ECHO over dicom-ul (no UI); in-process test SCP under #[cfg(test)]
+├── send_popup.rs    Send popup (receiver, scope, progress/results), SendJob/EchoJob background threads, SendState
 ├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache and Kitty graphics protocol output
 └── pixel_codec.rs   Decompression of encapsulated pixel data: frame → fragment mapping, RLE (own decoder), JPEG (jpeg-decoder)
 ```
@@ -76,7 +81,7 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
   orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
-- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image`.
+- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `Image` | `Send(Box<SendPopup>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
@@ -150,6 +155,11 @@ src/
 7. Status: `App::debug`/`info`/`warn`/`error` set `StatusLine`; the footer shows the latest non-debug message, debug messages
    (key/navigation traces) only with `-d/--debug`. Cleared on the next key press in browse/image mode.
 8. Bracketed paste: `Event::Paste` goes to the search line (first line only) or the edit popup; ignored elsewhere.
+9. Send: `s` opens `Mode::Send`; receivers come from `receivers::load` (path from `ConfigPaths::from_env`, set in `main.rs` via
+   `App::with_config_paths`; tests pass explicit temp paths), the last used receiver from `state.toml`. Scopes: selected file, selected node
+   (`TreeWidget::files_below`), modified, all. `Enter` starts a `SendJob` on a `DicomData` clone (edits in memory are sent,
+   `full_dataset_checked` refuses files changed on disk); `App::run` polls it via `receive_send_events`. While sending, the title shows a
+   chip, `w` is blocked and `Q` needs a second press. TLS receivers are rejected for now.
 
 ### Image Display (`kitty_image.rs`, `App::update_image` / `place_image`)
 
