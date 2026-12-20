@@ -474,12 +474,8 @@ impl<'a> App<'a> {
 
         let mut tree_widget = SortOrder::Filename.build_tree(&dicom_data);
         tree_widget.open(tree_widget.root_id);
-        let first_file_or_child = tree_widget
-            .first_file_node()
-            .or_else(|| tree_widget.nodes.get(tree_widget.root_id)?.children.first().copied());
-        if let Some(id) = first_file_or_child {
-            tree_widget.open(tree_widget.nodes[id].parent_id.unwrap_or(tree_widget.root_id));
-            tree_widget.selected_id = id;
+        if let Some(&first_child) = tree_widget.nodes.get(tree_widget.root_id).and_then(|root| root.children.first()) {
+            tree_widget.selected_id = first_child;
         }
         let mut status = StatusLine::default();
         if let Some(message) = dicom_data.skipped_files_message() {
@@ -5753,17 +5749,15 @@ mod tests {
     }
 
     #[test]
-    fn new_app_selects_the_first_nested_file_with_its_ancestors_open() {
+    fn new_app_expands_only_the_top_level_and_selects_its_first_node() {
         let (app, _dir) = nested_app("first");
         let tree = &app.tree_widget;
-        assert_eq!(tree.nodes[tree.selected_id].text, "test2.dcm");
-        assert_eq!(app.selected_file(), Some("a/sub/test2.dcm"));
-        let ancestors = tree.ancestors_and_self(tree.selected_id);
-        assert!(ancestors[1..].iter().all(|id| tree.is_open(id)));
         let texts = |ids: &[tree_widget::Id]| ids.iter().map(|&id| tree.nodes[id].text.clone()).collect::<Vec<_>>();
         assert_eq!(texts(&tree.nodes[tree.root_id].children), ["a/ (2 files)", "z/ (1 file)"]);
-        let z = tree.nodes[tree.root_id].children[1];
-        assert!(!tree.is_open(&z));
+        assert_eq!(tree.nodes[tree.selected_id].text, "a/ (2 files)");
+        assert!(tree.is_open(&tree.root_id));
+        assert!(tree.nodes[tree.root_id].children.iter().all(|id| !tree.is_open(id)));
+        assert_eq!(app.selected_file(), Some("a/sub/test2.dcm"));
     }
 
     #[test]

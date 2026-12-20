@@ -143,7 +143,7 @@ src/
    PatientName) → study (StudyInstanceUID) → series (SeriesInstanceUID) → file subtree exactly as in filename order; missing values go to
    "Unknown …" buckets sorted last; files by InstanceNumber. Compact layout merges a patient with one study into the study node and a study with
    one series into the series node (labels combined with ` · `); hierarchy nodes start open. Falls back to filename order for a single file.
-   At startup the first file node is selected and its ancestors are opened. Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
+   At startup only the root is open and its first child is selected (its image is that of the first file below). Switching between orders 1 and 4 (and toggling the layout) keeps selection and open nodes
    inside file subtrees (`FileAnchor`: filename + child index path below the file node); other switches select the root.
    Tree cache (`App::activate_tree`): a switch takes the cached tree of the order (else builds it) and resets it to the view of a fresh build
    (`reset_view`) before the state transfer above, so switches behave as before without rebuilding; the previous tree goes into the cache

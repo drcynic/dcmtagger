@@ -547,6 +547,18 @@ pub(crate) mod test_scp {
         pub fn stored(&self) -> Vec<Stored> {
             self.stored.lock().unwrap().clone()
         }
+
+        /// The SCP thread counts a release after answering it, so the client may return before the count is updated.
+        pub fn wait_for_releases(&self, expected: usize) -> usize {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let releases = self.releases.load(std::sync::atomic::Ordering::SeqCst);
+                if releases >= expected || std::time::Instant::now() > deadline {
+                    return releases;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
 
     /// Serves associations on 127.0.0.1 in a background thread until the test process ends.
@@ -927,7 +939,7 @@ mod tests {
             let on_disk = dicom_object::open_file(Path::new("testdata").join(key)).unwrap();
             assert_eq!(pixel_data_len(&received), pixel_data_len(&on_disk));
         }
-        assert_eq!(scp.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(scp.wait_for_releases(1), 1);
     }
 
     #[test]
@@ -1068,7 +1080,7 @@ mod tests {
         assert_eq!(results(&events), [("test.dcm".to_string(), FileOutcome::Ok)]);
         assert_eq!(finished(&events), (true, None));
         assert_eq!(scp.stored().len(), 1);
-        assert_eq!(scp.releases.load(Ordering::SeqCst), 1);
+        assert_eq!(scp.wait_for_releases(1), 1);
     }
 
     #[test]
@@ -1188,7 +1200,7 @@ mod tests {
         assert_eq!(finished(&events), (false, None));
         assert!(results(&events).iter().all(|(_, outcome)| *outcome == FileOutcome::Ok), "{events:?}");
         assert_eq!(scp.stored().len(), 2);
-        assert_eq!(scp.releases.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(scp.wait_for_releases(2), 2);
     }
 
     #[test]
