@@ -427,17 +427,89 @@ type DistinctValueKey<'a> = Cow<'a, [u8]>;
 
 /// Comparison key for distinct values: the full value without trailing DICOM padding, unlike the truncated display string.
 fn distinct_value_key(elem: &TagElement) -> DistinctValueKey<'_> {
-    use dicom_core::VR;
     match elem.value() {
-        dicom_core::DicomValue::Primitive(primitive_value) => match elem.vr() {
-            VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV | VR::UN => primitive_value.to_bytes(),
-            _ => match primitive_value.to_str() {
-                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
-                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
-            },
-        },
-        _ => Cow::Owned(get_value_string(elem).into_bytes()),
+        dicom_core::DicomValue::Primitive(primitive_value) => primitive_value_key(elem.vr(), primitive_value),
+        dicom_core::DicomValue::Sequence(seq) => {
+            let mut key = Vec::new();
+            append_items_key(&mut key, seq.items());
+            Cow::Owned(key)
+        }
+        dicom_core::DicomValue::PixelSequence(pixel_seq) => Cow::Owned(pixel_sequence_key(pixel_seq.offset_table(), pixel_seq.fragments())),
     }
+}
+
+fn primitive_value_key(vr: dicom_core::VR, primitive_value: &dicom_core::PrimitiveValue) -> DistinctValueKey<'_> {
+    use dicom_core::VR;
+    match vr {
+        VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV | VR::UN => primitive_value.to_bytes(),
+        // Leading and trailing spaces of IS/DS values are insignificant (PS3.5 Section 6.2).
+        VR::IS | VR::DS => {
+            let values = primitive_value.to_str();
+            if values.contains(' ') {
+                Cow::Owned(
+                    values
+                        .split('\\')
+                        .map(|v| v.trim_matches(' '))
+                        .collect::<Vec<_>>()
+                        .join("\\")
+                        .into_bytes(),
+                )
+            } else {
+                string_key(values)
+            }
+        }
+        _ => string_key(primitive_value.to_str()),
+    }
+}
+
+fn string_key(value: Cow<'_, str>) -> DistinctValueKey<'_> {
+    match value {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+    }
+}
+
+fn append_len(key: &mut Vec<u8>, len: usize) {
+    key.extend_from_slice(&(len as u64).to_le_bytes());
+}
+
+fn append_items_key(key: &mut Vec<u8>, items: &[InMemDicomObject]) {
+    append_len(key, items.len());
+    for item in items {
+        append_len(key, item.iter().count());
+        for elem in item.iter() {
+            let tag = elem.header().tag;
+            key.extend_from_slice(&tag.group().to_le_bytes());
+            key.extend_from_slice(&tag.element().to_le_bytes());
+            key.extend_from_slice(elem.vr().to_string().as_bytes());
+            match elem.value() {
+                dicom_core::DicomValue::Sequence(seq) => append_items_key(key, seq.items()),
+                _ => {
+                    let value_key = distinct_value_key(elem);
+                    append_len(key, value_key.len());
+                    key.extend_from_slice(&value_key);
+                }
+            }
+        }
+    }
+}
+
+/// Fragments are hashed instead of copied to avoid duplicating the whole pixel data per file.
+fn pixel_sequence_key(offset_table: &[u32], fragments: &[Vec<u8>]) -> Vec<u8> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = Vec::new();
+    append_len(&mut key, offset_table.len());
+    for offset in offset_table {
+        key.extend_from_slice(&offset.to_le_bytes());
+    }
+    append_len(&mut key, fragments.len());
+    for fragment in fragments {
+        let mut hasher = DefaultHasher::new();
+        fragment.hash(&mut hasher);
+        append_len(&mut key, fragment.len());
+        key.extend_from_slice(&hasher.finish().to_le_bytes());
+    }
+    key
 }
 
 pub fn num_distinct_values_and_max_length_by_tag(
@@ -1162,6 +1234,86 @@ mod tests {
         let (a, b) = (bytes(1), bytes(2));
         assert_eq!(get_value_string(&a), get_value_string(&b));
         assert_eq!(num_distinct_values(tag, vec![a, b, bytes(1)]), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_ignore_leading_spaces_of_is_and_ds() {
+        let frames = vec![
+            frames_element(" 5"),
+            frames_element("5"),
+            frames_element("  5 "),
+            frames_element("6"),
+        ];
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::NUMBER_OF_FRAMES, frames), 2);
+        let tag = dicom_dictionary_std::tags::PIXEL_SPACING;
+        let spacing = |value: PrimitiveValue| DataElement::new(tag, VR::DS, value);
+        let elements = vec![
+            spacing(PrimitiveValue::from("0.5\\0.25")),
+            spacing(PrimitiveValue::Strs([" 0.5".to_string(), " 0.25 ".to_string()].into())),
+            spacing(PrimitiveValue::from(" 0.5 \\ 0.25")),
+        ];
+        assert_eq!(num_distinct_values(tag, elements), 1);
+    }
+
+    #[test]
+    fn test_distinct_values_leading_spaces_significant_for_other_string_vrs() {
+        let elements = vec![text_element(" Doe^John"), text_element("Doe^John")];
+        assert_eq!(num_distinct_values(dicom_dictionary_std::tags::PATIENT_NAME, elements), 2);
+    }
+
+    fn sequence_element(item_names: &[&str]) -> TagElement {
+        let items = item_names
+            .iter()
+            .map(|name| InMemDicomObject::from_element_iter([text_element(name)]))
+            .collect::<Vec<_>>();
+        DataElement::new(
+            dicom_dictionary_std::tags::REFERENCED_IMAGE_SEQUENCE,
+            VR::SQ,
+            dicom_core::value::DataSetSequence::from(items),
+        )
+    }
+
+    #[test]
+    fn test_distinct_values_sequences_with_same_item_count_but_different_content() {
+        let tag = dicom_dictionary_std::tags::REFERENCED_IMAGE_SEQUENCE;
+        let (a, b) = (sequence_element(&["Doe^John"]), sequence_element(&["Doe^Jane"]));
+        assert_eq!(get_value_string(&a), get_value_string(&b));
+        assert_eq!(num_distinct_values(tag, vec![a, b, sequence_element(&["Doe^John "])]), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_sequences_differ_in_item_boundaries() {
+        let tag = dicom_dictionary_std::tags::REFERENCED_IMAGE_SEQUENCE;
+        let elements = vec![
+            sequence_element(&["A", "B"]),
+            sequence_element(&["A", "B"]),
+            sequence_element(&["AB", ""]),
+        ];
+        assert_eq!(num_distinct_values(tag, elements), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_nested_sequences_compare_content() {
+        let tag = dicom_dictionary_std::tags::REFERENCED_IMAGE_SEQUENCE;
+        let outer = |name: &str| {
+            let item = InMemDicomObject::from_element_iter([sequence_element(&[name])]);
+            DataElement::new(tag, VR::SQ, dicom_core::value::DataSetSequence::from(vec![item]))
+        };
+        assert_eq!(num_distinct_values(tag, vec![outer("X"), outer("Y"), outer("X")]), 2);
+    }
+
+    #[test]
+    fn test_distinct_values_pixel_sequences_compare_fragments() {
+        let tag = dicom_dictionary_std::tags::PIXEL_DATA;
+        let pixels =
+            |fragments: Vec<Vec<u8>>| DataElement::new(tag, VR::OB, dicom_core::value::PixelFragmentSequence::new(vec![], fragments));
+        let elements = vec![
+            pixels(vec![vec![1, 2, 3, 4]]),
+            pixels(vec![vec![1, 2, 3, 5]]),
+            pixels(vec![vec![1, 2], vec![3, 4]]),
+            pixels(vec![vec![1, 2, 3, 4]]),
+        ];
+        assert_eq!(num_distinct_values(tag, elements), 3);
     }
 
     #[test]

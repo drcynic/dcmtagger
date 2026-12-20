@@ -23,15 +23,15 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 - [ ] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies) (in progress: dcmtagger-paste-filter)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
-- [ ] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal (in progress: dcmtagger-sequence-distinct)
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
-- [ ] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference (in progress: dcmtagger-ds-leading-spaces)
 - [ ] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now (in progress: dcmtagger-nested-edit-block)
 - [ ] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree) (in progress: dcmtagger-undo-node-id)
 - [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node
 
 ## Done
 
+- [x] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference
+- [x] Distinct-value counting compares sequences only by their "N items" text; sequences of equal length but different content count as equal
 - [x] Help overlay lines do not wrap and are cut off in narrow terminals
 - [x] Skipped-files message does not say why a file was skipped (non-DICOM vs. unreadable vs. non-UTF-8 name)
 - [x] Footer: right-aligned debug/status text can overlap the key hints (e.g. `q quit`)
