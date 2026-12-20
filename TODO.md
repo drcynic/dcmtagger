@@ -16,8 +16,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
   - [ ] Validation for date/time VRs (`DA`, `TM`, `DT`)
   - [ ] Validation for `AT`, `PN`, `UI`, `AS`, `CS` and other string VRs with format rules
   - [ ] Editing in tag sort orders (`2`/`3`), currently only in filename sort order
-- [ ] Improved image preview with zoom, pan and window/level support (plan approved 2026-12-20)
-- [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
+- [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse (in progress: dcmtagger-multi-frame)
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
 - [ ] Decode compressed transfer syntaxes via `dicom-pixeldata` (later, separate task)
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
@@ -26,9 +25,13 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
 - [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note
 - [ ] `App::new` uploads a 100x100 dummy image at startup
+- [ ] Manual check in a Kitty-capable terminal: zoom/pan placement without flicker, crop inside panel, cell ratio from `window_size()`
+      (also tmux/WezTerm), W/L speed on large images, image mode border/title
+- [ ] A user-adjusted window is dropped on reload when SeriesInstanceUID is missing (even for the same file after an edit)
 
 ## Done
 
+- [x] Improved image preview with zoom, pan and window/level support (1a + 1b)
 - [x] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
         zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title
 - [x] 1a: Pixel pipeline: BitsStored/HighBit, signed pixels, Modality LUT, MONOCHROME1, window/level from dataset with
