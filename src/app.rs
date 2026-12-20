@@ -371,16 +371,33 @@ impl<'a> App<'a> {
     }
 
     fn save_modified_files(&mut self) {
-        for filename in &self.modified_files {
-            if let (Some(dataset), path) = self.dicom_data.dicom_obj_and_path_for_filename(filename) {
-                if let Err(e) = dataset.write_to_file(path) {
-                    self.handler_text = format!("Failed to save {}: {}", filename, e);
-                } else {
-                    self.handler_text = format!("Saved {}", filename);
+        if self.modified_files.is_empty() {
+            self.handler_text = "No modified files to save".to_string();
+            return;
+        }
+
+        let total = self.modified_files.len();
+        let mut failures = Vec::new();
+        self.modified_files.retain(|filename| {
+            let result = match self.dicom_data.dicom_obj_and_path_for_filename(filename) {
+                (Some(dataset), path) => dataset.write_to_file(path).map_err(|e| e.to_string()),
+                (None, _) => Err("file not loaded".to_string()),
+            };
+            match result {
+                Ok(()) => false,
+                Err(e) => {
+                    failures.push(format!("{filename} ({e})"));
+                    true
                 }
             }
-        }
-        self.modified_files.clear();
+        });
+
+        let saved = total - failures.len();
+        self.handler_text = if failures.is_empty() {
+            format!("Saved {saved} file(s)")
+        } else {
+            format!("Saved {saved} of {total} file(s), failed: {}", failures.join("; "))
+        };
     }
 
     fn show_help(&mut self) {
@@ -724,5 +741,90 @@ impl<'a> Widget for &mut App<'a> {
         } else {
             let _ = self.image.hide(&mut io::stdout());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const TEST_FILES: [&str; 2] = ["test.dcm", "test2.dcm"];
+
+    fn temp_copy_of_testdata(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dcmtagger-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in TEST_FILES {
+            let src = Path::new("testdata").join(file);
+            assert!(
+                fs::metadata(&src).unwrap().len() > 1024,
+                "{} looks like a Git LFS pointer, run `git lfs pull`",
+                src.display()
+            );
+            fs::copy(&src, dir.join(file)).unwrap();
+        }
+        dir
+    }
+
+    fn app_with_all_files_modified(dir: &Path) -> App<'static> {
+        App {
+            dicom_data: DicomData::new(dir, false).unwrap(),
+            modified_files: TEST_FILES.iter().map(|f| f.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_clears_modified_files_on_success() {
+        let dir = temp_copy_of_testdata("save-ok");
+        let mut app = app_with_all_files_modified(&dir);
+
+        app.save_modified_files();
+
+        assert!(app.modified_files.is_empty());
+        assert_eq!(app.handler_text, "Saved 2 file(s)");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_failed_files_marked_as_modified() {
+        let dir = temp_copy_of_testdata("save-fail");
+        let mut app = app_with_all_files_modified(&dir);
+        fs::remove_file(dir.join("test.dcm")).unwrap();
+        fs::create_dir(dir.join("test.dcm")).unwrap();
+
+        app.save_modified_files();
+
+        assert_eq!(app.modified_files, BTreeSet::from(["test.dcm".to_string()]));
+        assert!(
+            app.handler_text.starts_with("Saved 1 of 2 file(s), failed: test.dcm ("),
+            "{}",
+            app.handler_text
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_reports_files_that_are_not_loaded() {
+        let dir = temp_copy_of_testdata("save-unknown");
+        let mut app = app_with_all_files_modified(&dir);
+        app.modified_files.insert("missing.dcm".to_string());
+
+        app.save_modified_files();
+
+        assert_eq!(app.modified_files, BTreeSet::from(["missing.dcm".to_string()]));
+        assert_eq!(app.handler_text, "Saved 2 of 3 file(s), failed: missing.dcm (file not loaded)");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_without_modified_files_reports_nothing_to_save() {
+        let mut app = App::default();
+
+        app.save_modified_files();
+
+        assert_eq!(app.handler_text, "No modified files to save");
     }
 }

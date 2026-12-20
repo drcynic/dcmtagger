@@ -24,10 +24,15 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Multi-frame support in image preview
   - [ ] No `unwrap()` panics in the image render path (`COLUMNS`/`ROWS`/`uint16_slice()`) on 8-bit, compressed or
         multi-frame data, or with `--skip-pixel-data`
-- [ ] `save_modified_files` must not clear `modified_files` if writing failed (in progress: dcmtagger-save-failure)
 - [ ] `get_value_string`: `&value_str[..77]` can panic on a non-char boundary with multibyte UTF-8 (in progress: dcmtagger-utf8-truncate)
 - [ ] `tree_sorted_by_tag`: remove `to_int::<i32>().unwrap()` on `NUMBER_OF_FRAMES`
 - [ ] Keep help text (`help.rs`) and `README.md` in sync; key `I` is missing in both
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
+- [ ] Edit popup starts with the truncated display value (`get_value_string`, >80 chars + `...`); saving unchanged writes
+      the truncated value back to the file (data loss)
+- [ ] `dicom_obj_and_path_for_filename` decides folder vs. single file via `path.is_dir()` at save time; if the loaded
+      folder was removed/renamed, saving writes to the folder path instead of failing. Remember the input type at load time
 
 ## Done
+
+- [x] `save_modified_files` must not clear `modified_files` if writing failed
