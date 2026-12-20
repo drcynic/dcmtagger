@@ -1,3 +1,4 @@
+use crate::dicom::LINE_BREAK_MARKER;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Span,
@@ -53,6 +54,19 @@ pub fn key_hints<'a>(hints: &[(&'a str, &'a str)]) -> Vec<Span<'a>> {
         .collect()
 }
 
+fn value_spans(value: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (idx, part) in value.split(LINE_BREAK_MARKER).enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(LINE_BREAK_MARKER.to_string(), muted()));
+        }
+        if !part.is_empty() {
+            spans.push(Span::styled(part.to_string(), Style::default().fg(VALUE)));
+        }
+    }
+    spans
+}
+
 /// Splits a preformatted node text (see `dicom.rs`) into colored spans.
 pub fn node_spans(text: &str, depth: usize) -> Vec<Span<'static>> {
     let owned = |s: &str, style: Style| Span::styled(s.to_string(), style);
@@ -77,7 +91,7 @@ pub fn node_spans(text: &str, depth: usize) -> Vec<Span<'static>> {
             Some(close) => {
                 let (vr, value) = rest.split_at(close + 3);
                 spans.push(owned(vr, muted()));
-                spans.push(owned(value, Style::default().fg(VALUE)));
+                spans.extend(value_spans(value));
             }
             None => spans.push(owned(rest, muted())),
         }
@@ -89,7 +103,9 @@ pub fn node_spans(text: &str, depth: usize) -> Vec<Span<'static>> {
         && text[pos..].contains("] - ")
     {
         let (value, meta) = text.split_at(pos);
-        return vec![owned(value, Style::default().fg(VALUE)), owned(meta, muted())];
+        let mut spans = value_spans(value);
+        spans.push(owned(meta, muted()));
+        return spans;
     }
 
     if depth == 1 {
@@ -130,6 +146,19 @@ mod tests {
         assert_eq!(node_spans("0008", 2)[0].style.fg, Some(ACCENT));
         assert_eq!(node_spans("Item 3", 3)[0].style.fg, Some(ORANGE));
         assert_eq!(texts(&node_spans("file.dcm", 1)), vec!["file.dcm"]);
+    }
+
+    #[test]
+    fn line_break_markers_are_muted_in_values() {
+        let spans = node_spans("0081 InstitutionAddress (ST, 12): a↵b↵", 2);
+        assert_eq!(texts(&spans), vec!["0081", " InstitutionAddress", " (ST, 12): ", "a", "↵", "b", "↵"]);
+        assert_eq!(spans[3].style.fg, Some(VALUE));
+        assert_eq!(spans[4].style.fg, Some(MUTED));
+        assert_eq!(spans[6].style.fg, Some(MUTED));
+
+        let spans = node_spans("a↵b[4] - a.dcm", 3);
+        assert_eq!(texts(&spans), vec!["a", "↵", "b", "[4] - a.dcm"]);
+        assert_eq!(spans[1].style.fg, Some(MUTED));
     }
 
     #[test]

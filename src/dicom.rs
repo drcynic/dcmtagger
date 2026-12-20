@@ -308,6 +308,25 @@ pub fn get_tag_name(elem: &TagElement) -> &str {
 
 const MAX_VALUE_CHARS: usize = 80;
 const ELLIPSIS: &str = "...";
+pub const LINE_BREAK_MARKER: char = '↵';
+
+/// Tree node texts must stay on one line: CR LF, CR and LF become `LINE_BREAK_MARKER`, other control characters a space.
+fn to_single_line(value: &str) -> String {
+    let mut single_line = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                single_line.push(LINE_BREAK_MARKER);
+            }
+            '\n' => single_line.push(LINE_BREAK_MARKER),
+            c if c.is_control() => single_line.push(' '),
+            c => single_line.push(c),
+        }
+    }
+    single_line
+}
 
 fn truncate_with_ellipsis(value: String, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
@@ -328,7 +347,7 @@ pub fn get_value_string(elem: &TagElement) -> String {
                 let ellipsis = if bytes.len() > 30 { " ..." } else { "" };
                 format!("{}{}", hex_bytes.join(" "), ellipsis)
             }
-            _ => truncate_with_ellipsis(primitive_value.to_string(), MAX_VALUE_CHARS),
+            _ => truncate_with_ellipsis(to_single_line(&primitive_value.to_string()), MAX_VALUE_CHARS),
         },
         dicom_core::DicomValue::Sequence(seq) => {
             format!(
@@ -423,6 +442,46 @@ mod tests {
         assert_eq!(result.chars().count(), 80);
         assert!(result.ends_with("..."));
         assert!(result.starts_with("山田太郎"));
+    }
+
+    fn address_element(value: &str) -> TagElement {
+        DataElement::new(dicom_dictionary_std::tags::INSTITUTION_ADDRESS, VR::ST, PrimitiveValue::from(value))
+    }
+
+    #[test]
+    fn test_to_single_line_replaces_each_line_break_once() {
+        assert_eq!(to_single_line("a\r\nb\rc\nd"), "a↵b↵c↵d");
+        assert_eq!(to_single_line("a\r\n\r\nb"), "a↵↵b");
+        assert_eq!(to_single_line("a\n\rb"), "a↵↵b");
+        assert_eq!(to_single_line("\r\n"), "↵");
+    }
+
+    #[test]
+    fn test_to_single_line_replaces_other_control_chars_with_space() {
+        assert_eq!(to_single_line("a\tb\0c\x1bd\u{7f}e"), "a b c d e");
+        assert_eq!(to_single_line("äöü ↵ plain"), "äöü ↵ plain");
+    }
+
+    #[test]
+    fn test_get_value_string_multiline_is_single_line() {
+        let elem = address_element("Connolly Street\r\nLower Hutt\r\nWellington\r\nNZ");
+        assert_eq!(get_value_string(&elem), "Connolly Street↵Lower Hutt↵Wellington↵NZ");
+        let text = element_text(&elem, elem.header().tag);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    #[test]
+    fn test_get_value_string_truncates_after_line_break_replacement() {
+        let elem = address_element(&"ab\r\n".repeat(30));
+        let result = get_value_string(&elem);
+        assert_eq!(result.chars().count(), 80);
+        assert_eq!(result, format!("{}{}", "ab↵".repeat(25) + "ab", "..."));
+    }
+
+    #[test]
+    fn test_editable_value_keeps_line_breaks() {
+        let elem = address_element("Line 1\r\nLine 2");
+        assert_eq!(get_editable_value_string(&elem), "Line 1\r\nLine 2");
     }
 
     #[test]
@@ -735,6 +794,35 @@ mod tests {
         assert!(tree.nodes[tree.root_id].children.is_empty());
         let tree = dicom_data.tree_sorted_by_tag(0);
         assert!(tree.nodes[tree.root_id].children.is_empty());
+    }
+
+    #[test]
+    fn test_tree_sorted_by_tag_shows_multiline_values_on_one_line() {
+        let dicom_data = dicom_data_from(
+            "dir",
+            vec![
+                ("a", in_mem_dataset(vec![address_element("Street 1\r\nTown")])),
+                ("b", in_mem_dataset(vec![address_element("Street 2\nTown")])),
+            ],
+        );
+        assert_eq!(
+            dicom_data.num_values_and_max_length_by_tag[&dicom_dictionary_std::tags::INSTITUTION_ADDRESS],
+            (2, Some(14))
+        );
+        let tree = dicom_data.tree_sorted_by_tag(1);
+        let element_texts: Vec<&str> = tree
+            .nodes
+            .values()
+            .filter(|node| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|s| s.tag == dicom_dictionary_std::tags::INSTITUTION_ADDRESS)
+            })
+            .map(|node| node.text.as_str())
+            .collect();
+        assert_eq!(element_texts.len(), 2);
+        assert!(element_texts.contains(&"Street 1↵Town[14] - a"), "{element_texts:?}");
+        assert!(element_texts.contains(&"Street 2↵Town[13] - b"), "{element_texts:?}");
     }
 
     #[test]

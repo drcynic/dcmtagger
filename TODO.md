@@ -5,7 +5,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Open
 
-- [ ] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`) (in progress: dcmtagger-multiline-format)
 - [ ] Additional sort order by study/series, not only file-based
 - [ ] Multi-file edit, e.g. set Slice Location for a whole series in one go (start value + offset)
   - [ ] Use the prepared but unused `MacroCmd` (`app_cmd.rs`) for batch edits across a series
@@ -34,6 +33,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Fix formatting of multiline strings (e.g. Institution Address in `local_testdata/spine-phantom`)
 - [x] Help overlay scrolls only to `len - 3`, independent of the popup height
 - [x] `read_dataset` names files with non-UTF-8 filenames `"unknown"`; several such files overwrite each other and saving
       writes to `<dir>/unknown`
