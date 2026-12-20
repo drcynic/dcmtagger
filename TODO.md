@@ -19,7 +19,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Improved image preview with zoom, pan and window/level support (plan approved 2026-12-20)
   - [ ] 1a: Pixel pipeline: BitsStored/HighBit, signed pixels, Modality LUT, MONOCHROME1, window/level from dataset with (in progress: dcmtagger-image-wl-pipeline)
         min/max fallback, replacing the crude `v / 16`; chunked Kitty upload
-  - [ ] 1b: Image mode (`Tab`): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
+  - [ ] 1b: Image mode (`Tab`) (in progress: dcmtagger-image-mode): pan `hjkl`/arrows, zoom `+`/`-`, reset `z`, W/L `H`/`L` (width) `J`/`K` (level), `a` auto;
         zoom/pan via Kitty placement source rect (no re-upload); W/L and zoom in image block title
 - [ ] Multi-frame support in image preview (plan approved 2026-12-20, after 1a): `,`/`.` previous/next frame (also in browse
       mode), "Frame n/N" in title, W/L kept across frames, start at frame 0, no per-frame functional groups/cine yet
@@ -27,6 +27,9 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Performance: `visible_nodes()` traverses the whole visible tree on every render (problematic for >150k nodes)
 - [ ] Decide: status messages (`handler_text`: save results, quit warning, edit refusals, undo/redo, search) are only visible
       in the footer with `-d/--debug`; show them always?
+- [ ] PALETTE COLOR images (1 sample per pixel) are shown as grayscale
+- [ ] Unsupported VOI LUT Sequence / Modality LUT Sequence / VOILUTFunction SIGMOID, LINEAR_EXACT silently fall back to linear W/L; show a note
+- [ ] `App::new` uploads a 100x100 dummy image at startup
 
 ## Done
 
