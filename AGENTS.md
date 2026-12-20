@@ -44,6 +44,8 @@ cargo test
   (with a rough tree memory estimate) for the directory in `DCMTAGGER_BENCH_DIR` (`cargo test --release load_timing -- --ignored --nocapture`).
   The same command runs `app::load_timing::tree_cache_timing`: background prebuild, switches to cached trees, search per keystroke, sibling
   steps, edits with cached trees, row counts, `E` on the root, `scroll_to_selection`, a full render, toggles and `reset_view` after `E`.
+- `app::modifications_tests::modifications_timing` is `#[ignore]`d; it anonymizes all files of `DCMTAGGER_BENCH_DIR` and prints the
+  times to open `D`, diff all files in the UI loop, group by tag and filter (`cargo test --release modifications_timing -- --ignored --nocapture`).
 
 ## Formatting
 
@@ -69,14 +71,17 @@ src/
 ├── app_anonymize_tests.rs Tests of the anonymize integration (child module of app)
 ├── app_middle_image_tests.rs Tests of the image chosen for nodes above the files (child module of app)
 ├── app_highlight_tests.rs Tests of the highlighting of modified nodes (child module of app)
+├── app_modifications_tests.rs Tests of the modifications view integration (`D`, jumps; child module of app)
 ├── app_cmd.rs       Command pattern: trait AppCmd, BatchEditCmd (element changes incl. insert/remove, one undo step, one tree refresh)
 ├── anonymize_dialog.rs Anonymize popup: target (selection/all), PS3.15 options, pseudonym, date offset, warnings, review list
 ├── deid.rs          De-identification per PS3.15 Annex E: rule lookup/resolution, recursive cleaner, UidMap, TailFilter, anonymize_files
 ├── deid_table.rs    Generated from the PS3.15 DocBook XML by tools/gen_deid_table.py (Table E.1-1 rules, E.3.10-1 safe private); do not edit
 ├── file_open.rs     Opening DICOM files (header only or whole); tolerates file meta UIDs with invalid characters, which dicom-object 0.10 rejects
+├── diff.rs          Diff of a file against its saved state (pure): `diff_file` → `FileDiff` (element, meta, tail entries), `group_by_tag`
 ├── dicom.rs         DicomData: loading files/directories (recursive, parallel, headers only), saving, skipped files, tree building, value formatting, per-tag stats
 ├── tree_widget.rs   Generic tree (SlotMap) + navigation + TreeWidgetRenderer
 ├── multi_edit.rs    Multi-edit popup: one tag in many files (same value, start + step, slice position), per-file preview
+├── modifications_view.rs Modifications popup (`D`): lazy per-file diffs, rows by file or by tag, filter, detail area, `ViewAction::Jump`
 ├── modified_marks.rs Nodes to highlight as modified (`modified_nodes`), tree → `ElementPath` (`element_path`)
 ├── move_files.rs    Move files to another patient/study: target resolution and the element changes (pure, `plan_move`)
 ├── uid.rs           `new_uid()`: `2.25.<uuid v4 as decimal>`
@@ -101,7 +106,7 @@ src/
 - `App<'a>` (`app.rs`): owns `DicomData`, `TreeWidget` (active tree), `tree_cache: HashMap<SortOrder, TreeWidget>` (trees of the inactive
   orders), `tree_needs_rebuild`, `prebuild: Prebuild`, `Mode`, `SortOrder`, `status: StatusLine`, `modified_files: BTreeSet<String>`,
   `undo_stack`/`redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>` and the image state (below).
-- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `AddElement(Box<TagAdd>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)` | `Anonymize(Box<AnonymizeDialog>)`.
+- `Mode`: `Browse` | `Help(HelpOverlay)` | `Search` | `Edit(Box<TagEdit>)` | `AddElement(Box<TagAdd>)` | `MultiEdit(Box<MultiEdit>)` | `Image` | `Send(Box<SendPopup>)` | `Anonymize(Box<AnonymizeDialog>)` | `Modifications(Box<ModificationsView>)`.
 - `SortOrder`: `Filename` (key `1`) | `Tag` (`2`, per series) | `TagWithDiffs` (`3`, per series, only tags with values differing within the series) |
   `Study { all_levels }` (`4`, compact by default; `4` again toggles `all_levels`). `SortOrder::build_tree` builds the tree of an order.
 - `DicomData` (`dicom.rs`): `root_path`, `root_is_dir` (decided at load), `datasets_by_filename: BTreeMap<String, Arc<FileDicomObject<InMemDicomObject>>>`
@@ -246,6 +251,18 @@ src/
     X/Z/U* → U; C means date shift (Modified Dates), safe-private check (Retain Safe Private) or keep + review list (others).
     Private elements are removed unless retained as safe (creator kept with its block); unsafe private sequences are kept only
     if something survives cleaning. `App::deid_uids` maps UIDs for the whole session. Group 7FE0 is never touched.
+13. Modifications: `D` → `App::open_modifications` (info only without modified files) opens `Mode::Modifications` with a
+    `ModificationsView` of the `modified_files`. Each file's `FileDiff` comes from `app::file_diff` (`saved_states` vs current
+    header, `diff::diff_file`: merge walk over the tag-sorted elements with `same_element`, recursion into sequences with equal item
+    counts, else one whole-sequence entry; meta fields as strings; the tail filter only as a flag; values are display texts, large
+    binary values a preview with their size). Diffs are lazy: rows of expanded files and visible file rows compute theirs,
+    `App::run` calls `advance_modifications` (5 ms per loop, `poll_timeout` is zero meanwhile), the tag grouping (`t`,
+    `diff::group_by_tag`) and the filter (`/`) compute all. Closing keeps the view in `App::modifications_view` with the
+    `modification_generation`; `D` reopens it while that is unchanged, saving drops it. `Enter` on a change returns
+    `ViewAction::Jump(JumpTarget)` → `App::jump_to_change`: with file nodes (orders 1/4) the element is searched in the file subtree
+    (`modified_marks::element_path`), a removed one selects its "Item n"/sequence node or the file node; in tag orders the top-level
+    element node of the file, a removed one the tag header of its series, else a node of the file with a warning. `select_node`
+    opens all ancestors. Reverting single changes from the view is not implemented.
 
 ### Batch edits (`app_cmd.rs`, shared by multi-edit, move series and anonymization)
 
@@ -257,7 +274,7 @@ src/
   `with_selection(file)`: if the selection was outside the file subtrees, select the parent of that file's node afterwards) is the
   only data-changing command: `execute` applies `new` in order, `undo` applies `old` in reverse (`put_element` / `remove_element`), both update
   `modified_files` (a file is modified only while it differs from its state at load/last save, kept in `App::saved_states` and
-  compared with `dicom::same_file_object`, which ignores string padding and works around `Length::Undefined != Length::Undefined`), refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
+  compared with `dicom::differing_tags` / `same_element`, which ignore string padding and work around `Length::Undefined != Length::Undefined`, plus the meta and `diff::same_tail`), refresh the cached image dataset, call `App::refresh_after_batch` once and set one status message
   (`Update: applied <label>` / `Undo: reverted <label>`). Build the changes with the real old elements and skip files whose value would not
   change, so undo restores exactly and untouched files are not marked modified.
 - `App::refresh_after_batch(sources: &[TagSource], structural)`: bumps the prebuild generation once, refreshes or drops the cached trees,

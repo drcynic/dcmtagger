@@ -186,6 +186,7 @@ const fn raw_help_text() -> &'static str {
   d                    - Delete the selected element or sequence item
   A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
   w                    - Save modified files (nodes changed since loading or saving are shown in yellow)
+  D                    - Show all unsaved changes, by file or by tag (Enter jumps to the element)
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
   r                    - Redo last edit
@@ -262,6 +263,14 @@ Anonymize:
   a                    - Toggle the target between selection and all loaded files
   Enter                - Anonymize the target as one undo step
   Esc                  - Leave without changes (after applying: any key closes the review list)
+
+Modifications:
+  j/k/↑/↓              - Move (ctrl+d/u/f/b, page-up/down and g/G as in the tree)
+  Enter                - Expand/collapse a file or tag row; on a change: jump to its element in the tree
+  Space/h/l            - Toggle/collapse/expand the file or tag row (h on a change: back to its row)
+  t                    - Group by file or by tag (one row per tag with its files and old → new values)
+  /                    - Filter rows by tag, keyword, file or value (Enter keeps, Esc clears the filter)
+  Esc/D/q              - Close (reopening keeps the view until the data changes)
 
 Image:
   h/←/l/→              - Pan left/right (when zoomed in)

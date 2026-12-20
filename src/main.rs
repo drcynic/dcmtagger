@@ -5,10 +5,12 @@ mod deid;
 #[rustfmt::skip]
 mod deid_table;
 mod dicom;
+mod diff;
 mod dimse;
 mod file_open;
 mod help;
 mod kitty_image;
+mod modifications_view;
 mod modified_marks;
 mod move_files;
 mod multi_edit;

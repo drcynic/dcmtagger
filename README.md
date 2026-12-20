@@ -36,6 +36,7 @@ are downscaled to the pixel size they are shown at (if the terminal reports its 
   d                    - Delete the selected element or sequence item
   A                    - Anonymize the files below the selected node (DICOM PS3.15 Basic Profile and options)
   w                    - Save modified files (nodes changed since loading or saving are shown in yellow)
+  D                    - Show all unsaved changes, by file or by tag (Enter jumps to the element)
   s                    - Send files to a DICOM receiver (C-STORE)
   u                    - Undo last edit
   r                    - Redo last edit
@@ -181,6 +182,26 @@ annotations are only warned about), and file and directory names stay as they ar
   a                    - Toggle the target between selection and all loaded files
   Enter                - Anonymize the target as one undo step
   Esc                  - Leave without changes (after applying: any key closes the review list)
+```
+
+### Modifications
+
+`D` lists every unsaved change since loading or the last save: changed elements (`old → new`), added (`+`) and removed (`-`)
+elements, changes inside sequence items (by item, if the item count stayed the same; else the whole sequence), file meta
+changes and anonymized elements after PixelData (only noted, they are filtered on save). The list is the difference between
+the saved state and the data in memory, so it shows what `w` would write; after undo it shows the net change. By file
+lists the files (expanded up to 20 files) with their changes; by tag (`t`) groups all files with a change of the same tag and
+shows the most frequent `old → new` values. The selected row shows the full old and new value at the bottom. `Enter` on a
+change selects the element in the tree of the active sort order; a removed element selects the item or file that contained
+it, and an element the sort order does not show (e.g. in sort order 3) selects a node of its file with a warning.
+
+```
+  j/k/↑/↓              - Move (ctrl+d/u/f/b, page-up/down and g/G as in the tree)
+  Enter                - Expand/collapse a file or tag row; on a change: jump to its element in the tree
+  Space/h/l            - Toggle/collapse/expand the file or tag row (h on a change: back to its row)
+  t                    - Group by file or by tag (one row per tag with its files and old → new values)
+  /                    - Filter rows by tag, keyword, file or value (Enter keeps, Esc clears the filter)
+  Esc/D/q              - Close (reopening keeps the view until the data changes)
 ```
 
 ### Image

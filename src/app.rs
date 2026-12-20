@@ -24,7 +24,9 @@ use crate::anonymize_dialog::{self, AnonymizeDialog};
 use crate::app_cmd::{AppCmd, BatchEditCmd, ElementChange};
 use crate::deid;
 use crate::dicom::{self, DicomData, ElementOp, ElementPath, SeqStep, TagSource};
+use crate::diff::{self, FileDiff};
 use crate::help::HelpOverlay;
+use crate::modifications_view::{JumpTarget, ModificationsView, ViewAction};
 use crate::modified_marks::{self, Modifications};
 use crate::move_files::{self, MoveKind};
 
@@ -67,6 +69,7 @@ enum Mode {
     Image,
     Send(Box<SendPopup>),
     Anonymize(Box<AnonymizeDialog>),
+    Modifications(Box<ModificationsView>),
 }
 
 /// The element the open edit popup writes; `adding` if it does not exist yet.
@@ -88,6 +91,7 @@ const PAN_STEP_FRACTION: f64 = 0.1;
 const WINDOW_STEP_FRACTION: f64 = 0.04;
 const COLOR_WINDOW_INFO: &str = "W/L not available for color images";
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+const MODIFICATIONS_BUDGET: Duration = Duration::from_millis(5);
 const OUTDATED_TREE: &str = "tree is out of date, press the key of the sort order to rebuild it";
 
 /// E.g. `file.dcm › RequestAttributesSequence[1]`.
@@ -287,6 +291,66 @@ enum HierarchyKey {
 struct SavedFileState {
     dataset: Arc<FileDicomObject<InMemDicomObject>>,
     tail_filter: Option<Arc<deid::TailFilter>>,
+}
+
+/// The element node at `path` in the file subtree of `file_id`.
+fn element_node_below(tree: &tree_widget::TreeWidget, file_id: tree_widget::Id, path: &ElementPath) -> Option<tree_widget::Id> {
+    let mut stack = vec![file_id];
+    while let Some(id) = stack.pop() {
+        let node = &tree.nodes[id];
+        if node
+            .source
+            .as_ref()
+            .is_some_and(|source| source.tag == path.tag && source.filename == path.filename)
+            && modified_marks::element_path(tree, id).as_ref() == Some(path)
+        {
+            return Some(id);
+        }
+        stack.extend(&node.children);
+    }
+    None
+}
+
+/// The "Item n" node (or else the sequence node) that contains `path`, for nested paths.
+fn container_node_below(tree: &tree_widget::TreeWidget, file_id: tree_widget::Id, path: &ElementPath) -> Option<tree_widget::Id> {
+    let (step, parents) = path.parents.split_last()?;
+    let sequence = ElementPath {
+        filename: path.filename.clone(),
+        parents: parents.to_vec(),
+        tag: step.tag,
+    };
+    let Some(sequence_id) = element_node_below(tree, file_id, &sequence) else {
+        return container_node_below(tree, file_id, &sequence);
+    };
+    let item = tree.nodes[sequence_id]
+        .children
+        .get(step.item)
+        .copied()
+        .filter(|&child| tree.nodes[child].source.is_none());
+    Some(item.unwrap_or(sequence_id))
+}
+
+/// The first node (in build order) whose source matches; tag-sorted trees have no file nodes to start from.
+fn tag_sorted_node(tree: &tree_widget::TreeWidget, matches: impl Fn(&TagSource) -> bool) -> Option<tree_widget::Id> {
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.source.as_ref().is_some_and(&matches))
+        .map(|(id, _)| id)
+}
+
+/// Differences of the modified file `file` from its saved state.
+fn file_diff(saved_states: &HashMap<String, SavedFileState>, data: &DicomData, file: &str) -> FileDiff {
+    let (Some(saved), Some(current)) = (saved_states.get(file), data.shared_dataset(file)) else {
+        return FileDiff::no_saved_state();
+    };
+    let tail_filtered = !diff::same_tail(saved.tail_filter.as_ref(), data.tail_filter(file));
+    if Arc::ptr_eq(&saved.dataset, current) {
+        return FileDiff {
+            tail_filtered,
+            ..Default::default()
+        };
+    }
+    diff::diff_file(file, &saved.dataset, current, tail_filtered)
 }
 
 /// Selection and open nodes of a tree, restorable in a rebuilt tree.
@@ -523,6 +587,8 @@ pub struct App<'a> {
     modification_generation: u64,
     /// State at load or last save of the files changed since, to tell when undo restores it.
     saved_states: HashMap<String, SavedFileState>,
+    /// The modifications view as it was closed, with the `modification_generation` it shows; reopened while current.
+    modifications_view: Option<(u64, Box<ModificationsView>)>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     /// Original → new UIDs of all anonymizations in this session.
     deid_uids: deid::UidMap,
@@ -567,6 +633,7 @@ impl<'a> App<'a> {
         self.start_prebuild();
         while !self.exit {
             self.advance_playback(Instant::now());
+            self.advance_modifications();
             terminal.draw(|frame| self.draw(frame))?;
             self.receive_prebuilt_trees();
             self.receive_send_events();
@@ -655,6 +722,8 @@ impl<'a> App<'a> {
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::AddElement(_) => &[("enter", "next"), ("esc", "cancel")],
             Mode::MultiEdit(_) | Mode::Anonymize(_) => &[("enter", "apply"), ("esc", "cancel")],
+            Mode::Modifications(ref view) if view.is_editing_filter() => &[("enter", "keep filter"), ("esc", "clear filter")],
+            Mode::Modifications(_) => &[("enter", "jump"), ("t", "group by file/tag"), ("/", "filter"), ("esc", "close")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
             Mode::Send(ref popup) => popup.hints(self.send.job.as_ref()),
             Mode::Image => {
@@ -760,6 +829,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('m') => self.open_multi_edit(),
                 KeyCode::Char('a') => self.add_at_selection(),
                 KeyCode::Char('A') => self.open_anonymize_dialog(),
+                KeyCode::Char('D') => self.open_modifications(),
                 KeyCode::Up if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_prev_sibling(),
                 KeyCode::Char('K') => self.move_to_prev_sibling(),
                 KeyCode::Down if key_event.modifiers.contains(KeyModifiers::SHIFT) => self.move_to_next_sibling(),
@@ -883,6 +953,17 @@ impl<'a> App<'a> {
                 let state = dialog.handle_key_event(key_event);
                 self.apply_anonymize_state(state);
             }
+            Mode::Modifications(ref mut view) => {
+                let (saved_states, data) = (&self.saved_states, &self.dicom_data);
+                match view.handle_key_event(key_event, &|file| file_diff(saved_states, data, file)) {
+                    ViewAction::None => {}
+                    ViewAction::Close => self.close_modifications(),
+                    ViewAction::Jump(target) => {
+                        self.close_modifications();
+                        self.jump_to_change(target);
+                    }
+                }
+            }
             Mode::MultiEdit(ref mut multi_edit) => match multi_edit.handle_key_event(key_event, &self.dicom_data) {
                 multi_edit::State::Apply(cmd) => {
                     self.mode = Mode::Browse;
@@ -912,6 +993,10 @@ impl<'a> App<'a> {
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.handle_paste(text, &self.dicom_data),
             Mode::Send(ref mut popup) => popup.handle_paste(text),
             Mode::Anonymize(ref mut dialog) => dialog.handle_paste(text),
+            Mode::Modifications(ref mut view) => {
+                let (saved_states, data) = (&self.saved_states, &self.dicom_data);
+                view.handle_paste(text, &|file| file_diff(saved_states, data, file));
+            }
             Mode::Browse | Mode::Help(_) | Mode::Image => {}
         }
     }
@@ -1446,6 +1531,102 @@ impl<'a> App<'a> {
         if let Some(parent_id) = self.tree_widget.nodes[id].parent_id {
             self.tree_widget.open(parent_id);
         }
+    }
+
+    /// Opens the list of all unsaved changes; reopens the last view (grouping, scroll, expanded rows) if nothing changed.
+    fn open_modifications(&mut self) {
+        if self.modified_files.is_empty() {
+            self.info("No unsaved changes");
+            return;
+        }
+        let view = match self.modifications_view.take() {
+            Some((generation, view)) if generation == self.modification_generation => view,
+            _ => {
+                let files = self.modified_files.iter().cloned().collect();
+                let (saved_states, data) = (&self.saved_states, &self.dicom_data);
+                Box::new(ModificationsView::new(files, &|file| file_diff(saved_states, data, file)))
+            }
+        };
+        self.mode = Mode::Modifications(view);
+    }
+
+    fn close_modifications(&mut self) {
+        if let Mode::Modifications(view) = std::mem::take(&mut self.mode) {
+            self.modifications_view = Some((self.modification_generation, view));
+        }
+    }
+
+    /// Computes some of the diffs the open modifications view still lacks.
+    fn advance_modifications(&mut self) {
+        if let Mode::Modifications(ref mut view) = self.mode
+            && view.has_pending()
+        {
+            let (saved_states, data) = (&self.saved_states, &self.dicom_data);
+            view.advance(&|file| file_diff(saved_states, data, file), MODIFICATIONS_BUDGET);
+        }
+    }
+
+    /// Selects the changed element in the active tree (opening its ancestors). A removed element selects what contained
+    /// it; an element the sort order does not show selects a node of its file and warns.
+    fn jump_to_change(&mut self, target: JumpTarget) {
+        let tree = &self.tree_widget;
+        let file = target.file.as_str();
+        if tree.has_file_nodes() {
+            let Some(file_id) = tree.file_node(file) else {
+                self.warn(format!("{file} is not in the tree"));
+                return;
+            };
+            let Some(path) = &target.path else {
+                self.select_node(file_id);
+                return;
+            };
+            if let Some(id) = element_node_below(tree, file_id, path) {
+                self.select_node(id);
+                return;
+            }
+            let container = container_node_below(tree, file_id, path).unwrap_or(file_id);
+            self.select_node(container);
+            if target.removed {
+                self.info(format!("{} was removed from {file}", target.label));
+            } else {
+                self.warn(OUTDATED_TREE);
+            }
+            return;
+        }
+
+        let Some(path) = &target.path else {
+            if let Some(id) = tag_sorted_node(tree, |source| &*source.filename == file) {
+                self.select_node(id);
+            }
+            return;
+        };
+        let tag = path.top_level_tag();
+        let nested = !path.parents.is_empty();
+        if (nested || !target.removed)
+            && let Some(id) = tag_sorted_node(tree, |source| source.tag == tag && &*source.filename == file)
+        {
+            self.select_node(id);
+            if nested {
+                self.info(format!(
+                    "{} is inside this sequence; sort orders 1 and 4 show its items",
+                    target.label
+                ));
+            }
+            return;
+        }
+        if target.removed {
+            let series: HashSet<String> = self.dicom_data.series_files(file).into_iter().collect();
+            if let Some(id) = tag_sorted_node(tree, |source| source.tag == tag && series.contains(&*source.filename)) {
+                let header = tree.nodes[id].parent_id.unwrap_or(id);
+                self.select_node(header);
+                self.info(format!("{} was removed from {file}", target.label));
+                return;
+            }
+        }
+        if let Some(id) = tag_sorted_node(tree, |source| &*source.filename == file) {
+            self.select_node(id);
+        }
+        self.warn(format!("{} is not shown in this sort order, press 1 or 4", target.label));
     }
 
     /// Opens the multi-edit popup for the selected element (scope: its series, study or subtree), tag header (its series)
@@ -2063,6 +2244,9 @@ impl<'a> App<'a> {
     }
 
     fn poll_timeout(&self, now: Instant) -> Duration {
+        if matches!(&self.mode, Mode::Modifications(view) if view.has_pending()) {
+            return Duration::ZERO;
+        }
         self.playback.map_or(IDLE_POLL_TIMEOUT, |playback| {
             cine_tick(playback.last_frame, now, self.cine_rate.fps())
                 .timeout
@@ -2337,6 +2521,7 @@ impl<'a> App<'a> {
         let total = self.modified_files.len();
         let mut failures = Vec::new();
         self.modification_generation += 1;
+        self.modifications_view = None;
         self.modified_files.retain(|filename| match self.dicom_data.save_file(filename) {
             Ok(()) => {
                 self.saved_states.remove(filename);
@@ -2380,11 +2565,7 @@ impl<'a> App<'a> {
             self.modified_files.insert(file.to_string());
             return;
         };
-        let same_tail = match (&saved.tail_filter, self.dicom_data.tail_filter(file)) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
+        let same_tail = diff::same_tail(saved.tail_filter.as_ref(), self.dicom_data.tail_filter(file));
         let tags = if Arc::ptr_eq(current, &saved.dataset) {
             HashSet::new()
         } else {
@@ -2747,7 +2928,13 @@ impl<'a> App<'a> {
     fn image_covered_by_overlay(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Help(_) | Mode::Edit(_) | Mode::AddElement(_) | Mode::MultiEdit(_) | Mode::Send(_) | Mode::Anonymize(_)
+            Mode::Help(_)
+                | Mode::Edit(_)
+                | Mode::AddElement(_)
+                | Mode::MultiEdit(_)
+                | Mode::Send(_)
+                | Mode::Anonymize(_)
+                | Mode::Modifications(_)
         )
     }
 
@@ -2884,6 +3071,10 @@ mod middle_image_tests;
 #[path = "app_highlight_tests.rs"]
 mod highlight_tests;
 
+#[cfg(test)]
+#[path = "app_modifications_tests.rs"]
+mod modifications_tests;
+
 impl<'a> Widget for &mut App<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let window_size = crossterm::terminal::window_size().ok();
@@ -2947,6 +3138,10 @@ impl<'a> Widget for &mut App<'a> {
             Mode::Send(ref mut popup) => popup.render(area, buf, &self.send),
             Mode::MultiEdit(ref mut multi_edit) => multi_edit.render(area, buf),
             Mode::Anonymize(ref mut dialog) => dialog.render(area, buf),
+            Mode::Modifications(ref mut view) => {
+                let (saved_states, data) = (&self.saved_states, &self.dicom_data);
+                view.render(area, buf, &|file| file_diff(saved_states, data, file));
+            }
             _ => {}
         }
 

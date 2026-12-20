@@ -66,7 +66,7 @@ pub fn parents_label(parents: &[SeqStep]) -> String {
 }
 
 /// The dictionary keyword, else the tag as `(gggg,eeee)`.
-fn tag_keyword(tag: Tag) -> String {
+pub fn tag_keyword(tag: Tag) -> String {
     use dicom_core::DataDictionary;
     dicom_dictionary_std::StandardDataDictionary
         .by_tag(tag)
@@ -1421,7 +1421,7 @@ const ELLIPSIS: &str = "...";
 pub const LINE_BREAK_MARKER: char = '↵';
 
 /// Tree node texts must stay on one line: CR LF, CR and LF become `LINE_BREAK_MARKER`, other control characters a space.
-fn to_single_line(value: &str) -> String {
+pub fn to_single_line(value: &str) -> String {
     let mut single_line = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
