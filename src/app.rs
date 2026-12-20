@@ -20,7 +20,7 @@ use crate::app_cmd::{AppCmd, TagEditCmd};
 use crate::dicom::DicomData;
 use crate::help::HelpOverlay;
 
-use crate::kitty_image::KittyImage;
+use crate::kitty_image::{self, KittyImage};
 use crate::tag_edit::{self, TagEdit};
 use crate::theme;
 use crate::tree_widget;
@@ -79,6 +79,7 @@ pub struct App<'a> {
     show_image: bool,
     shown_image_id: Option<tree_widget::Id>,
     image: KittyImage,
+    image_status: Option<String>,
     pub modified_files: BTreeSet<String>,
     undo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
     redo_stack: Vec<Box<dyn AppCmd + Send + Sync>>,
@@ -638,30 +639,16 @@ impl<'a> Widget for &mut App<'a> {
                 && let Some(node) = self.tree_widget.nodes.get(selected_id)
                 && let Some(source) = &node.source
                 && let Some(dataset) = self.dicom_data.dicom_obj_for_source(source)
-                && let Some(pixel_data) = dataset.element(dicom_dictionary_std::tags::PIXEL_DATA).ok()
             {
-                let columns = dataset
-                    .element(dicom_dictionary_std::tags::COLUMNS)
-                    .ok()
-                    .and_then(|v| v.uint16().ok())
-                    .unwrap();
-                let rows = dataset
-                    .element(dicom_dictionary_std::tags::ROWS)
-                    .ok()
-                    .and_then(|v| v.uint16().ok())
-                    .unwrap();
-
-                // self.handler_text = "got here6".to_string();
-                let slice = pixel_data.uint16_slice().unwrap();
-                let buffer: Vec<u8> = slice
-                    .iter()
-                    .flat_map(|&v| {
-                        let byte = ((v / 16) & 0xFF) as u8;
-                        [byte, byte, byte]
-                    })
-                    .collect();
-                let image = KittyImage::new(columns as u32, rows as u32, &buffer);
-                let _ = image.upload(&mut std::io::stdout());
+                match kitty_image::rgb_image_from_dataset(dataset) {
+                    Ok(rgb_image) => {
+                        let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
+                        let _ = image.upload(&mut std::io::stdout());
+                        self.image = image;
+                        self.image_status = None;
+                    }
+                    Err(message) => self.image_status = Some(message),
+                }
             }
         } else {
             let _ = self.image.delete(&mut std::io::stdout());
@@ -719,8 +706,14 @@ impl<'a> Widget for &mut App<'a> {
                 .border_type(BorderType::Rounded)
                 .border_style(theme::border())
                 .title(Span::styled(" Image ", theme::muted()));
-            let handler_text = Line::from(Span::styled(self.handler_text.clone(), Style::default().fg(theme::YELLOW)));
-            Paragraph::new(handler_text).centered().block(image_block).render(image_area, buf);
+            let mut lines = vec![Line::from(Span::styled(
+                self.handler_text.clone(),
+                Style::default().fg(theme::YELLOW),
+            ))];
+            if let Some(status) = &self.image_status {
+                lines.push(Line::from(Span::styled(status.clone(), theme::muted())));
+            }
+            Paragraph::new(lines).centered().block(image_block).render(image_area, buf);
         }
 
         self.render_footer(footer_area, buf);
@@ -732,7 +725,7 @@ impl<'a> Widget for &mut App<'a> {
             _ => {}
         }
 
-        if self.show_image {
+        if self.show_image && self.image_status.is_none() {
             let image_rect = Rect {
                 x: image_area.x + 1,
                 y: image_area.y + 1,
