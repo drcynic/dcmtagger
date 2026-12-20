@@ -24,7 +24,7 @@ use crate::app_cmd::{AppCmd, TagEditCmd};
 use crate::dicom::{self, DicomData, TagSource};
 use crate::help::HelpOverlay;
 
-use crate::kitty_image::{self, DecodedImage, ImageView, KittyImage, MAX_ZOOM, Placement, Window};
+use crate::kitty_image::{self, DecodedImage, FrameCache, ImageView, KittyImage, MAX_ZOOM, PixelSource, Placement, Window};
 use crate::status::{StatusLevel, StatusLine};
 use crate::tag_edit::{self, EditContext, TagEdit};
 use crate::theme;
@@ -155,6 +155,20 @@ impl Prebuild {
 
     fn try_receive(&self) -> Option<PrebuiltTree> {
         self.channel.as_ref()?.1.try_recv().ok()
+    }
+}
+
+/// Whole dataset (with pixel data) of the file of the shown image and its decoded frames.
+#[derive(Debug)]
+struct ImageDataset {
+    file: String,
+    dataset: FileDicomObject<InMemDicomObject>,
+    frames: FrameCache,
+}
+
+impl ImageDataset {
+    fn source(&self) -> PixelSource<'_> {
+        PixelSource::file(&self.dataset, Some(&self.frames))
     }
 }
 
@@ -302,7 +316,7 @@ pub struct App<'a> {
     /// Decoded frame of `shown_image`, kept so a window change only re-windows and re-uploads.
     decoded_image: Option<DecodedImage>,
     /// Whole dataset (with pixel data) of the file of the shown image, read lazily and kept for frame changes.
-    image_dataset: Option<(String, FileDicomObject<InMemDicomObject>)>,
+    image_dataset: Option<ImageDataset>,
     image_status: Option<String>,
     shown_window_scope: Option<WindowScope>,
     /// Window set with the W/L keys, kept for reloads within its scope.
@@ -1141,7 +1155,7 @@ impl<'a> App<'a> {
                     .as_ref()
                     .filter(|_| self.shown_image_file() == Some(key.file.as_str()));
                 let frame_change = previous.is_some();
-                let dataset = self.image_dataset.as_ref().map(|(_, dataset)| dataset);
+                let dataset = self.image_dataset.as_ref().map(ImageDataset::source);
                 let decoded = match (loaded, dataset, previous) {
                     (None, _, _) => Err("File not loaded".to_string()),
                     (Some(Err(message)), _, _) => Err(message),
@@ -1179,7 +1193,7 @@ impl<'a> App<'a> {
 
     /// Makes `image_dataset` the whole dataset of `file`, reading it from disk only if another file is cached.
     fn load_image_dataset(&mut self, file: &str) -> Result<(), String> {
-        if self.image_dataset.as_ref().is_some_and(|(cached, _)| cached == file) {
+        if self.image_dataset.as_ref().is_some_and(|cached| cached.file == file) {
             return Ok(());
         }
         self.image_dataset = None;
@@ -1187,18 +1201,26 @@ impl<'a> App<'a> {
             .dicom_data
             .full_dataset(file)
             .map_err(|err| format!("Failed to read {file}: {err:#}"))?;
-        self.image_dataset = Some((file.to_string(), dataset));
+        self.image_dataset = Some(ImageDataset {
+            file: file.to_string(),
+            dataset,
+            frames: FrameCache::default(),
+        });
         Ok(())
     }
 
-    /// Applies the header of `file` to the cached image dataset after an edit, keeping its pixel data.
+    /// Applies the header of `file` to the cached image dataset after an edit, keeping its pixel data; decoded frames
+    /// are dropped because the edit may change how they decode.
     pub fn refresh_image_dataset(&mut self, file: &str) {
-        let Some((cached, dataset)) = &mut self.image_dataset else { return };
-        if cached != file {
+        let Some(cached) = &mut self.image_dataset else { return };
+        if cached.file != file {
             return;
         }
         match self.dicom_data.dataset(file) {
-            Some(header) => *dataset = dicom::with_pixel_data_of(header, dataset),
+            Some(header) => {
+                cached.dataset = dicom::with_pixel_data_of(header, &cached.dataset);
+                cached.frames = FrameCache::default();
+            }
             None => self.image_dataset = None,
         }
     }
@@ -2146,7 +2168,10 @@ mod tests {
 
         let decoded = app.decoded_image.as_ref().expect("test.dcm should decode");
         let dataset = app.dicom_data.full_dataset("test.dcm").unwrap();
-        assert_eq!(decoded, &DecodedImage::from_dataset_frame(&dataset, 0).unwrap());
+        assert_eq!(
+            decoded,
+            &DecodedImage::from_dataset_frame(PixelSource::file(&dataset, None), 0).unwrap()
+        );
 
         app.invalidate_image();
         assert_eq!(app.decoded_image, None);
@@ -2231,7 +2256,7 @@ mod tests {
         let mut app = App {
             show_image: true,
             mode: Mode::Image,
-            decoded_image: Some(DecodedImage::from_dataset_frame(&obj, 0).unwrap()),
+            decoded_image: Some(DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap()),
             ..Default::default()
         };
         assert!(
@@ -3972,6 +3997,46 @@ mod tests {
         assert_eq!(frame_values(&app), vec![50.0, 200.0]);
     }
 
+    fn compressed_app() -> (App<'static>, TempDir) {
+        let dir = std::env::temp_dir().join(format!("dcmtagger-compressed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy("testdata-compressed/jpeg-lossless-sv1-signed16.dcm", dir.join("lossless.dcm")).unwrap();
+        let dicom_data = DicomData::load(&dir, None).unwrap();
+        let tree_widget = dicom_data.tree_sorted_by_filename();
+        let app = App {
+            dicom_data,
+            tree_widget,
+            show_image: true,
+            ..Default::default()
+        };
+        (app, TempDir(dir))
+    }
+
+    fn cached_frames(app: &App) -> usize {
+        app.image_dataset.as_ref().map_or(0, |cached| cached.frames.len())
+    }
+
+    #[test]
+    fn compressed_frames_are_cached_until_an_edit() {
+        let (mut app, _dir) = compressed_app();
+        select_file_and_update(&mut app, "lossless.dcm");
+        assert!(app.decoded_image.is_some(), "{:?}", app.image_status);
+        assert_eq!(cached_frames(&app), 1);
+        let first_frame = frame_values(&app);
+
+        press_and_update(&mut app, KeyCode::Char('.'));
+        assert_eq!(shown_frame(&app), Some(1));
+        assert_eq!(frame_values(&app)[0] - first_frame[0], 8.0);
+        assert_eq!(cached_frames(&app), 2);
+
+        edit_element(&mut app, "lossless.dcm", tags::PATIENT_NAME, VR::PN, "Edited^Name");
+        assert_eq!(cached_frames(&app), 0);
+        update_frames_image(&mut app);
+        assert!(app.decoded_image.is_some(), "{:?}", app.image_status);
+        assert_eq!(cached_frames(&app), 2, "frame 1 and frame 0 for the min/max window");
+    }
+
     #[test]
     fn home_and_end_jump_to_first_and_last_frame_in_image_mode() {
         let (mut app, _dir) = frames_app();
@@ -4378,7 +4443,10 @@ mod tests {
         let file_node = app.tree_widget.selected_id;
         select_and_update(&mut app, file_node);
         assert!(app.decoded_image.is_some(), "{:?}", app.image_status);
-        assert_eq!(app.image_dataset.as_ref().map(|(file, _)| file.as_str()), Some("a/sub/test2.dcm"));
+        assert_eq!(
+            app.image_dataset.as_ref().map(|cached| cached.file.as_str()),
+            Some("a/sub/test2.dcm")
+        );
 
         fs::remove_file(dir.0.join("a/sub/test2.dcm")).unwrap();
         edit_element(&mut app, "a/sub/test2.dcm", tags::PATIENT_NAME, VR::PN, "Edited^Name");
@@ -4388,7 +4456,7 @@ mod tests {
             "image is rebuilt from the cache: {:?}",
             app.image_status
         );
-        let cached = &app.image_dataset.as_ref().unwrap().1;
+        let cached = &app.image_dataset.as_ref().unwrap().dataset;
         assert_eq!(dicom::trimmed_string(cached, tags::PATIENT_NAME).as_deref(), Some("Edited^Name"));
 
         let other_file = element_node(&app, "z/test.dcm", tags::MANUFACTURER);

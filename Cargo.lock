@@ -351,6 +351,8 @@ dependencies = [
  "dicom-encoding",
  "dicom-object",
  "dicom-transfer-syntax-registry",
+ "jpeg-decoder",
+ "jpeg-encoder",
  "ratatui",
  "slotmap",
  "tui-textarea",

@@ -2918,6 +2918,62 @@ mod tests {
         assert_eq!(second_name, "Second^Save");
     }
 
+    fn rle_file(path: &Path) -> FileDicomObject<InMemDicomObject> {
+        let frames: Vec<Vec<u8>> = [[1u16, 2, 3, 4], [500, 600, 700, 800]]
+            .iter()
+            .map(|samples| crate::pixel_codec::tests::rle_encode(samples, 1, 2))
+            .collect();
+        let offsets = vec![0, 8 + frames[0].len() as u32];
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.7")),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from("2.25.1")),
+            DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(2_u16)),
+            DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16_u16)),
+            DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, PrimitiveValue::from("MONOCHROME2")),
+            frames_element("2"),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom_core::value::Value::PixelSequence(dicom_core::value::PixelFragmentSequence::new(offsets, frames)),
+            ),
+        ]);
+        let file = obj
+            .with_meta(dicom_object::meta::FileMetaTableBuilder::new().transfer_syntax(dicom_dictionary_std::uids::RLE_LOSSLESS))
+            .unwrap();
+        file.write_to_file(path).unwrap();
+        file
+    }
+
+    #[test]
+    fn test_save_file_keeps_encapsulated_pixel_data() {
+        let dir = temp_test_dir("save-encapsulated");
+        let rle = rle_file(&dir.join("rle.dcm"));
+        fs::copy("testdata-compressed/jpeg-lossless-sv1-signed16.dcm", dir.join("jpeg.dcm")).unwrap();
+        let jpeg = dicom_object::open_file(dir.join("jpeg.dcm")).unwrap();
+        let mut dicom_data = DicomData::load(&dir, None).unwrap();
+
+        let mut results = Vec::new();
+        for (key, original) in [("rle.dcm", &rle), ("jpeg.dcm", &jpeg)] {
+            set_patient_name(&mut dicom_data, key, "Saved^Name");
+            let result = dicom_data.save_file(key).map_err(|err| err.to_string());
+            let saved = dicom_object::open_file(dir.join(key)).unwrap();
+            let decoded = crate::kitty_image::decode_frame(crate::kitty_image::PixelSource::file(&saved, None), 1);
+            results.push((key, result, original.clone(), saved, decoded));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        for (key, result, original, saved, decoded) in results {
+            assert_eq!(result, Ok(()), "{key}");
+            assert_eq!(trimmed_string(&saved, tags::PATIENT_NAME).as_deref(), Some("Saved^Name"), "{key}");
+            assert_eq!(saved.meta().transfer_syntax(), original.meta().transfer_syntax(), "{key}");
+            let pixels = |file: &FileDicomObject<InMemDicomObject>| file.element(tags::PIXEL_DATA).unwrap().value().clone();
+            assert!(matches!(pixels(&saved), dicom_core::value::Value::PixelSequence(_)), "{key}");
+            assert_eq!(pixels(&saved), pixels(&original), "{key}: offset table and fragments");
+            assert!(decoded.is_ok(), "{key}: {decoded:?}");
+        }
+    }
+
     #[test]
     fn test_save_file_refuses_when_file_changed_or_vanished_on_disk() {
         assert_real_test_dcm();

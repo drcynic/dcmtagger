@@ -94,6 +94,8 @@ OB/UN values are edited as hex bytes, OW values as 16-bit hex words and OF/OD/OL
 Image mode (`Tab`) controls the image panel; `Q`, `?` and `I` keep working. Zoom, window and (for multi-frame images) the frame and the playback rate are shown in the panel title.
 Playback runs at 1 to 60 fps (default 10) and stops when image mode is left, the help is opened or images are toggled off.
 A window changed with `H`/`J`/`K`/`L` is kept for further files of the same series and for all frames of a file. Window/level only applies to monochrome images; for palette color, RGB and YBR images the W/L keys show a hint instead.
+Supported transfer syntaxes: uncompressed (native and encapsulated), RLE Lossless, JPEG Baseline, JPEG Extended (8 bit only), JPEG Lossless
+and JPEG Lossless SV1. Other compressed images (e.g. JPEG 2000, JPEG-LS) show "Image not supported" with the transfer syntax name.
 
 ```
   h/←/l/→              - Pan left/right (when zoomed in)

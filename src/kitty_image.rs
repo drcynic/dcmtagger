@@ -1,3 +1,5 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -5,8 +7,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{cursor::MoveTo, execute};
 use dicom_core::{PrimitiveValue, Tag, VR, value::Value};
 use dicom_dictionary_std::tags;
-use dicom_object::InMemDicomObject;
+use dicom_object::{FileDicomObject, InMemDicomObject};
 use ratatui::layout::Rect;
+
+use crate::pixel_codec::{self, Codec, DecodedFrame, FrameColor, FrameLayout};
 
 const IMAGE_ID: u32 = 100;
 const PLACEMENT_ID: u32 = 100;
@@ -360,6 +364,86 @@ const COLOR_WINDOW: Window = Window {
     width: 256.0,
 };
 
+/// Budget for decoded frames of one file; frames beyond it are decoded again on every use.
+pub const FRAME_CACHE_BYTES: usize = 4 << 30;
+
+/// Decompressed frames of encapsulated pixel data, kept for frame steps and cine.
+#[derive(Debug)]
+pub struct FrameCache {
+    frames: RefCell<HashMap<u32, Arc<DecodedFrame>>>,
+    bytes: Cell<usize>,
+    budget: usize,
+}
+
+impl Default for FrameCache {
+    fn default() -> Self {
+        Self::with_budget(FRAME_CACHE_BYTES)
+    }
+}
+
+impl FrameCache {
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            frames: RefCell::default(),
+            bytes: Cell::new(0),
+            budget,
+        }
+    }
+
+    fn get(&self, frame_index: u32) -> Option<Arc<DecodedFrame>> {
+        self.frames.borrow().get(&frame_index).cloned()
+    }
+
+    fn insert(&self, frame_index: u32, frame: &Arc<DecodedFrame>) {
+        let bytes = self.bytes.get() + frame.byte_size();
+        if bytes <= self.budget {
+            self.bytes.set(bytes);
+            self.frames.borrow_mut().insert(frame_index, frame.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.frames.borrow().len()
+    }
+}
+
+/// Dataset of a shown image with the transfer syntax its pixel data is encoded in.
+#[derive(Debug, Clone, Copy)]
+pub struct PixelSource<'a> {
+    pub dataset: &'a InMemDicomObject,
+    pub transfer_syntax: &'a str,
+    pub cache: Option<&'a FrameCache>,
+}
+
+impl<'a> PixelSource<'a> {
+    pub fn file(file: &'a FileDicomObject<InMemDicomObject>, cache: Option<&'a FrameCache>) -> Self {
+        Self {
+            dataset: file,
+            transfer_syntax: file.meta().transfer_syntax(),
+            cache,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn native(dataset: &'a InMemDicomObject) -> Self {
+        Self {
+            dataset,
+            transfer_syntax: dicom_dictionary_std::uids::EXPLICIT_VR_LITTLE_ENDIAN,
+            cache: None,
+        }
+    }
+
+    /// Codec of encapsulated pixel data, `None` for native pixel data or an unsupported transfer syntax.
+    fn codec(&self) -> Option<Codec> {
+        let encapsulated = self
+            .dataset
+            .element(tags::PIXEL_DATA)
+            .is_ok_and(|e| matches!(e.value(), Value::PixelSequence(_)));
+        encapsulated.then(|| pixel_codec::codec_for(self.transfer_syntax).ok()).flatten()
+    }
+}
+
 /// A decoded frame together with the presentation state needed to re-window it without decoding again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedImage {
@@ -378,27 +462,29 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    pub fn from_dataset_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
-        let color = color_model(dataset)?;
+    pub fn from_dataset_frame(source: PixelSource, frame_index: u32) -> Result<Self, String> {
+        let dataset = source.dataset;
+        let color = color_model(source)?;
+        let mut notes = Vec::new();
         if color.is_color() {
+            let frame = decode_frame_for(source, frame_index, &color, &mut notes)?;
             return Ok(Self {
-                frame: decode_frame_for(dataset, frame_index, &color)?,
+                frame,
                 window: COLOR_WINDOW,
                 default_window: COLOR_WINDOW,
                 invert: false,
                 color,
                 voi_function: VoiFunction::Linear,
                 voi_lut: None,
-                note: None,
+                note: joined_notes(notes),
             });
         }
 
-        let mut notes = Vec::new();
-        let frame = decode_monochrome_frame(dataset, frame_index, &mut notes)?;
+        let frame = decode_monochrome_frame(source, frame_index, &mut notes)?;
         let (voi, _) = frame_voi(dataset, frame_index, &mut notes);
         let (window, voi_function) = voi.window.unwrap_or_else(|| {
             (
-                min_max_fallback_window(frame_index, &frame, || decode_frame(dataset, 0)),
+                min_max_fallback_window(frame_index, &frame, || decode_frame(source, 0)),
                 VoiFunction::Linear,
             )
         });
@@ -410,7 +496,7 @@ impl DecodedImage {
             color,
             voi_function,
             voi_lut: voi.lut,
-            note: (!notes.is_empty()).then(|| notes.join("; ")),
+            note: joined_notes(notes),
         })
     }
 
@@ -419,9 +505,10 @@ impl DecodedImage {
     /// window was not adjusted, also the current one. A frame without a window of its own gets the file-stable
     /// min/max fallback window as default (and its VOI LUT, if any), never the previous frame's window, so the
     /// default is the same as with `from_dataset_frame`.
-    pub fn with_frame(&self, dataset: &InMemDicomObject, frame_index: u32) -> Result<Self, String> {
+    pub fn with_frame(&self, source: PixelSource, frame_index: u32) -> Result<Self, String> {
+        let dataset = source.dataset;
         let mut next = Self {
-            frame: decode_frame_for(dataset, frame_index, &self.color)?,
+            frame: decode_frame_for(source, frame_index, &self.color, &mut Vec::new())?,
             window: self.window,
             default_window: self.default_window,
             invert: self.invert,
@@ -435,7 +522,7 @@ impl DecodedImage {
         {
             let default = voi.window.unwrap_or_else(|| {
                 (
-                    min_max_fallback_window(frame_index, &next.frame, || decode_frame(dataset, 0)),
+                    min_max_fallback_window(frame_index, &next.frame, || decode_frame(source, 0)),
                     VoiFunction::Linear,
                 )
             });
@@ -477,6 +564,10 @@ impl DecodedImage {
             rgb,
         }
     }
+}
+
+fn joined_notes(notes: Vec<String>) -> Option<String> {
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 fn optional_uint(dataset: &InMemDicomObject, tag: Tag) -> Option<u32> {
@@ -656,12 +747,17 @@ fn is_signed(dataset: &InMemDicomObject) -> bool {
     optional_uint(dataset, tags::PIXEL_REPRESENTATION) == Some(1)
 }
 
-pub fn color_model(dataset: &InMemDicomObject) -> Result<ColorModel, String> {
+/// Color model of the decoded samples: lossy JPEG color frames are already RGB, other decoders keep the stored
+/// photometric interpretation.
+pub fn color_model(source: PixelSource) -> Result<ColorModel, String> {
+    let dataset = source.dataset;
     let samples_per_pixel = optional_uint(dataset, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
     let photometric = optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION);
+    let decoded_as_rgb = source.codec().is_some_and(|codec| codec.converts_to_rgb(samples_per_pixel));
     match (samples_per_pixel, photometric.as_deref()) {
         (1, Some("PALETTE COLOR")) => Ok(ColorModel::Palette(Arc::new(palette_from_dataset(dataset)?))),
         (1, _) => Ok(ColorModel::Monochrome),
+        (3, Some("RGB" | "YBR_FULL" | "YBR_FULL_422" | "YBR_PARTIAL_422" | "YBR_PARTIAL_420")) if decoded_as_rgb => Ok(ColorModel::Rgb),
         (3, Some("RGB")) => Ok(ColorModel::Rgb),
         (3, Some("YBR_FULL" | "YBR_FULL_422")) => Ok(ColorModel::YbrFull),
         (3, Some(other @ ("YBR_PARTIAL_422" | "YBR_PARTIAL_420" | "YBR_ICT" | "YBR_RCT"))) => Err(format!(
@@ -760,11 +856,11 @@ struct StoredFrame {
     values: Vec<i32>,
 }
 
-fn decode_frame_for(dataset: &InMemDicomObject, frame_index: u32, color: &ColorModel) -> Result<RawFrame, String> {
+fn decode_frame_for(source: PixelSource, frame_index: u32, color: &ColorModel, notes: &mut Vec<String>) -> Result<RawFrame, String> {
     if !color.is_color() {
-        return decode_frame(dataset, frame_index);
+        return decode_monochrome_frame(source, frame_index, notes);
     }
-    let stored = decode_stored_frame(dataset, frame_index)?;
+    let stored = decode_stored_frame(source, frame_index, notes)?;
     let values = match color {
         ColorModel::Rgb => stored
             .values
@@ -801,17 +897,17 @@ fn ybr_full_to_rgb([y, cb, cr]: [f64; 3]) -> [f32; 3] {
     [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb].map(|v| v.round().clamp(0.0, 255.0) as f32)
 }
 
-/// Decodes one frame of uncompressed monochrome pixel data into modality values.
-pub fn decode_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<RawFrame, String> {
-    decode_monochrome_frame(dataset, frame_index, &mut Vec::new())
+/// Decodes one frame of monochrome pixel data into modality values.
+pub fn decode_frame(source: PixelSource, frame_index: u32) -> Result<RawFrame, String> {
+    decode_monochrome_frame(source, frame_index, &mut Vec::new())
 }
 
-fn decode_monochrome_frame(dataset: &InMemDicomObject, frame_index: u32, notes: &mut Vec<String>) -> Result<RawFrame, String> {
-    let stored = decode_stored_frame(dataset, frame_index)?;
+fn decode_monochrome_frame(source: PixelSource, frame_index: u32, notes: &mut Vec<String>) -> Result<RawFrame, String> {
+    let stored = decode_stored_frame(source, frame_index, notes)?;
     if stored.samples_per_pixel != 1 {
         return Err(format!("Image not supported: {} samples per pixel", stored.samples_per_pixel));
     }
-    let values = match modality_transform(dataset, frame_index, notes) {
+    let values = match modality_transform(source.dataset, frame_index, notes) {
         ModalityTransform::Rescale { slope, intercept } => stored
             .values
             .into_iter()
@@ -826,18 +922,21 @@ fn decode_monochrome_frame(dataset: &InMemDicomObject, frame_index: u32, notes: 
     })
 }
 
-fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<StoredFrame, String> {
+/// Image Pixel attributes of the dataset, validated.
+struct PixelLayout {
+    width: u32,
+    height: u32,
+    bits_allocated: u32,
+    samples_per_pixel: u32,
+    bits_stored: u32,
+    high_bit: u32,
+    frames: u32,
+}
+
+fn pixel_layout(dataset: &InMemDicomObject) -> Result<PixelLayout, String> {
     let uint_attr = |tag: Tag, name: &str| -> Result<u32, String> {
         optional_uint(dataset, tag).ok_or_else(|| format!("Image not supported: missing {name}"))
     };
-
-    let pixel_data = dataset.element(tags::PIXEL_DATA).map_err(|_| "No pixel data".to_string())?;
-    let pixels = match pixel_data.value() {
-        Value::Primitive(p) => p,
-        Value::PixelSequence(_) => return Err("Image not supported: compressed transfer syntax".to_string()),
-        Value::Sequence(_) => return Err("Image not supported: invalid pixel data".to_string()),
-    };
-
     let width = uint_attr(tags::COLUMNS, "Columns")?;
     let height = uint_attr(tags::ROWS, "Rows")?;
     let bits_allocated = uint_attr(tags::BITS_ALLOCATED, "BitsAllocated")?;
@@ -848,6 +947,175 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
     if width == 0 || height == 0 {
         return Err("Image not supported: empty image".to_string());
     }
+    if bits_allocated != 8 && bits_allocated != 16 {
+        return Err(format!("Image not supported: {bits_allocated} bits allocated"));
+    }
+    let bits_stored = optional_uint(dataset, tags::BITS_STORED).unwrap_or(bits_allocated);
+    let high_bit = optional_uint(dataset, tags::HIGH_BIT).unwrap_or(bits_stored.saturating_sub(1));
+    if bits_stored == 0 || bits_stored > bits_allocated || high_bit + 1 < bits_stored || high_bit >= bits_allocated {
+        return Err(format!("Image not supported: BitsStored {bits_stored} with HighBit {high_bit}"));
+    }
+    Ok(PixelLayout {
+        width,
+        height,
+        bits_allocated,
+        samples_per_pixel,
+        bits_stored,
+        high_bit,
+        frames: number_of_frames(dataset),
+    })
+}
+
+/// Raw samples of one frame, interleaved and at full resolution, before BitsStored/HighBit are applied.
+struct FrameSamples {
+    raw: RawSamples,
+    bits_stored: u32,
+    high_bit: u32,
+}
+
+enum RawSamples {
+    Owned(Vec<u16>),
+    Decoded(Arc<DecodedFrame>),
+}
+
+impl RawSamples {
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            RawSamples::Owned(samples) => samples,
+            RawSamples::Decoded(frame) => &frame.samples,
+        }
+    }
+}
+
+fn decode_stored_frame(source: PixelSource, frame_index: u32, notes: &mut Vec<String>) -> Result<StoredFrame, String> {
+    let dataset = source.dataset;
+    let pixel_data = dataset.element(tags::PIXEL_DATA).map_err(|_| "No pixel data".to_string())?;
+    let codec = match pixel_data.value() {
+        Value::PixelSequence(_) => Some(pixel_codec::codec_for(source.transfer_syntax)?),
+        Value::Primitive(_) => None,
+        Value::Sequence(_) => return Err("Image not supported: invalid pixel data".to_string()),
+    };
+    let layout = pixel_layout(dataset)?;
+    if frame_index >= layout.frames {
+        return Err(format!(
+            "Image not supported: frame {} of {} requested",
+            frame_index + 1,
+            layout.frames
+        ));
+    }
+
+    let samples = match (pixel_data.value(), codec) {
+        (Value::Primitive(pixels), _) => native_frame_samples(dataset, &layout, pixels, frame_index)?,
+        (Value::PixelSequence(fragments), Some(Codec::EncapsulatedUncompressed)) => {
+            let data = pixel_codec::frame_data(
+                fragments,
+                extended_offsets(dataset).as_deref(),
+                layout.frames,
+                Codec::EncapsulatedUncompressed,
+                frame_index,
+            )?;
+            native_frame_samples(dataset, &layout, &PrimitiveValue::U8(data.into_owned().into()), 0)?
+        }
+        (Value::PixelSequence(fragments), Some(codec)) => {
+            let decoded = match source.cache.and_then(|cache| cache.get(frame_index)) {
+                Some(decoded) => decoded,
+                None => {
+                    let data = pixel_codec::frame_data(fragments, extended_offsets(dataset).as_deref(), layout.frames, codec, frame_index)?;
+                    let photometric = optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION);
+                    let frame_layout = FrameLayout {
+                        width: layout.width,
+                        height: layout.height,
+                        samples_per_pixel: layout.samples_per_pixel,
+                        bits_allocated: layout.bits_allocated,
+                        photometric: photometric.as_deref(),
+                    };
+                    let decoded = Arc::new(pixel_codec::decode_frame(codec, &data, &frame_layout, frame_index)?);
+                    if let Some(cache) = source.cache {
+                        cache.insert(frame_index, &decoded);
+                    }
+                    decoded
+                }
+            };
+            decoded_frame_samples(dataset, &layout, codec, decoded, notes)?
+        }
+        _ => return Err("Image not supported: invalid pixel data".to_string()),
+    };
+
+    let signed = is_signed(dataset);
+    let values = samples
+        .raw
+        .as_slice()
+        .iter()
+        .map(|&r| stored_value(r, samples.bits_stored, samples.high_bit, signed))
+        .collect();
+    Ok(StoredFrame {
+        width: layout.width,
+        height: layout.height,
+        samples_per_pixel: layout.samples_per_pixel,
+        bits_stored: samples.bits_stored,
+        signed,
+        values,
+    })
+}
+
+/// Extended Offset Table (7FE0,0001), OV; may also arrive as raw little endian bytes.
+fn extended_offsets(dataset: &InMemDicomObject) -> Option<Vec<u64>> {
+    match dataset.element(tags::EXTENDED_OFFSET_TABLE).ok()?.value().primitive()? {
+        PrimitiveValue::U64(offsets) => Some(offsets.to_vec()),
+        PrimitiveValue::U8(bytes) => Some(bytes.as_chunks::<8>().0.iter().map(|&b| u64::from_le_bytes(b)).collect()),
+        _ => None,
+    }
+}
+
+/// A decoded frame with less precision than BitsStored (e.g. 8-bit lossy JPEG declared as 12 bit) uses the JPEG
+/// precision; a higher precision is masked to BitsStored like native data.
+fn decoded_frame_samples(
+    dataset: &InMemDicomObject,
+    layout: &PixelLayout,
+    codec: Codec,
+    decoded: Arc<DecodedFrame>,
+    notes: &mut Vec<String>,
+) -> Result<FrameSamples, String> {
+    let (mut bits_stored, mut high_bit) = (layout.bits_stored, layout.high_bit);
+    if let Some(precision) = decoded.precision.map(u32::from) {
+        if precision > layout.bits_allocated {
+            return Err(format!(
+                "Image not supported: JPEG precision {precision}, BitsAllocated {}",
+                layout.bits_allocated
+            ));
+        }
+        if precision < bits_stored {
+            notes.push(format!("JPEG precision {precision}, BitsStored {bits_stored}; using JPEG precision"));
+            (bits_stored, high_bit) = (precision, precision - 1);
+        }
+    }
+    if decoded.color == FrameColor::Rgb
+        && codec == Codec::JpegLossy
+        && optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION).is_some_and(|p| p.starts_with("YBR_PARTIAL"))
+    {
+        notes.push("partial range treated as full".to_string());
+    }
+    Ok(FrameSamples {
+        raw: RawSamples::Decoded(decoded),
+        bits_stored,
+        high_bit,
+    })
+}
+
+/// Samples of frame `frame_index` of native pixel data; 4:2:2 pixel pairs are expanded and planar data interleaved.
+fn native_frame_samples(
+    dataset: &InMemDicomObject,
+    layout: &PixelLayout,
+    pixels: &PrimitiveValue,
+    frame_index: u32,
+) -> Result<FrameSamples, String> {
+    let PixelLayout {
+        width,
+        height,
+        bits_allocated,
+        samples_per_pixel,
+        ..
+    } = *layout;
     let ybr_422 = samples_per_pixel == 3 && optional_str(dataset, tags::PHOTOMETRIC_INTERPRETATION).as_deref() == Some("YBR_FULL_422");
     if ybr_422 && width % 2 != 0 {
         return Err(format!("Image not supported: YBR_FULL_422 with odd width {width}"));
@@ -863,20 +1131,8 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
         (16, PrimitiveValue::U8(b)) => b.len() / 2,
         (8, PrimitiveValue::U8(b)) => b.len(),
         (8, PrimitiveValue::U16(v)) => v.len() * 2,
-        (16 | 8, _) => return Err("Image not supported: unexpected pixel data type".to_string()),
-        _ => return Err(format!("Image not supported: {bits_allocated} bits allocated")),
+        _ => return Err("Image not supported: unexpected pixel data type".to_string()),
     };
-
-    let bits_stored = optional_uint(dataset, tags::BITS_STORED).unwrap_or(bits_allocated);
-    let high_bit = optional_uint(dataset, tags::HIGH_BIT).unwrap_or(bits_stored.saturating_sub(1));
-    if bits_stored == 0 || bits_stored > bits_allocated || high_bit + 1 < bits_stored || high_bit >= bits_allocated {
-        return Err(format!("Image not supported: BitsStored {bits_stored} with HighBit {high_bit}"));
-    }
-
-    let frames = number_of_frames(dataset);
-    if frame_index >= frames {
-        return Err(format!("Image not supported: frame {} of {frames} requested", frame_index + 1));
-    }
 
     let pixel_count = width as usize * height as usize;
     let frame_len = pixel_count * stored_samples_per_pixel as usize;
@@ -928,15 +1184,10 @@ fn decode_stored_frame(dataset: &InMemDicomObject, frame_index: u32) -> Result<S
         raw = (0..frame_len).map(|i| raw[(i % 3) * pixel_count + i / 3]).collect();
     }
 
-    let signed = is_signed(dataset);
-    let values = raw.into_iter().map(|r| stored_value(r, bits_stored, high_bit, signed)).collect();
-    Ok(StoredFrame {
-        width,
-        height,
-        samples_per_pixel,
-        bits_stored,
-        signed,
-        values,
+    Ok(FrameSamples {
+        raw: RawSamples::Owned(raw),
+        bits_stored: layout.bits_stored,
+        high_bit: layout.high_bit,
     })
 }
 
@@ -1085,7 +1336,7 @@ mod tests {
     }
 
     fn rgb_image_from_dataset(obj: &InMemDicomObject) -> Result<RgbImage, String> {
-        DecodedImage::from_dataset_frame(obj, 0).map(|image| image.to_rgb())
+        DecodedImage::from_dataset_frame(PixelSource::native(obj), 0).map(|image| image.to_rgb())
     }
 
     fn put_us(obj: &mut InMemDicomObject, tag: Tag, value: u16) {
@@ -1119,12 +1370,28 @@ mod tests {
     }
 
     #[test]
-    fn compressed_pixel_data() {
-        let fragments = PixelFragmentSequence::new(vec![], vec![vec![1u8, 2, 3, 4]]);
-        let obj = dataset(Some(1), Some(2), 16, Some(Value::PixelSequence(fragments)));
+    fn unsupported_transfer_syntaxes() {
+        let obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 0]));
+        for (uid, name) in [
+            ("1.2.840.10008.1.2.4.91", "JPEG 2000 Image Compression (1.2.840.10008.1.2.4.91)"),
+            (
+                "1.2.840.10008.1.2.4.80",
+                "JPEG-LS Lossless Image Compression (1.2.840.10008.1.2.4.80)",
+            ),
+            (
+                "1.2.840.10008.1.2.4.100",
+                "MPEG2 Main Profile / Main Level (1.2.840.10008.1.2.4.100)",
+            ),
+            ("1.2.3.4", "transfer syntax 1.2.3.4"),
+        ] {
+            let file = with_fragments(&obj, uid, vec![], vec![vec![1, 2, 3, 4]]);
+            assert_eq!(decode_file(&file, 0), Err(format!("Image not supported: {name}")));
+        }
+        let file = with_fragments(&obj, "1.2.840.10008.1.2.1", vec![], vec![vec![1, 2, 3, 4]]);
         assert_eq!(
-            rgb_image_from_dataset(&obj),
-            Err("Image not supported: compressed transfer syntax".to_string())
+            decode_file(&file, 0),
+            Err("Image not supported: Explicit VR Little Endian (1.2.840.10008.1.2.1)".to_string()),
+            "encapsulated pixel data in a native transfer syntax"
         );
     }
 
@@ -1139,14 +1406,14 @@ mod tests {
     #[test]
     fn image_16_bit_from_bytes() {
         let obj = dataset(Some(1), Some(2), 16, u8_pixels(&[0xF0, 0x0F, 0x00, 0x01]));
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![4080.0, 256.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![4080.0, 256.0]);
         assert_eq!(rgb_image_from_dataset(&obj).unwrap().rgb, vec![0xFF, 0xFF, 0xFF, 0, 0, 0]);
     }
 
     #[test]
     fn image_8_bit() {
         let obj = dataset(Some(2), Some(1), 8, u8_pixels(&[7, 200]));
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![7.0, 200.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![7.0, 200.0]);
         let image = rgb_image_from_dataset(&obj).unwrap();
         assert_eq!((image.width, image.height), (1, 2));
         assert_eq!(image.rgb, vec![0, 0, 0, 255, 255, 255]);
@@ -1155,13 +1422,13 @@ mod tests {
     #[test]
     fn image_8_bit_stored_as_words() {
         let obj = dataset(Some(1), Some(2), 8, u16_pixels(&[0xC807]));
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![7.0, 200.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![7.0, 200.0]);
     }
 
     #[test]
     fn multi_frame_uses_first_frame() {
         let obj = dataset(Some(1), Some(1), 8, u8_pixels(&[1, 2, 3]));
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![1.0]);
     }
 
     #[test]
@@ -1249,7 +1516,7 @@ mod tests {
         ];
         let pixels: Vec<u8> = colors.iter().flat_map(|c| rgb_to_ybr_full(c.map(f64::from))).collect();
         let obj = ybr_dataset("YBR_FULL", colors.len() as u16, 0, &pixels);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.color, ColorModel::YbrFull);
         assert!(image.color.is_color());
         assert_close(&image.to_rgb().rgb, &colors.concat());
@@ -1266,7 +1533,7 @@ mod tests {
         let red = rgb_to_ybr_full([255.0, 0.0, 0.0]);
         let gray = rgb_to_ybr_full([100.0, 100.0, 100.0]);
         let obj = ybr_dataset("YBR_FULL_422", 4, 0, &[red[0], red[0], red[1], red[2], 50, 150, gray[1], gray[2]]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.color, ColorModel::YbrFull);
         assert_close(&image.to_rgb().rgb, &[255, 0, 0, 255, 0, 0, 50, 50, 50, 150, 150, 150]);
     }
@@ -1275,8 +1542,11 @@ mod tests {
     fn ybr_full_422_multi_frame_and_truncated() {
         let mut obj = ybr_dataset("YBR_FULL_422", 2, 0, &[1, 2, 128, 128, 3, 4, 128, 128]);
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        assert_eq!(image.with_frame(&obj, 1).unwrap().to_rgb().rgb, vec![3, 3, 3, 4, 4, 4]);
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        assert_eq!(
+            image.with_frame(PixelSource::native(&obj), 1).unwrap().to_rgb().rgb,
+            vec![3, 3, 3, 4, 4, 4]
+        );
 
         let obj = ybr_dataset("YBR_FULL_422", 2, 0, &[1, 2, 128]);
         assert_eq!(
@@ -1340,7 +1610,7 @@ mod tests {
     #[test]
     fn rgb_interleaved() {
         let obj = rgb_dataset(1, 2, 0, &[255, 0, 10, 1, 2, 3]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.color, ColorModel::Rgb);
         assert_eq!(image.to_rgb().rgb, vec![255, 0, 10, 1, 2, 3]);
     }
@@ -1356,7 +1626,7 @@ mod tests {
         let mut obj = rgb_dataset(1, 1, 0, &[200, 100, 50]);
         put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "10");
         put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "2");
-        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let mut image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         image.window = Window { center: 0.0, width: 1.0 };
         assert_eq!(image.to_rgb().rgb, vec![200, 100, 50]);
     }
@@ -1365,8 +1635,8 @@ mod tests {
     fn rgb_multi_frame_and_truncated() {
         let mut obj = rgb_dataset(1, 1, 0, &[1, 2, 3, 4, 5, 6]);
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        assert_eq!(image.with_frame(&obj, 1).unwrap().to_rgb().rgb, vec![4, 5, 6]);
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        assert_eq!(image.with_frame(PixelSource::native(&obj), 1).unwrap().to_rgb().rgb, vec![4, 5, 6]);
 
         let obj = rgb_dataset(1, 2, 0, &[1, 2, 3, 4]);
         assert_eq!(
@@ -1409,7 +1679,7 @@ mod tests {
                 words(&[0xFF00, 0x00FF, 0x2000]),
             ],
         );
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.color.is_color());
         assert_eq!(image.to_rgb().rgb, vec![0x00, 0x12, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x40, 0x20]);
     }
@@ -1449,7 +1719,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 0xFFFF]));
         let lut: Vec<u16> = (0..=0xFFFFu16).collect();
         put_palette(&mut obj, [0, 0, 16], [words(&lut), words(&lut), words(&lut)]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         let ColorModel::Palette(palette) = &image.color else {
             panic!("palette expected")
         };
@@ -1515,8 +1785,8 @@ mod tests {
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
         let lut = || words(&[0x0100, 0x0200]);
         put_palette(&mut obj, [2, 0, 16], [lut(), lut(), lut()]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        let next = image.with_frame(&obj, 1).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        let next = image.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(next.color, image.color);
         assert_eq!(next.to_rgb().rgb, vec![2, 2, 2]);
     }
@@ -1525,7 +1795,10 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0xF123, 0x0FFF]));
         put_us(&mut obj, tags::BITS_STORED, 12);
         put_us(&mut obj, tags::HIGH_BIT, 11);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![0x123 as f32, 0xFFF as f32]);
+        assert_eq!(
+            decode_frame(PixelSource::native(&obj), 0).unwrap().values,
+            vec![0x123 as f32, 0xFFF as f32]
+        );
     }
 
     #[test]
@@ -1533,7 +1806,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(1), 16, u16_pixels(&[0x8ABC]));
         put_us(&mut obj, tags::BITS_STORED, 12);
         put_us(&mut obj, tags::HIGH_BIT, 15);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![0x8AB as f32]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![0x8AB as f32]);
     }
 
     #[test]
@@ -1542,11 +1815,14 @@ mod tests {
         put_us(&mut obj, tags::BITS_STORED, 12);
         put_us(&mut obj, tags::HIGH_BIT, 11);
         put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![-2048.0, 2047.0, -1.0]);
+        assert_eq!(
+            decode_frame(PixelSource::native(&obj), 0).unwrap().values,
+            vec![-2048.0, 2047.0, -1.0]
+        );
 
         let mut obj = dataset(Some(1), Some(1), 16, u16_pixels(&[0xFC18]));
         put_us(&mut obj, tags::PIXEL_REPRESENTATION, 1);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![-1000.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![-1000.0]);
     }
 
     #[test]
@@ -1554,7 +1830,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 1000]));
         put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, "2");
         put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "-1024 ");
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![-1024.0, 976.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![-1024.0, 976.0]);
     }
 
     #[test]
@@ -1562,7 +1838,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(1), 8, u8_pixels(&[0]));
         put_us(&mut obj, tags::BITS_STORED, 12);
         assert_eq!(
-            decode_frame(&obj, 0),
+            decode_frame(PixelSource::native(&obj), 0),
             Err("Image not supported: BitsStored 12 with HighBit 11".to_string())
         );
     }
@@ -1572,14 +1848,17 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[1, 2, 3, 4, 5, 6]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "3");
         assert_eq!(number_of_frames(&obj), 3);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1.0, 2.0]);
-        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![3.0, 4.0]);
-        assert_eq!(decode_frame(&obj, 2).unwrap().values, vec![5.0, 6.0]);
-        assert_eq!(decode_frame(&obj, 3), Err("Image not supported: frame 4 of 3 requested".to_string()));
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![1.0, 2.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 1).unwrap().values, vec![3.0, 4.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 2).unwrap().values, vec![5.0, 6.0]);
+        assert_eq!(
+            decode_frame(PixelSource::native(&obj), 3),
+            Err("Image not supported: frame 4 of 3 requested".to_string())
+        );
 
         let mut obj = dataset(Some(1), Some(2), 8, u16_pixels(&[0x0201, 0x0403, 0x0605]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "3");
-        assert_eq!(decode_frame(&obj, 2).unwrap().values, vec![5.0, 6.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 2).unwrap().values, vec![5.0, 6.0]);
     }
 
     #[test]
@@ -1587,7 +1866,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[1, 2, 3]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
         assert_eq!(
-            decode_frame(&obj, 1),
+            decode_frame(PixelSource::native(&obj), 1),
             Err("Image not supported: 3 pixels found, 4 needed for frame 2".to_string())
         );
     }
@@ -1596,8 +1875,8 @@ mod tests {
     fn min_max_window_of_later_frame_comes_from_frame_0() {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        let second = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(second.frame.values, vec![100.0, 200.0]);
         assert_eq!(second.default_window, first.default_window);
         assert_eq!(second.window, first.window);
@@ -1623,15 +1902,15 @@ mod tests {
     fn with_frame_keeps_window() {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20, 100, 200]));
         put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
-        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let mut image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         image.window = Window { center: 50.0, width: 9.0 };
-        let next = image.with_frame(&obj, 1).unwrap();
+        let next = image.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(next.frame.values, vec![100.0, 200.0]);
         assert_eq!(
             (next.window, next.default_window, next.invert),
             (image.window, image.default_window, image.invert)
         );
-        assert!(image.with_frame(&obj, 2).is_err());
+        assert!(image.with_frame(PixelSource::native(&obj), 2).is_err());
     }
 
     #[test]
@@ -1675,7 +1954,7 @@ mod tests {
     fn missing_window_falls_back_to_min_max() {
         let obj = dataset(Some(1), Some(3), 16, u16_pixels(&[100, 300, 200]));
         assert_eq!(window_from_dataset(&obj, VoiFunction::Linear), None);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(
             image.window,
             Window {
@@ -1761,24 +2040,27 @@ mod tests {
         let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[8, 10, 12]));
         put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "10");
         put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "0.5");
-        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().voi_function, VoiFunction::Linear);
+        assert_eq!(
+            DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap().voi_function,
+            VoiFunction::Linear
+        );
 
         put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "LINEAR_EXACT");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(
             (image.voi_function, image.window.width, image.note.clone()),
             (VoiFunction::LinearExact, 0.5, None)
         );
         assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 128, 128, 128, 255, 255, 255]);
-        let next = image.with_frame(&obj, 0).unwrap();
+        let next = image.with_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(next.voi_function, VoiFunction::LinearExact);
 
         put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "SIGMOID ");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!((image.voi_function, image.note), (VoiFunction::Sigmoid, None));
 
         put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "CUSTOM");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.voi_function, VoiFunction::Linear);
         assert_eq!(image.note.as_deref(), Some("VOI LUT function CUSTOM not supported, using LINEAR"));
     }
@@ -1787,7 +2069,7 @@ mod tests {
     fn voi_lut_function_without_window_uses_linear_min_max() {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
         put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "SIGMOID");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.voi_function, VoiFunction::Linear);
         assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
     }
@@ -1812,8 +2094,11 @@ mod tests {
             tags::MODALITY_LUT_SEQUENCE,
             vec![lut_item([3, 100, 16], words(&[1000, 2000, 3000]))],
         );
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1000.0, 1000.0, 2000.0, 3000.0, 3000.0]);
-        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+        assert_eq!(
+            decode_frame(PixelSource::native(&obj), 0).unwrap().values,
+            vec![1000.0, 1000.0, 2000.0, 3000.0, 3000.0]
+        );
+        assert_eq!(DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap().note, None);
     }
 
     #[test]
@@ -1825,7 +2110,7 @@ mod tests {
             words(&[10, 20, 30]),
         ] {
             put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([3, 0, 8], data)]);
-            assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![10.0, 20.0, 30.0]);
+            assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![10.0, 20.0, 30.0]);
         }
     }
 
@@ -1838,7 +2123,7 @@ mod tests {
             tags::MODALITY_LUT_SEQUENCE,
             vec![lut_item([2, (-1i16) as u16, 16], words(&[7, 9]))],
         );
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![7.0, 7.0, 9.0, 9.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![7.0, 7.0, 9.0, 9.0]);
 
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 1]));
         let mut item = lut_item([0, 0, 16], words(&[7, 9]));
@@ -1848,7 +2133,7 @@ mod tests {
             PrimitiveValue::I16([2, -1, 16][..].into()),
         ));
         put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![item]);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![9.0, 9.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![9.0, 9.0]);
     }
 
     #[test]
@@ -1856,7 +2141,7 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 16, u16_pixels(&[0, 0xFFFF]));
         let lut: Vec<u16> = (0..=0xFFFFu16).rev().collect();
         put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([0, 0, 16], words(&lut))]);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![65535.0, 0.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![65535.0, 0.0]);
 
         put_luts(
             &mut obj,
@@ -1864,20 +2149,20 @@ mod tests {
             vec![lut_item([0, 0, 16], words(&lut[..1000]))],
         );
         put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "5");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.frame.values, vec![5.0, 65540.0]);
         assert_eq!(
             image.note.as_deref(),
             Some("Modality LUT not supported (LUT Data too short), using rescale slope/intercept")
         );
-        assert_eq!(image.with_frame(&obj, 0).unwrap().note, image.note);
+        assert_eq!(image.with_frame(PixelSource::native(&obj), 0).unwrap().note, image.note);
     }
 
     #[test]
     fn invalid_modality_lut_adds_a_note() {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[10, 20]));
         put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![lut_item([2, 0, 20], words(&[0, 0]))]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.frame.values, vec![10.0, 20.0]);
         assert_eq!(
             image.note.as_deref(),
@@ -1887,7 +2172,7 @@ mod tests {
         let mut item = lut_item([2, 0, 16], words(&[0, 0]));
         item.remove_element(tags::LUT_DATA);
         put_luts(&mut obj, tags::MODALITY_LUT_SEQUENCE, vec![item]);
-        let note = DecodedImage::from_dataset_frame(&obj, 0).unwrap().note;
+        let note = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap().note;
         assert_eq!(
             note.as_deref(),
             Some("Modality LUT not supported (missing LUT Data), using rescale slope/intercept")
@@ -1898,7 +2183,7 @@ mod tests {
     fn voi_lut_is_used_without_window() {
         let mut obj = dataset(Some(1), Some(4), 8, u8_pixels(&[0, 1, 2, 3]));
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([3, 1, 12], words(&[0, 2048, 4095]))]);
-        let mut image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let mut image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.uses_voi_lut());
         assert_eq!(image.note, None);
         assert_eq!(image.default_window, window_from_min_max(&image.frame));
@@ -1913,7 +2198,7 @@ mod tests {
         assert_eq!(image.to_rgb().rgb, lut_rgb);
 
         put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME1");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.to_rgb().rgb, [255, 255, 127, 0].into_iter().flat_map(gray).collect::<Vec<_>>());
     }
 
@@ -1921,7 +2206,7 @@ mod tests {
         let pixels: Vec<u16> = (0..entries.len() as u16).collect();
         let mut obj = dataset(Some(1), Some(pixels.len() as u16), 16, u16_pixels(&pixels));
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item(descriptor, words(entries))]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.uses_voi_lut());
         image.to_rgb().rgb.into_iter().step_by(3).collect()
     }
@@ -1951,7 +2236,7 @@ mod tests {
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([2, 0, 8], words(&[0, 255]))]);
         put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "15");
         put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "10");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!((image.voi_lut.as_ref(), image.uses_voi_lut()), (None, false));
         assert_eq!(image.window, Window { center: 15.0, width: 10.0 });
     }
@@ -1961,17 +2246,17 @@ mod tests {
         let mut obj = dataset(Some(1), Some(2), 8, u8_pixels(&[0, 1]));
         let lut = || lut_item([2, 0, 8], words(&[0, 255]));
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut(), lut()]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.uses_voi_lut());
         assert_eq!(image.note.as_deref(), Some("2 VOI LUTs, using the first"));
 
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([3, 0, 8], words(&[0]))]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!((image.voi_lut, image.window), (None, window_from_min_max(&image.frame)));
         assert_eq!(image.note.as_deref(), Some("VOI LUT not supported (LUT Data too short), using W/L"));
 
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![]);
-        assert_eq!(DecodedImage::from_dataset_frame(&obj, 0).unwrap().note, None);
+        assert_eq!(DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap().note, None);
     }
 
     #[test]
@@ -1983,7 +2268,7 @@ mod tests {
             tags::VOILUT_SEQUENCE,
             vec![lut_item([2, (-1i16) as u16, 16], words(&[0, 0xFFFF]))],
         );
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.frame.values, vec![-1024.0, 0.0, 1024.0]);
         assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255, 255, 255, 255]);
 
@@ -1994,7 +2279,7 @@ mod tests {
             vec![lut_item([0, 0, 16], words(&[100; 65536]))],
         );
         put_luts(&mut obj, tags::VOILUT_SEQUENCE, vec![lut_item([2, 100, 8], words(&[0, 255]))]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.frame.values, vec![100.0; 3]);
         assert_eq!(image.to_rgb().rgb, vec![0; 9]);
     }
@@ -2011,7 +2296,7 @@ mod tests {
             DataSetSequence::from(vec![item(&[(tags::RESCALE_INTERCEPT, VR::DS, "1")])]),
         ));
         put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(
             (image.window, image.frame.values.clone()),
             (Window { center: 15.0, width: 10.0 }, vec![11.0, 21.0])
@@ -2076,11 +2361,11 @@ mod tests {
             vec![voi_group("1", "1", None), voi_group("2", "2", None)],
         );
 
-        let image = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(image.frame.values, vec![190.0, 390.0]);
         assert_eq!(image.window, Window { center: 40.0, width: 30.0 });
         assert_eq!((image.voi_function, image.note.clone()), (VoiFunction::Sigmoid, None));
-        assert_eq!(image.with_frame(&obj, 0).unwrap().window, image.window);
+        assert_eq!(image.with_frame(PixelSource::native(&obj), 0).unwrap().window, image.window);
     }
 
     #[test]
@@ -2091,12 +2376,12 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![voi_group("15", "10", None), voi_group("150", "100", Some("LINEAR_EXACT"))],
         );
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(
             (first.window, first.voi_function),
             (Window { center: 15.0, width: 10.0 }, VoiFunction::Linear)
         );
-        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        let second = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(
             (second.window, second.voi_function),
             (
@@ -2108,7 +2393,7 @@ mod tests {
             )
         );
 
-        let next = first.with_frame(&obj, 1).unwrap();
+        let next = first.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(
             (next.window, next.default_window, next.voi_function),
             (second.window, second.window, second.voi_function)
@@ -2116,7 +2401,7 @@ mod tests {
 
         let mut adjusted = first.clone();
         adjusted.window = Window { center: 50.0, width: 9.0 };
-        let next = adjusted.with_frame(&obj, 1).unwrap();
+        let next = adjusted.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(
             (next.window, next.default_window, next.voi_function),
             (adjusted.window, second.window, VoiFunction::Linear)
@@ -2131,8 +2416,8 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![rescale_group("1", "0"), rescale_group("0.5", "1")],
         );
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![10.0, 20.0]);
-        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![51.0, 101.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![10.0, 20.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 1).unwrap().values, vec![51.0, 101.0]);
     }
 
     #[test]
@@ -2148,7 +2433,7 @@ mod tests {
             DataSetSequence::from(vec![item(&[(tags::RESCALE_SLOPE, VR::DS, "3")])]),
         ));
         put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!(image.frame.values, vec![10.0, 20.0]);
         assert_eq!(
             (image.window, image.voi_function),
@@ -2164,10 +2449,10 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![voi_group("15", "10", None)],
         );
-        let image = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(image.window, window_from_min_max(&frame(&[10.0, 20.0])));
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        assert_eq!(first.with_frame(&obj, 1).unwrap(), image);
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        assert_eq!(first.with_frame(PixelSource::native(&obj), 1).unwrap(), image);
     }
 
     fn three_frames_without_window_in_frame_1(frame_1_group: InMemDicomObject) -> InMemDicomObject {
@@ -2191,34 +2476,45 @@ mod tests {
         ];
         for frame_1_group in frame_1_groups {
             let obj = three_frames_without_window_in_frame_1(frame_1_group);
-            let direct = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+            let direct = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
             assert_eq!(
                 (direct.default_window, direct.voi_function, direct.voi_lut.clone()),
                 (window_from_min_max(&frame(&[10.0, 20.0])), VoiFunction::Linear, None)
             );
-            let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-            let stepped = first.with_frame(&obj, 1).unwrap();
+            let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+            let stepped = first.with_frame(PixelSource::native(&obj), 1).unwrap();
             assert_eq!(
                 (stepped.window, stepped.default_window, stepped.voi_function, stepped.voi_lut.clone()),
                 (direct.window, direct.default_window, direct.voi_function, direct.voi_lut.clone())
             );
-            let back = DecodedImage::from_dataset_frame(&obj, 2).unwrap().with_frame(&obj, 1).unwrap();
+            let back = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 2)
+                .unwrap()
+                .with_frame(PixelSource::native(&obj), 1)
+                .unwrap();
             assert_eq!(back.default_window, direct.default_window);
-            assert_eq!(stepped.with_frame(&obj, 2).unwrap().window, Window { center: 55.0, width: 20.0 });
+            assert_eq!(
+                stepped.with_frame(PixelSource::native(&obj), 2).unwrap().window,
+                Window { center: 55.0, width: 20.0 }
+            );
         }
     }
 
     #[test]
     fn adjusted_window_is_kept_when_stepping_to_frame_without_window() {
         let obj = three_frames_without_window_in_frame_1(InMemDicomObject::new_empty());
-        let mut adjusted = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let mut adjusted = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         adjusted.window = Window { center: 50.0, width: 9.0 };
-        let next = adjusted.with_frame(&obj, 1).unwrap();
+        let next = adjusted.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(
             (next.window, next.default_window),
-            (adjusted.window, DecodedImage::from_dataset_frame(&obj, 1).unwrap().default_window)
+            (
+                adjusted.window,
+                DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1)
+                    .unwrap()
+                    .default_window
+            )
         );
-        assert_eq!(next.with_frame(&obj, 2).unwrap().window, adjusted.window);
+        assert_eq!(next.with_frame(PixelSource::native(&obj), 2).unwrap().window, adjusted.window);
     }
 
     #[test]
@@ -2229,11 +2525,11 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![voi_lut_group(lut_item([2, 10, 8], words(&[0, 255]))), InMemDicomObject::new_empty()],
         );
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(first.uses_voi_lut());
         assert_eq!(
-            first.with_frame(&obj, 1).unwrap(),
-            DecodedImage::from_dataset_frame(&obj, 1).unwrap()
+            first.with_frame(PixelSource::native(&obj), 1).unwrap(),
+            DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap()
         );
     }
 
@@ -2254,8 +2550,8 @@ mod tests {
         let mut obj = two_frames();
         let shared = modality_lut_group(lut_item([2, 10, 16], words(&[1, 2])));
         put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![1.0, 2.0]);
-        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![2.0, 2.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![1.0, 2.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 1).unwrap().values, vec![2.0, 2.0]);
 
         let mut obj = two_frames();
         put_groups(
@@ -2263,8 +2559,8 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![rescale_group("2", "0"), modality_lut_group(lut_item([1, 0, 8], words(&[7])))],
         );
-        assert_eq!(decode_frame(&obj, 0).unwrap().values, vec![20.0, 40.0]);
-        assert_eq!(decode_frame(&obj, 1).unwrap().values, vec![7.0, 7.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 0).unwrap().values, vec![20.0, 40.0]);
+        assert_eq!(decode_frame(PixelSource::native(&obj), 1).unwrap().values, vec![7.0, 7.0]);
     }
 
     #[test]
@@ -2272,10 +2568,10 @@ mod tests {
         let mut obj = two_frames();
         let shared = voi_lut_group(lut_item([2, 10, 8], words(&[0, 255])));
         put_groups(&mut obj, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared]);
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.uses_voi_lut());
         assert_eq!(image.to_rgb().rgb, vec![0, 0, 0, 255, 255, 255]);
-        let next = image.with_frame(&obj, 1).unwrap();
+        let next = image.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert!(next.uses_voi_lut());
         assert_eq!(
             (next.voi_lut.clone(), next.default_window),
@@ -2294,19 +2590,19 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![voi_lut_group(lut_0), voi_lut_group(lut_1)],
         );
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        let second = DecodedImage::from_dataset_frame(&obj, 1).unwrap();
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        let second = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap();
         assert!(first.uses_voi_lut() && second.uses_voi_lut());
         assert_ne!(first.voi_lut, second.voi_lut);
         assert_eq!(second.default_window, first.default_window);
         assert_eq!(second.to_rgb().rgb, vec![255, 255, 255, 0, 0, 0]);
 
-        let next = first.with_frame(&obj, 1).unwrap();
+        let next = first.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert_eq!(next, second);
 
         let mut adjusted = first.clone();
         adjusted.window = Window { center: 50.0, width: 9.0 };
-        let next = adjusted.with_frame(&obj, 1).unwrap();
+        let next = adjusted.with_frame(PixelSource::native(&obj), 1).unwrap();
         assert!(!next.uses_voi_lut());
         assert_eq!((next.window, next.voi_lut), (adjusted.window, second.voi_lut.clone()));
 
@@ -2315,10 +2611,10 @@ mod tests {
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             vec![voi_group("15", "10", None), voi_lut_group(lut_item([2, 100, 8], words(&[255, 0])))],
         );
-        let first = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
-        let next = first.with_frame(&obj, 1).unwrap();
-        assert_eq!(next, DecodedImage::from_dataset_frame(&obj, 1).unwrap());
-        let back = next.with_frame(&obj, 0).unwrap();
+        let first = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
+        let next = first.with_frame(PixelSource::native(&obj), 1).unwrap();
+        assert_eq!(next, DecodedImage::from_dataset_frame(PixelSource::native(&obj), 1).unwrap());
+        let back = next.with_frame(PixelSource::native(&obj), 0).unwrap();
         assert_eq!((back.window, back.voi_lut.clone(), back.uses_voi_lut()), (first.window, None, false));
     }
 
@@ -2326,7 +2622,7 @@ mod tests {
     fn monochrome1_is_inverted() {
         let mut obj = dataset(Some(1), Some(3), 8, u8_pixels(&[0, 100, 200]));
         put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME1 ");
-        let image = DecodedImage::from_dataset_frame(&obj, 0).unwrap();
+        let image = DecodedImage::from_dataset_frame(PixelSource::native(&obj), 0).unwrap();
         assert!(image.invert);
         assert_eq!(image.to_rgb().rgb, vec![255, 255, 255, 127, 127, 127, 0, 0, 0]);
     }
@@ -2487,6 +2783,379 @@ mod tests {
             "{out:?}"
         );
     }
+
+    fn with_fragments(
+        obj: &InMemDicomObject,
+        transfer_syntax: &str,
+        offsets: Vec<u32>,
+        fragments: Vec<Vec<u8>>,
+    ) -> FileDicomObject<InMemDicomObject> {
+        let mut obj = obj.clone();
+        obj.put(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            Value::PixelSequence(PixelFragmentSequence::new(offsets, fragments)),
+        ));
+        obj.with_meta(
+            dicom_object::meta::FileMetaTableBuilder::new()
+                .transfer_syntax(transfer_syntax)
+                .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.7")
+                .media_storage_sop_instance_uid("2.25.1"),
+        )
+        .unwrap()
+    }
+
+    fn decode_file(file: &FileDicomObject<InMemDicomObject>, frame: u32) -> Result<DecodedImage, String> {
+        DecodedImage::from_dataset_frame(PixelSource::file(file, None), frame)
+    }
+
+    fn image_dataset(rows: u16, columns: u16, bits_allocated: u16, photometric: &str, samples_per_pixel: u16) -> InMemDicomObject {
+        let mut obj = dataset(Some(rows), Some(columns), bits_allocated, None);
+        put_us(&mut obj, tags::SAMPLES_PER_PIXEL, samples_per_pixel);
+        put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, photometric);
+        obj
+    }
+
+    fn with_native_pixels(obj: &InMemDicomObject, samples: &[u16]) -> InMemDicomObject {
+        let mut obj = obj.clone();
+        let bits_allocated = optional_uint(&obj, tags::BITS_ALLOCATED);
+        let value = if bits_allocated == Some(8) {
+            PrimitiveValue::U8(samples.iter().map(|&v| v as u8).collect())
+        } else {
+            PrimitiveValue::U16(samples.into())
+        };
+        obj.put(DataElement::new(tags::PIXEL_DATA, VR::OW, value));
+        obj
+    }
+
+    fn rle(samples: &[u16], samples_per_pixel: usize, bits_allocated: usize) -> Vec<u8> {
+        crate::pixel_codec::tests::rle_encode(samples, samples_per_pixel, bits_allocated / 8)
+    }
+
+    #[test]
+    fn rle_matches_native_decoding() {
+        let mut signed = image_dataset(2, 3, 16, "MONOCHROME2", 1);
+        put_us(&mut signed, tags::BITS_STORED, 12);
+        put_us(&mut signed, tags::HIGH_BIT, 11);
+        put_us(&mut signed, tags::PIXEL_REPRESENTATION, 1);
+        let mut palette = image_dataset(1, 4, 8, "PALETTE COLOR", 1);
+        put_palette(
+            &mut palette,
+            [4, 0, 8],
+            [words(&[0, 10, 20, 30]), words(&[1, 11, 21, 31]), words(&[2, 12, 22, 32])],
+        );
+        let cases: Vec<(&str, InMemDicomObject, Vec<u16>)> = vec![
+            ("8 bit", image_dataset(2, 3, 8, "MONOCHROME2", 1), vec![0, 0, 0, 0, 7, 255]),
+            ("16 bit", image_dataset(2, 2, 16, "MONOCHROME1", 1), vec![0x1234, 0xFFFF, 0, 0x8000]),
+            ("signed 12 bit", signed, vec![0x0FFF, 0x0800, 0x07FF, 0, 1, 0x0FFE]),
+            ("rgb", image_dataset(1, 2, 8, "RGB", 3), vec![255, 0, 0, 10, 20, 30]),
+            ("ybr full", image_dataset(1, 2, 8, "YBR_FULL", 3), vec![128, 128, 128, 200, 90, 160]),
+            (
+                "rgb 16 bit",
+                image_dataset(1, 2, 16, "RGB", 3),
+                vec![65535, 0, 0, 1000, 20000, 30000],
+            ),
+            ("palette", palette, vec![0, 1, 2, 3]),
+        ];
+        for (name, obj, samples) in cases {
+            let samples_per_pixel = optional_uint(&obj, tags::SAMPLES_PER_PIXEL).unwrap() as usize;
+            let bits_allocated = optional_uint(&obj, tags::BITS_ALLOCATED).unwrap() as usize;
+            let native = with_native_pixels(&obj, &samples);
+            let mut encapsulated = obj.clone();
+            if samples_per_pixel == 3 {
+                put_us(&mut encapsulated, tags::PLANAR_CONFIGURATION, 1);
+            }
+            let file = with_fragments(
+                &encapsulated,
+                "1.2.840.10008.1.2.5",
+                vec![],
+                vec![rle(&samples, samples_per_pixel, bits_allocated)],
+            );
+            assert_eq!(
+                decode_file(&file, 0),
+                DecodedImage::from_dataset_frame(PixelSource::native(&native), 0),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rle_ybr_full_422_is_decoded_at_full_resolution() {
+        let samples = [128, 128, 128, 200, 90, 160];
+        let file = with_fragments(
+            &image_dataset(1, 2, 8, "YBR_FULL_422", 3),
+            "1.2.840.10008.1.2.5",
+            vec![],
+            vec![rle(&samples, 3, 8)],
+        );
+        let native = with_native_pixels(&image_dataset(1, 2, 8, "YBR_FULL", 3), &samples);
+        assert_eq!(
+            decode_file(&file, 0).unwrap().to_rgb(),
+            DecodedImage::from_dataset_frame(PixelSource::native(&native), 0).unwrap().to_rgb()
+        );
+    }
+
+    #[test]
+    fn rle_multi_frame_with_cache() {
+        let mut obj = image_dataset(1, 3, 16, "MONOCHROME2", 1);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "3");
+        let frames: Vec<Vec<u16>> = (0..3).map(|f| vec![f * 100, f * 100 + 1, 4000]).collect();
+        let file = with_fragments(&obj, "1.2.840.10008.1.2.5", vec![], frames.iter().map(|f| rle(f, 1, 16)).collect());
+        let native = with_native_pixels(&obj, &frames.concat());
+
+        let cache = FrameCache::default();
+        let source = PixelSource::file(&file, Some(&cache));
+        let first = DecodedImage::from_dataset_frame(source, 0).unwrap();
+        assert_eq!(cache.len(), 1);
+        for frame in [2, 1, 2] {
+            assert_eq!(
+                first.with_frame(source, frame),
+                first.with_frame(PixelSource::native(&native), frame),
+                "frame {frame}"
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(
+            first.with_frame(source, 3),
+            Err("Image not supported: frame 4 of 3 requested".to_string())
+        );
+
+        let full = FrameCache::with_budget(10);
+        let source = PixelSource::file(&file, Some(&full));
+        assert_eq!(decode_file(&file, 1), DecodedImage::from_dataset_frame(source, 1));
+        assert_eq!(full.len(), 1, "a 6-byte frame fits");
+        assert!(DecodedImage::from_dataset_frame(source, 2).is_ok());
+        assert_eq!(full.len(), 1, "the budget stops caching");
+    }
+
+    #[test]
+    fn corrupt_rle_is_reported() {
+        let file = with_fragments(
+            &image_dataset(1, 2, 8, "MONOCHROME2", 1),
+            "1.2.840.10008.1.2.5",
+            vec![],
+            vec![vec![1; 10]],
+        );
+        assert_eq!(
+            decode_file(&file, 0),
+            Err("RLE decode failed: fragment of 10 bytes is shorter than the header".to_string())
+        );
+    }
+
+    #[test]
+    fn encapsulated_uncompressed_is_native_data() {
+        let mut obj = image_dataset(1, 2, 16, "MONOCHROME2", 1);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "2");
+        let samples = [1u16, 2, 300, 4000];
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let file = with_fragments(
+            &obj,
+            "1.2.840.10008.1.2.1.98",
+            vec![],
+            vec![bytes[..4].to_vec(), bytes[4..].to_vec()],
+        );
+        let native = with_native_pixels(&obj, &samples);
+        for frame in 0..2 {
+            assert_eq!(
+                decode_file(&file, frame),
+                DecodedImage::from_dataset_frame(PixelSource::native(&native), frame)
+            );
+        }
+    }
+
+    fn jpeg(pixels: &[u8], width: u16, height: u16, color: jpeg_encoder::ColorType) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 100);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        encoder.encode(pixels, width, height, color).unwrap();
+        out
+    }
+
+    fn gray_ramp(width: usize, height: usize, offset: usize) -> Vec<u8> {
+        (0..width * height)
+            .map(|i| ((i % width) * 8 + (i / width) * 4 + offset) as u8)
+            .collect()
+    }
+
+    fn assert_near(actual: &[f32], expected: &[u8], tolerance: f32) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - f32::from(e)).abs() <= tolerance, "sample {i}: {a} vs {e}");
+        }
+    }
+
+    #[test]
+    fn jpeg_baseline_monochrome() {
+        let pixels = gray_ramp(16, 8, 0);
+        let file = with_fragments(
+            &image_dataset(8, 16, 8, "MONOCHROME2", 1),
+            "1.2.840.10008.1.2.4.50",
+            vec![],
+            vec![jpeg(&pixels, 16, 8, jpeg_encoder::ColorType::Luma)],
+        );
+        let image = decode_file(&file, 0).unwrap();
+        assert_eq!(image.color, ColorModel::Monochrome);
+        assert_eq!(image.note, None);
+        assert_near(&image.frame.values, &pixels, 3.0);
+        assert_eq!(image.window, window_from_min_max(&image.frame));
+    }
+
+    #[test]
+    fn jpeg_8_bit_with_more_bits_stored_uses_the_jpeg_precision() {
+        let pixels = gray_ramp(16, 8, 0);
+        let mut obj = image_dataset(8, 16, 16, "MONOCHROME2", 1);
+        put_us(&mut obj, tags::BITS_STORED, 12);
+        let file = with_fragments(
+            &obj,
+            "1.2.840.10008.1.2.4.51",
+            vec![],
+            vec![jpeg(&pixels, 16, 8, jpeg_encoder::ColorType::Luma)],
+        );
+        let image = decode_file(&file, 0).unwrap();
+        assert_eq!(image.note.as_deref(), Some("JPEG precision 8, BitsStored 12; using JPEG precision"));
+        assert_near(&image.frame.values, &pixels, 3.0);
+    }
+
+    #[test]
+    fn jpeg_color_is_converted_to_rgb() {
+        let rgb: Vec<u8> = (0..16 * 8).flat_map(|i| [(i * 2) as u8, 100, 255 - i as u8]).collect();
+        let fragment = jpeg(&rgb, 16, 8, jpeg_encoder::ColorType::Rgb);
+        for (photometric, note) in [
+            ("YBR_FULL_422", None),
+            ("YBR_FULL", None),
+            ("RGB", None),
+            ("YBR_PARTIAL_422", Some("partial range treated as full")),
+        ] {
+            let file = with_fragments(
+                &image_dataset(8, 16, 8, photometric, 3),
+                "1.2.840.10008.1.2.4.50",
+                vec![],
+                vec![fragment.clone()],
+            );
+            let image = decode_file(&file, 0).unwrap();
+            assert_eq!(image.color, ColorModel::Rgb, "{photometric}");
+            assert_eq!(image.note.as_deref(), note, "{photometric}");
+            assert_near(&image.frame.values, &rgb, 3.0);
+        }
+    }
+
+    fn jpeg_frames() -> (InMemDicomObject, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut obj = image_dataset(8, 16, 8, "MONOCHROME2", 1);
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, "3");
+        let pixels: Vec<Vec<u8>> = (0..3).map(|f| gray_ramp(16, 8, f * 60)).collect();
+        let jpegs = pixels.iter().map(|p| jpeg(p, 16, 8, jpeg_encoder::ColorType::Luma)).collect();
+        (obj, pixels, jpegs)
+    }
+
+    fn split_in_two(fragments: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        fragments
+            .iter()
+            .flat_map(|f| {
+                let (a, b) = f.split_at(f.len() / 2);
+                [a.to_vec(), b.to_vec()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jpeg_multi_frame_layouts() {
+        let (obj, pixels, jpegs) = jpeg_frames();
+        let split = split_in_two(&jpegs);
+        let offsets: Vec<u32> = [0, 2, 4]
+            .iter()
+            .map(|&first| split[..first].iter().map(|f| 8 + f.len() as u32).sum())
+            .collect();
+        let mut extended = obj.clone();
+        extended.put(DataElement::new(
+            tags::EXTENDED_OFFSET_TABLE,
+            VR::OV,
+            PrimitiveValue::U64(offsets.iter().map(|&o| u64::from(o)).collect()),
+        ));
+        let files = [
+            (
+                "one fragment per frame",
+                with_fragments(&obj, "1.2.840.10008.1.2.4.50", vec![], jpegs.clone()),
+            ),
+            (
+                "basic offset table",
+                with_fragments(&obj, "1.2.840.10008.1.2.4.50", offsets.clone(), split.clone()),
+            ),
+            ("split at SOI", with_fragments(&obj, "1.2.840.10008.1.2.4.50", vec![], split.clone())),
+            (
+                "extended offset table",
+                with_fragments(&extended, "1.2.840.10008.1.2.4.50", vec![], split.clone()),
+            ),
+        ];
+        for (name, file) in files {
+            let first = decode_file(&file, 0).unwrap();
+            for frame in 0..3 {
+                let image = first.with_frame(PixelSource::file(&file, None), frame).unwrap();
+                assert_near(&image.frame.values, &pixels[frame as usize], 3.0);
+            }
+            assert_eq!(
+                first.with_frame(PixelSource::file(&file, None), 3),
+                Err("Image not supported: frame 4 of 3 requested".to_string()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn jpeg_size_mismatch_and_missing_frames_are_errors() {
+        let (obj, _, jpegs) = jpeg_frames();
+        let mut small = obj.clone();
+        put_us(&mut small, tags::ROWS, 4);
+        let file = with_fragments(&small, "1.2.840.10008.1.2.4.50", vec![], jpegs.clone());
+        assert_eq!(decode_file(&file, 0), Err("JPEG frame is 16x8x1, header says 16x4x1".to_string()));
+
+        let file = with_fragments(
+            &obj,
+            "1.2.840.10008.1.2.4.50",
+            vec![],
+            vec![jpegs[0].clone(), vec![0xFF, 0xD8, 0, 0]],
+        );
+        let first = decode_file(&file, 0).unwrap();
+        let broken = first.with_frame(PixelSource::file(&file, None), 1);
+        assert!(
+            broken.as_ref().is_err_and(|e| e.starts_with("JPEG decode failed (frame 2): ")),
+            "{broken:?}"
+        );
+        assert_eq!(
+            first.with_frame(PixelSource::file(&file, None), 2),
+            Err("Image not supported: no pixel data for frame 3".to_string())
+        );
+    }
+
+    fn compressed_test_file(name: &str) -> FileDicomObject<InMemDicomObject> {
+        let path = std::path::Path::new("testdata-compressed").join(name);
+        dicom_object::open_file(&path).unwrap_or_else(|err| panic!("{} (Git LFS pointer not fetched?): {err}", path.display()))
+    }
+
+    /// Pixel (x, y) of frame f is (y * 64 + x) * scale + offset + f * step, see testdata-compressed/generate.sh.
+    fn generated_values(scale: f32, offset: f32, step: f32, frame: u32) -> Vec<f32> {
+        (0..4096).map(|i| i as f32 * scale + offset + frame as f32 * step).collect()
+    }
+
+    #[test]
+    fn jpeg_lossless_files() {
+        let file = compressed_test_file("jpeg-lossless-sv1-signed16.dcm");
+        let first = decode_file(&file, 0).unwrap();
+        assert_eq!(first.note, None);
+        assert_eq!(first.frame.values, generated_values(16.0, -32768.0, 8.0, 0));
+        let second = first.with_frame(PixelSource::file(&file, None), 1).unwrap();
+        assert_eq!(second.frame.values, generated_values(16.0, -32768.0, 8.0, 1));
+
+        let file = compressed_test_file("jpeg-lossless-sv6-12bit.dcm");
+        let image = decode_file(&file, 0).unwrap();
+        assert_eq!(image.note, None);
+        assert_eq!(image.frame.values, generated_values(1.0, 0.0, 0.0, 0));
+    }
+
+    #[test]
+    fn jpeg_extended_12_bit_is_not_supported() {
+        let file = compressed_test_file("jpeg-extended-12bit.dcm");
+        assert_eq!(decode_file(&file, 0), Err("Image not supported: 12-bit JPEG Extended".to_string()));
+    }
 }
 
 #[cfg(test)]
@@ -2513,37 +3182,42 @@ mod frame_timing {
         println!("load {}: {:?}", path.display(), start.elapsed());
 
         let frames = number_of_frames(&file);
-        let first = DecodedImage::from_dataset_frame(&file, 0).unwrap();
+        let cache = FrameCache::default();
+        let source = PixelSource::file(&file, Some(&cache));
+        println!("transfer syntax {}", source.transfer_syntax);
+        let first = DecodedImage::from_dataset_frame(source, 0).unwrap();
         println!("{frames} frames of {}x{}", first.frame.width, first.frame.height);
 
         let measured = frames.min(50);
-        let (mut decode, mut rgb, mut encode, mut upload) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
-        let mut out = Vec::new();
-        for frame in 0..measured {
-            let t = Instant::now();
-            let decoded = first.with_frame(&file, frame).unwrap();
-            let t_rgb = Instant::now();
-            let rgb_image = decoded.to_rgb();
-            let t_encode = Instant::now();
-            let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
-            let t_upload = Instant::now();
-            out.clear();
-            image.upload(&mut out).unwrap();
-            let end = Instant::now();
-            decode += t_rgb - t;
-            rgb += t_encode - t_rgb;
-            encode += t_upload - t_encode;
-            upload += end - t_upload;
+        for pass in ["uncached", "cached"] {
+            let (mut decode, mut rgb, mut encode, mut upload) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let mut out = Vec::new();
+            for frame in 0..measured {
+                let t = Instant::now();
+                let decoded = first.with_frame(source, frame).unwrap();
+                let t_rgb = Instant::now();
+                let rgb_image = decoded.to_rgb();
+                let t_encode = Instant::now();
+                let image = KittyImage::new(rgb_image.width, rgb_image.height, &rgb_image.rgb);
+                let t_upload = Instant::now();
+                out.clear();
+                image.upload(&mut out).unwrap();
+                let end = Instant::now();
+                decode += t_rgb - t;
+                rgb += t_encode - t_rgb;
+                encode += t_upload - t_encode;
+                upload += end - t_upload;
+            }
+            let per_frame = |d: Duration| d / measured;
+            println!(
+                "{pass} per frame: decode {:?}, rgb {:?}, base64 {:?}, upload (to memory, {} bytes) {:?}, total {:?}",
+                per_frame(decode),
+                per_frame(rgb),
+                per_frame(encode),
+                out.len(),
+                per_frame(upload),
+                per_frame(decode + rgb + encode + upload)
+            );
         }
-        let per_frame = |d: Duration| d / measured;
-        println!(
-            "per frame: decode {:?}, rgb {:?}, base64 {:?}, upload (to memory, {} bytes) {:?}, total {:?}",
-            per_frame(decode),
-            per_frame(rgb),
-            per_frame(encode),
-            out.len(),
-            per_frame(upload),
-            per_frame(decode + rgb + encode + upload)
-        );
     }
 }

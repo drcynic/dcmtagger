@@ -37,6 +37,8 @@ cargo test
 
 - The app is an interactive TUI (ratatui/crossterm) and cannot meaningfully run headless. Do not launch it as an agent; verify behavior through tests.
 - Test data: `testdata/test.dcm`, `testdata/test2.dcm` (Git LFS, see `.gitattributes`; CI checks out with `lfs: true`), used by the app tests. `local_testdata/` is gitignored.
+  `testdata-compressed/` holds tiny JPEG lossless/12-bit files generated with DCMTK (`generate.sh`, see its README); it is outside
+  `testdata/` because the app tests load that directory recursively. RLE and baseline JPEG test data is generated in the tests.
 - `kitty_image::frame_timing::per_frame_timing` is `#[ignore]`d; it prints decode/RGB/upload timings for the multi-frame file in `DCMTAGGER_BENCH_FILE` (`cargo test --release frame_timing -- --ignored --nocapture`).
 - `dicom::load_timing::directory_load_timing` is `#[ignore]`d; it prints the load time, the build times of sort orders 1–4 and node counts
   (with a rough tree memory estimate) for the directory in `DCMTAGGER_BENCH_DIR` (`cargo test --release load_timing -- --ignored --nocapture`).
@@ -49,7 +51,8 @@ cargo test
 
 ## Dependencies (Cargo.toml)
 
-`ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol).
+`ratatui 0.29`, `crossterm 0.29`, `tui-textarea 0.7`, `dicom-* 0.8` (core, object, encoding, dictionary-std, transfer-syntax-registry), `slotmap` (tree node IDs), `clap` (CLI), `anyhow`, `base64` (Kitty graphics protocol),
+`jpeg-decoder 0.3` (JPEG decoding); dev: `jpeg-encoder 0.6` (JPEG test data).
 
 ## Architecture
 
@@ -64,7 +67,8 @@ src/
 ├── help.rs          Scrollable, wrapping help overlay; tests check it against README.md
 ├── status.rs        StatusLevel (Debug/Info/Warning/Error) and StatusLine for footer messages
 ├── theme.rs         Color palette, key-hint/chip helpers, node text syntax coloring (node_spans)
-└── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models) and Kitty graphics protocol output
+├── kitty_image.rs   Pixel pipeline (decode, modality, VOI/window, color models), frame cache and Kitty graphics protocol output
+└── pixel_codec.rs   Decompression of encapsulated pixel data: frame → fragment mapping, RLE (own decoder), JPEG (jpeg-decoder)
 ```
 
 ### Core Types
@@ -97,7 +101,7 @@ src/
   `find_text(query, start, dir)` is a single `find`/`rfind` after/before the start node (no wrap-around, as the former tree walk). Built
   lazily on the first search (or by the prebuild), dropped by `add_child`/`set_text`.
 - Image state in `App`: `show_image` (on by default), `shown_image`/`current_frame: Option<ImageKey { file, frame }>`, `shown_image_frames`,
-  `image_dataset` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
+  `image_dataset: Option<ImageDataset { file, dataset, frames: FrameCache }>` (whole dataset of the shown file, read lazily), `decoded_image: Option<DecodedImage>` (cached for re-windowing),
   `image_status` (error text shown in the panel), `user_window` with its
   `WindowScope` (series or file), `image_view: ImageView` (zoom/pan), `playback: Option<Playback>` and `cine_rate: CineRate`.
 
@@ -151,9 +155,15 @@ src/
 
 - Pixel data is not kept in memory: `App::load_image_dataset` reads the whole file (`DicomData::full_dataset`) when another file's image is
   shown and keeps it in `image_dataset` for frame steps and cine; read errors are shown in the image panel. After an edit, undo or redo of
-  that file `App::refresh_image_dataset` merges the edited header with the cached pixel data (no disk read).
+  that file `App::refresh_image_dataset` merges the edited header with the cached pixel data (no disk read) and clears the frame cache.
+- Pixel access goes through `PixelSource { dataset, transfer_syntax, cache }` (`PixelSource::file`; tests use `PixelSource::native`).
 - Every node that belongs to a file shows that file's image (tag header and patient/study/series nodes → first file); the root shows none. `I` toggles the panel.
-- Pipeline: `decode_frame` (uncompressed native pixel data only; BitsStored/HighBit, signed pixels, frame offset) → modality transform
+- Transfer syntaxes: native, Encapsulated Uncompressed, RLE Lossless, JPEG Baseline/Extended (8-bit only)/Lossless/Lossless SV1. Others
+  report "Image not supported: <name> (<uid>)". `pixel_codec` maps frames to fragments (Extended Offset Table → Basic Offset Table → 1:1 →
+  single frame → JPEG SOI split) and returns interleaved full-resolution samples, so 4:2:2 expansion and planar reordering only apply to
+  native data; lossy JPEG color frames come back as RGB. Decoded frames are cached in `FrameCache` (4 GiB budget, no eviction). Saving
+  writes the fragments unchanged.
+- Pipeline: `decode_frame` (BitsStored/HighBit, signed pixels, frame offset) → modality transform
   (rescale slope/intercept, modality LUT) → VOI (window/level from the dataset with VOI LUT function, VOI LUT; min/max fallback) → 8-bit RGB.
   MONOCHROME1 is inverted. Unsupported features are reported as a `note` under the image instead of failing.
 - Color models: `Monochrome`, `Palette` (palette color LUTs), `Rgb`, `YbrFull` (incl. 4:2:2); W/L only applies to monochrome.
