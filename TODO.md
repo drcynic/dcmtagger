@@ -22,6 +22,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Multi-edit popup: vim keys and Ctrl+n/Ctrl+p, PN component fields (in progress: dcmtagger-pn-fields)
       vim keys: j/k scroll the preview like arrows, h/l change choices like arrows (non-text fields); Ctrl+n/Ctrl+p
       scroll the preview everywhere; PN values edited in 5 component fields (family, given, middle, prefix, suffix) in `i` and `m`
+      multi-valued numeric elements (e.g. ImagePositionPatient) get component-wise Sequence mode (start/step `\`-separated)
 
 ## Done
 
