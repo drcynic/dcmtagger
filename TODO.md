@@ -21,6 +21,7 @@ Concepts for larger tasks are in `docs/plans/` (overview and cross-cutting decis
 - [ ] Merge `i` and `m` into `i`: on an element the edit popup gets a scope choice (this file / series / study / subtree;
       wider scopes switch to the multi-edit form keeping the typed value); on nodes representing several files or tags `i`
       opens the multi-edit; `m` removed (user tests before pushing) (in progress: dcmtagger-merge-edit-keys)
+- [ ] Modifications overview: revert a single change (`x`) or a whole file (`X`) from the popup as an undoable `BatchEditCmd` (see `docs/plans/modifications-overview.md`)
 
 ## Done
 
