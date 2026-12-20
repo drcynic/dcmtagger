@@ -183,14 +183,14 @@ impl<'a> App<'a> {
                 ("w", "save"),
                 ("I", "image"),
                 ("?", "help"),
+                ("q", "quit"),
             ],
             Mode::Search => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Edit(_) => &[("enter", "confirm"), ("esc", "cancel")],
             Mode::Help(_) => &[("j/k", "scroll"), ("?/esc", "close")],
         };
-        let hints = Line::from(theme::key_hints(hints));
-
         if matches!(self.mode, Mode::Search) {
+            let hints = Line::from(theme::key_hints(hints));
             let [input_area, hints_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(hints.width() as u16)]).areas(area);
             self.text_area.set_block(Block::default().padding(Padding::left(1)));
             self.text_area.set_style(Style::default().fg(theme::FG));
@@ -199,7 +199,9 @@ impl<'a> App<'a> {
             return;
         }
 
-        Line::from([vec![Span::raw(" ")], hints.spans].concat()).render(area, buf);
+        const PINNED_TRAILING_HINTS: usize = 2;
+        let hints = theme::key_hints_fitting(hints, usize::from(area.width.saturating_sub(1)), PINNED_TRAILING_HINTS);
+        Line::from([vec![Span::raw(" ")], hints].concat()).render(area, buf);
         if self.show_debug_info {
             Line::from(Span::styled(format!("{} ", self.handler_text), Style::default().fg(theme::YELLOW)))
                 .right_aligned()
@@ -808,6 +810,25 @@ mod tests {
             modified_files: TEST_FILES.iter().map(|f| f.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    fn render_footer_text(app: &mut App, width: u16) -> String {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        app.render_footer(area, &mut buf);
+        buf.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn browse_footer_shows_quit_hint() {
+        let mut app = App::default();
+        let wide = render_footer_text(&mut app, 200);
+        assert!(wide.contains("j/k move"), "{wide}");
+        assert!(wide.contains("? help  q quit"), "{wide}");
+
+        let narrow = render_footer_text(&mut app, 40);
+        assert!(narrow.contains("? help  q quit"), "{narrow}");
+        assert!(!narrow.contains("I image"), "{narrow}");
     }
 
     #[test]

@@ -54,6 +54,18 @@ pub fn key_hints<'a>(hints: &[(&'a str, &'a str)]) -> Vec<Span<'a>> {
         .collect()
 }
 
+/// Like `key_hints`, but drops whole hints before the last `pinned_tail` ones until the result fits into `max_width`.
+pub fn key_hints_fitting<'a>(hints: &[(&'a str, &'a str)], max_width: usize, pinned_tail: usize) -> Vec<Span<'a>> {
+    let hint_width = |(key, desc): &(&str, &str)| key.chars().count() + desc.chars().count() + 3;
+    let mut kept = hints.to_vec();
+    let mut width: usize = kept.iter().map(hint_width).sum();
+    while width > max_width && kept.len() > pinned_tail {
+        let removed = kept.remove(kept.len() - pinned_tail - 1);
+        width -= hint_width(&removed);
+    }
+    key_hints(&kept)
+}
+
 fn value_spans(value: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (idx, part) in value.split(LINE_BREAK_MARKER).enumerate() {
@@ -120,6 +132,19 @@ mod tests {
 
     fn texts(spans: &[Span]) -> Vec<String> {
         spans.iter().map(|s| s.content.to_string()).collect()
+    }
+
+    #[test]
+    fn key_hints_fitting_drops_hints_before_pinned_tail() {
+        let hints = [("a", "one"), ("b", "two"), ("c", "three"), ("q", "quit")];
+        let all: usize = key_hints(&hints).iter().map(Span::width).sum();
+        assert_eq!(key_hints_fitting(&hints, all, 1), key_hints(&hints));
+
+        let spans = key_hints_fitting(&hints, all - 1, 1);
+        assert_eq!(texts(&spans), vec!["a", " one  ", "b", " two  ", "q", " quit  "]);
+
+        let spans = key_hints_fitting(&hints, 0, 1);
+        assert_eq!(texts(&spans), vec!["q", " quit  "]);
     }
 
     #[test]
