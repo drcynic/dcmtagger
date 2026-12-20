@@ -1,6 +1,5 @@
 use dicom_core::DataElement;
 use dicom_object::InMemDicomObject;
-use slotmap::DefaultKey;
 
 use crate::dicom::TagElement;
 
@@ -37,16 +36,14 @@ impl<Cmd: AppCmd> AppCmd for MacroCmd<Cmd> {
 
 #[derive(Debug, Clone)]
 pub struct TagEditCmd {
-    pub node_id: DefaultKey,
     pub filename: String,
     pub old_element: TagElement,
     pub new_element: TagElement,
 }
 
 impl TagEditCmd {
-    pub fn new(node_id: DefaultKey, filename: String, old_element: TagElement, new_element: TagElement) -> Self {
+    pub fn new(filename: String, old_element: TagElement, new_element: TagElement) -> Self {
         Self {
-            node_id,
             filename,
             old_element,
             new_element,
@@ -54,8 +51,6 @@ impl TagEditCmd {
     }
 
     fn apply(&self, app: &mut crate::app::App, element: DataElement<InMemDicomObject>, helper_text: &str) {
-        let node_id = self.node_id;
-        let text = crate::dicom::element_text(&element, element.header().tag);
         let tag = element.header().tag;
         let source = crate::dicom::TagSource {
             tag,
@@ -64,9 +59,7 @@ impl TagEditCmd {
         if let Some(dataset) = app.dicom_data.dicom_obj_for_source_mut(&source) {
             dataset.put_element(element);
         }
-        if let Some(node) = app.tree_widget.nodes.get_mut(node_id) {
-            node.text = text;
-        }
+        app.refresh_nodes_for(&source);
         app.modified_files.insert(self.filename.clone());
         app.handler_text = format!("{helper_text} {}", source.tag,);
     }

@@ -165,8 +165,60 @@ impl DicomData {
         tree_widget
     }
 
+    pub fn has_tag_sorted_layout(&self) -> bool {
+        self.datasets_by_filename.len() > 1 || self.datasets_by_filename.values().any(is_multi_frame)
+    }
+
+    /// Updates the texts of the top-level element nodes of `source` (and their tag header in the tag-sorted layout)
+    /// to what a rebuild of the tree would produce, without invalidating node ids.
+    pub fn refresh_nodes_for(&self, tree_widget: &mut tree_widget::TreeWidget, source: &TagSource, tag_sorted: bool) {
+        let Some(elem) = self
+            .dicom_obj_for_source(source)
+            .and_then(|dataset| dataset.element(source.tag).ok())
+        else {
+            return;
+        };
+        let tag_sorted = tag_sorted && self.has_tag_sorted_layout();
+        let max_length = self
+            .num_values_and_max_length_by_tag
+            .get(&source.tag)
+            .and_then(|&(_, max_length)| max_length);
+        let element_text = if tag_sorted {
+            tag_sorted_element_text(elem, &source.filename, max_length)
+        } else {
+            element_text(elem, source.tag)
+        };
+        let header_text = self
+            .datasets_by_filename
+            .values()
+            .find_map(|dataset| dataset.element(source.tag).ok())
+            .map(|first_elem| tag_sorted_header_text(first_elem, max_length));
+
+        let matching_ids: Vec<_> = tree_widget
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|s| s.tag == source.tag && s.filename == source.filename)
+            })
+            .map(|(id, _)| id)
+            .filter(|&id| !tree_widget.has_ancestor_with_source(id))
+            .collect();
+        for id in matching_ids {
+            let node = &mut tree_widget.nodes[id];
+            node.text.clone_from(&element_text);
+            if tag_sorted
+                && let Some(parent_id) = node.parent_id
+                && let Some(header_text) = &header_text
+            {
+                tree_widget.nodes[parent_id].text.clone_from(header_text);
+            }
+        }
+    }
+
     pub fn tree_sorted_by_tag(&self, min_diff: usize) -> tree_widget::TreeWidget {
-        if self.datasets_by_filename.len() <= 1 && !self.datasets_by_filename.values().any(is_multi_frame) {
+        if !self.has_tag_sorted_layout() {
             return self.tree_sorted_by_filename();
         }
 
@@ -191,36 +243,10 @@ impl DicomData {
                     tree_widget.add_child(&group_tag_text, root_id, None)
                 });
 
-                let tag_node_id = tag_nodes_id_by_tag.entry(tag).or_insert_with(|| {
-                    let tag_name = get_tag_name(elem);
-                    let value_lengths_text = if max_length.is_some() {
-                        String::new() // will be done per element
-                    } else {
-                        format!(", {}", elem.header().len)
-                    };
-                    let tag_text = format!("{:04x} {} ({}{})", tag.element(), tag_name, elem.vr(), value_lengths_text);
-                    tree_widget.add_child(&tag_text, *group_node_id, None)
-                });
-                let value = get_value_string(elem);
-                let element_len = elem.header().len;
-                let element_len = if element_len.0 == Length::UNDEFINED.0 {
-                    5
-                } else {
-                    element_len.0 as usize
-                };
-                let mut field_width = if let Some(max_length) = max_length {
-                    max_length as usize
-                } else {
-                    element_len
-                };
-                if field_width > 10 {
-                    field_width = 10;
-                }
-                let element_text = if tag == dicom_dictionary_std::tags::PIXEL_DATA {
-                    format!("[{}] - {}", element_len, filename)
-                } else {
-                    format!("{:<width$}[{}] - {}", value, element_len, filename, width = field_width)
-                };
+                let tag_node_id = tag_nodes_id_by_tag
+                    .entry(tag)
+                    .or_insert_with(|| tree_widget.add_child(&tag_sorted_header_text(elem, max_length), *group_node_id, None));
+                let element_text = tag_sorted_element_text(elem, filename, max_length);
                 let source = Some(TagSource {
                     tag,
                     filename: filename.to_string(),
@@ -306,6 +332,36 @@ fn read_data_into_tree(
             read_seq(tree_widget, filename, seq, id); // if it's a sequence read it into own nodes
         }
     }
+}
+
+fn tag_sorted_header_text(elem: &TagElement, max_length: Option<u32>) -> String {
+    let tag = elem.header().tag;
+    let value_lengths_text = if max_length.is_some() {
+        String::new() // will be done per element
+    } else {
+        format!(", {}", elem.header().len)
+    };
+    format!("{:04x} {} ({}{})", tag.element(), get_tag_name(elem), elem.vr(), value_lengths_text)
+}
+
+pub fn tag_sorted_element_text(elem: &TagElement, filename: &str, max_length: Option<u32>) -> String {
+    let element_len = elem.header().len;
+    let element_len = if element_len.0 == Length::UNDEFINED.0 {
+        5
+    } else {
+        element_len.0 as usize
+    };
+    if elem.header().tag == dicom_dictionary_std::tags::PIXEL_DATA {
+        return format!("[{}] - {}", element_len, filename);
+    }
+    let field_width = max_length.map_or(element_len, |max_length| max_length as usize).min(10);
+    format!(
+        "{:<width$}[{}] - {}",
+        get_value_string(elem),
+        element_len,
+        filename,
+        width = field_width
+    )
 }
 
 pub fn element_text(elem: &dicom_core::DataElement<InMemDicomObject>, tag: Tag) -> String {

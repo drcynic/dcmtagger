@@ -17,7 +17,7 @@ use ratatui::{
 use tui_textarea::{Input, TextArea};
 
 use crate::app_cmd::{AppCmd, TagEditCmd};
-use crate::dicom::DicomData;
+use crate::dicom::{DicomData, TagSource};
 use crate::help::HelpOverlay;
 
 use crate::kitty_image::{self, KittyImage};
@@ -317,14 +317,13 @@ impl<'a> App<'a> {
             },
             Mode::Edit(ref mut tag_edit) => match tag_edit.handle_key_event(key_event) {
                 tag_edit::State::Updated(new_element) => {
-                    let node_id = self.tree_widget.selected_id;
-                    if let Some(node) = self.tree_widget.nodes.get_mut(node_id)
+                    if let Some(node) = self.tree_widget.nodes.get(self.tree_widget.selected_id)
                         && let Some(source) = &node.source
                         && let Some(dataset) = self.dicom_data.dicom_obj_for_source_mut(source)
                         && let Some(old_element) = dataset.element(source.tag).ok().cloned()
                     {
                         let filename = source.filename.clone();
-                        self.execute_cmd(Box::new(TagEditCmd::new(node_id, filename, old_element, new_element)));
+                        self.execute_cmd(Box::new(TagEditCmd::new(filename, old_element, new_element)));
                     }
                     self.mode = Mode::Browse;
                 }
@@ -359,7 +358,7 @@ impl<'a> App<'a> {
             self.handler_text = "editing currently only possible in filename sort order '1'".to_string();
             return;
         }
-        if self.is_inside_sequence(self.tree_widget.selected_id) {
+        if self.tree_widget.has_ancestor_with_source(self.tree_widget.selected_id) {
             self.handler_text = "i -> editing elements inside sequences is not supported yet".to_string();
             return;
         }
@@ -377,20 +376,13 @@ impl<'a> App<'a> {
 
     // Only element nodes carry a source, so an ancestor with a source is the enclosing sequence element.
     // TagSource has no path into the sequence; editing would hit the top-level element with the same tag.
-    fn is_inside_sequence(&self, node_id: tree_widget::Id) -> bool {
-        let mut parent_id = self.tree_widget.nodes.get(node_id).and_then(|node| node.parent_id);
-        while let Some(id) = parent_id {
-            let parent = &self.tree_widget.nodes[id];
-            if parent.source.is_some() {
-                return true;
-            }
-            parent_id = parent.parent_id;
-        }
-        false
-    }
-
     fn is_editable_vr(&self, vr: VR) -> bool {
         !tag_edit::is_binary_vr(vr) && vr != VR::SQ
+    }
+
+    pub fn refresh_nodes_for(&mut self, source: &TagSource) {
+        let tag_sorted = self.sort_order != SortOrder::Filename;
+        self.dicom_data.refresh_nodes_for(&mut self.tree_widget, source, tag_sorted);
     }
 
     fn execute_cmd(&mut self, cmd: Box<dyn AppCmd + Send + Sync>) {
@@ -1078,7 +1070,7 @@ mod tests {
             .clone();
         let filename = source.filename.clone();
 
-        app.execute_cmd(Box::new(TagEditCmd::new(node_id, filename, element.clone(), element)));
+        app.execute_cmd(Box::new(TagEditCmd::new(filename, element.clone(), element)));
         assert_eq!(app.shown_image_file, None);
         select_and_update(&mut app, node_id);
 
@@ -1358,5 +1350,85 @@ mod tests {
         app.switch_to_edit_mode();
 
         assert!(matches!(app.mode, Mode::Edit(_)));
+    }
+
+    fn node_texts(tree: &tree_widget::TreeWidget) -> Vec<&str> {
+        tree.nodes.values().map(|node| node.text.as_str()).collect()
+    }
+
+    fn patient_name_node(app: &App, filename: &str) -> tree_widget::Id {
+        app.tree_widget
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|s| s.tag == dicom_dictionary_std::tags::PATIENT_NAME && s.filename == filename)
+            })
+            .map(|(id, _)| id)
+            .unwrap()
+    }
+
+    fn edit_patient_name_in_filename_order(app: &mut App) {
+        let node_id = patient_name_node(app, "test.dcm");
+        let source = app.tree_widget.nodes[node_id].source.as_ref().unwrap();
+        let old_element = app
+            .dicom_data
+            .dicom_obj_for_source(source)
+            .unwrap()
+            .element(source.tag)
+            .unwrap()
+            .clone();
+        let new_element = crate::dicom::TagElement::new(source.tag, VR::PN, dicom_core::PrimitiveValue::from("Edited^Name"));
+        let cmd = TagEditCmd::new(source.filename.clone(), old_element, new_element);
+        app.execute_cmd(Box::new(cmd));
+    }
+
+    #[test]
+    fn undo_and_redo_after_sort_change_update_only_matching_nodes() {
+        let mut app = search_app();
+        edit_patient_name_in_filename_order(&mut app);
+
+        app.sort_by_tag(0);
+        let before_undo: Vec<String> = node_texts(&app.tree_widget).iter().map(|t| t.to_string()).collect();
+        app.undo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(0)));
+        let changed: Vec<_> = before_undo
+            .iter()
+            .zip(node_texts(&app.tree_widget))
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                (&"0010 PatientName (PN, 11)".to_string(), "0010 PatientName (PN, 6)"),
+                (&"Edited^Name[11] - test.dcm".to_string(), "Atlas [6] - test.dcm")
+            ]
+        );
+
+        app.redo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(0)));
+        let node_id = patient_name_node(&app, "test.dcm");
+        assert!(app.tree_widget.nodes[node_id].text.starts_with("Edited^Name"));
+
+        app.sort_by_tag(1);
+        app.undo_cmd();
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_tag(1)));
+    }
+
+    #[test]
+    fn undo_after_sort_round_trip_updates_the_edited_node() {
+        let mut app = search_app();
+        edit_patient_name_in_filename_order(&mut app);
+        let node_id = patient_name_node(&app, "test.dcm");
+        assert!(app.tree_widget.nodes[node_id].text.ends_with(": Edited^Name"));
+
+        app.sort_by_tag(0);
+        app.sort_by_filename();
+        app.undo_cmd();
+
+        assert_eq!(node_texts(&app.tree_widget), node_texts(&app.dicom_data.tree_sorted_by_filename()));
+        let node_id = patient_name_node(&app, "test.dcm");
+        assert!(!app.tree_widget.nodes[node_id].text.contains("Edited^Name"));
     }
 }

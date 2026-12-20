@@ -62,6 +62,18 @@ impl TreeWidget {
         child_id
     }
 
+    pub fn has_ancestor_with_source(&self, node_id: Id) -> bool {
+        let mut parent_id = self.nodes.get(node_id).and_then(|node| node.parent_id);
+        while let Some(id) = parent_id {
+            let parent = &self.nodes[id];
+            if parent.source.is_some() {
+                return true;
+            }
+            parent_id = parent.parent_id;
+        }
+        false
+    }
+
     pub fn is_open(&self, node_id: &Id) -> bool {
         self.open_nodes.contains(node_id)
     }
@@ -639,5 +651,25 @@ mod tests {
         assert_eq!(vni.iter().position(|&id| id == child4_id).unwrap(), 4);
         assert_eq!(vni.iter().position(|&id| id == child5_id).unwrap(), 5);
         assert_eq!(vni.iter().position(|&id| id == child6_id).unwrap(), 6);
+    }
+
+    #[test]
+    fn test_has_ancestor_with_source_only_for_nodes_nested_in_sequences() {
+        let source = |tag| {
+            Some(TagSource {
+                tag,
+                filename: "a.dcm".to_string(),
+            })
+        };
+        let mut tree = TreeWidget::new("root".to_string());
+        let group_id = tree.add_child("0008", tree.root_id, None);
+        let seq_id = tree.add_child("sequence", group_id, source(dicom_core::Tag(0x0008, 0x1115)));
+        let item_id = tree.add_child("Item 1", seq_id, None);
+        let nested_id = tree.add_child("nested", item_id, source(dicom_core::Tag(0x0008, 0x1150)));
+
+        assert!(!tree.has_ancestor_with_source(seq_id));
+        assert!(tree.has_ancestor_with_source(item_id));
+        assert!(tree.has_ancestor_with_source(nested_id));
+        assert!(!tree.has_ancestor_with_source(tree.root_id));
     }
 }

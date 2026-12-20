@@ -23,7 +23,6 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 - [ ] Decide: `Esc` in browse mode quits immediately, easy to hit by accident (confirm? only `q`?)
 - [ ] Image panel shows `handler_text` (status/debug text) as its first line; probably unintended
 - [ ] Decide: should `Esc`/`Backspace` in search mode restore the selection to the node where the search started?
-- [ ] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree) (in progress: dcmtagger-undo-node-id)
 - [ ] Search: `find_node_with_text` calls `unwrap()` on `nodes.get(cur_id)`; nodes expanded during incremental search stay expanded after returning to the start node (in progress: dcmtagger-search-cleanup)
 - [ ] Bracketed paste is not disabled again when the app panics (ratatui's panic hook only restores the terminal) (in progress: dcmtagger-panic-paste)
 - [ ] Edit popup: typing over a selection checks the input filter against the text around the cursor, not the text after deleting the selection
@@ -31,6 +30,7 @@ Open tasks for dcmtagger. Work on them following `.agents/skills/work-on-task/SK
 
 ## Done
 
+- [x] Undo/redo after a sort change writes node text into an unrelated node (`TagEditCmd` stores a stale `node_id` from the old tree)
 - [x] Editing an element inside a sequence edits/creates the top-level element with the same tag (`TagSource` has no sequence path) — silent data corruption; block editing of nested elements for now
 - [x] Pasted text in the edit popup bypasses the per-character input filter (validation on save still applies)
 - [x] Distinct-value counting treats leading spaces in `IS`/`DS` values as a difference
