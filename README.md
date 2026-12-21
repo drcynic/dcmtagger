@@ -326,3 +326,7 @@ works if the certificate has it as a subject alternative name). There is no opti
 with `~`; relative paths are relative to the directory of the config file. The files are read at the start of every
 send or echo, so renewed certificates take effect without a restart. The send popup marks TLS receivers with `[TLS]` or
 `[mTLS]`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
